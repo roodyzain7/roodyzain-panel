@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Tes mock panel ROODYZAIN: state contoh + HTTP lokal + installer dry-run.
+Jalankan: python3 tests/test_panel.py  (tidak menyentuh VPS/sistem)."""
+import http.cookiejar
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+import urllib.request
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+from rzstate import RzState, StateError  # noqa: E402
+
+FAILS = []
+
+
+def check(name, cond):
+    print(("OK  " if cond else "GAGAL ") + name)
+    if not cond:
+        FAILS.append(name)
+
+
+def make_state(tmp):
+    os.makedirs(tmp, exist_ok=True)
+    inbounds = []
+    for proto in ("vless", "vmess", "trojan"):
+        for suffix in ("ws", "ws-proxy", "grpc", "slowdns",
+                       "httpupgrade", "xhttp"):
+            inbounds.append(
+                '{"tag":"%s-%s","port":10000,"protocol":"%s",'
+                '"settings":{"clients":[\n  // __RZ_CLIENTS__\n]}}'
+                % (proto, suffix, proto))
+    with open(os.path.join(tmp, "config.json"), "w") as f:
+        f.write('{"inbounds":[\n' + ",\n".join(inbounds) + "\n]}\n")
+    open(os.path.join(tmp, "domain"), "w").write("id.contoh.web.id\n")
+    open(os.path.join(tmp, "dnstt-domain"), "w").write(
+        "dnstt.id.contoh.web.id\n")
+    open(os.path.join(tmp, "slowdns-x1ft-domain"), "w").write(
+        "x1ft-id.contoh.web.id\n")
+    open(os.path.join(tmp, "slowdns-1ftunnel.pub"), "w").write("a" * 64 + "\n")
+    open(os.path.join(tmp, "server-ip"), "w").write("203.0.113.10\n")
+    return RzState(tmp, mock=True)
+
+
+def test_state():
+    tmp = tempfile.mkdtemp(prefix="rz-panel-state-")
+    st = make_state(tmp)
+    acc = st.create_account("vless", "pembeli01", 30, 2)
+    cfg = open(os.path.join(tmp, "config.json")).read()
+    check("vless sinkron semua inbound+mirror (6x)",
+          cfg.count(acc["id"]) == 6)
+    check("marker config tetap ada", cfg.count("// __RZ_CLIENTS__") == 18)
+    check("limitip.db tertulis", st.limit_ip_get("pembeli01") == 2)
+    secs = dict(st.output_sections(acc))
+    check("output WS tampil", "◇ VLESS WS TLS" in secs)
+    check("output 1FTunnel tampil", "◇ SlowDNS 1FTunnel" in secs)
+    check("output DNSTT DeemXray CAA tampil",
+          "◇ DNSTT DeemXray" in secs and "qtype=CAA" in secs["◇ DNSTT DeemXray"])
+    check("output tanpa section HC",
+          not any("HC" in t or "NULL" in c for t, c in secs.items()))
+    vm = st.create_account("vmess", "ikhsan", 30, None)
+    check("vmess limit default 2", st.limit_ip_get("ikhsan") == 2)
+    check("output vmess tanpa DNSTT",
+          not any("DNSTT" in t for t, _ in st.output_sections(vm)))
+    tr = st.create_account("trojan", "aku", 7, 0)
+    check("trojan password UUID",
+          re.match(r"^[0-9a-f-]{36}$", tr["id"]) is not None)
+    check("trojan limit bebas", st.limit_ip_get("aku") == 0)
+    ssh = st.create_account("ssh", "ssh01", 30, 1, password="rahasia1")
+    check("ssh tersimpan", ssh["id"] == "rahasia1")
+    try:
+        st.create_account("vless", "pembeli01", 30, 2)
+        check("duplikat ditolak", False)
+    except StateError:
+        check("duplikat ditolak", True)
+    renewed = st.renew_account("vless", "pembeli01", 30)
+    check("renew menambah exp", renewed["exp"] > acc["exp"])
+    st.delete_account("vless", "pembeli01")
+    cfg = open(os.path.join(tmp, "config.json")).read()
+    check("hapus bersih dari config", acc["id"] not in cfg)
+    check("hapus bersih dari DB", st.get_account("vless", "pembeli01") is None)
+    return tmp
+
+
+def test_http(state_dir):
+    data = tempfile.mkdtemp(prefix="rz-panel-data-")
+    env = dict(os.environ, RZ_XRAY_DIR=state_dir,
+               RZ_XRAY_CONFIG=os.path.join(state_dir, "config.json"),
+               RZ_PANEL_MOCK="1", RZ_PANEL_DRY_RUN="1",
+               RZ_PANEL_PASSWORD="tes123", RZ_PANEL_BIND="127.0.0.1",
+               RZ_PANEL_PORT="39117", RZ_PANEL_DATA=data)
+    proc = subprocess.Popen([sys.executable, os.path.join(ROOT, "panel.py")],
+                            env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True)
+    base = "http://127.0.0.1:39117/panel"
+    try:
+        for _ in range(50):
+            try:
+                urllib.request.urlopen(base + "/healthz", timeout=2)
+                break
+            except Exception:
+                time.sleep(0.2)
+        cj = http.cookiejar.CookieJar()
+        opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(cj))
+
+        def req(path, data=None):
+            r = urllib.request.Request(
+                base + path,
+                data=urllib.parse.urlencode(data).encode() if data else None)
+            with opener.open(r, timeout=5) as resp:
+                return resp.read().decode()
+
+        check("login page tampil", "Masuk panel" in req("/login"))
+        dash = req("/login", {"password": "tes123"})
+        check("login + dashboard", "Dashboard" in dash and "Akun aktif" in dash)
+        buat = req("/buat")
+        csrf = re.search(r'name="csrf" value="([0-9a-f]+)"', buat).group(1)
+        out = req("/buat", {"csrf": csrf, "proto": "vless",
+                            "user": "web01", "days": "30", "limit_ip": "2"})
+        check("buat akun via panel + output ◇",
+              "Output Akun" in out and "◇ VLESS WS TLS" in out
+              and "Salin" in out)
+        check("akun web01 masuk state",
+              RzState(state_dir, mock=True).get_account("vless", "web01")
+              is not None)
+        inst = req("/installer")
+        csrf = re.search(r'name="csrf" value="([0-9a-f]+)"', inst).group(1)
+        req("/installer/start", {"csrf": csrf, "domain": "id.contoh.web.id",
+                                 "domain_dnstt": "",
+                                 "install_password": "apa-saja"})
+        log = ""
+        for _ in range(50):
+            d = json.loads(req("/installer/log?offset=0"))
+            log = d["log"]
+            if not d["running"]:
+                break
+            time.sleep(0.2)
+        check("installer dry-run selesai + log streaming",
+              "INSTALASI SELESAI (dry-run)" in log)
+        check("halaman akun/slowdns/sistem/pengaturan",
+              all(x in req(p) for p, x in
+                  [("/akun", "web01"), ("/slowdns", "1FTunnel"),
+                   ("/sistem", "Sistem"), ("/pengaturan", "Backup")]))
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+if __name__ == "__main__":
+    state_dir = test_state()
+    test_http(state_dir)
+    print("\n%d gagal" % len(FAILS))
+    sys.exit(1 if FAILS else 0)

@@ -1,0 +1,14 @@
+[Unit]
+Description=ROODYZAIN Mode Panel
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/roodyzain-panel
+EnvironmentFile=/etc/roodyzain-panel/panel.env
+ExecStart=/usr/bin/python3 /opt/roodyzain-panel/panel.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

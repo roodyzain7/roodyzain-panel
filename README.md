@@ -1,0 +1,80 @@
+# ROODYZAIN Mode Panel
+
+Panel web kelola akun di atas bahan **ROODYZAIN** sendiri — repo terpisah
+dari `roodyzain-vpn` (mode terminal) supaya update-nya tidak saling ganggu.
+Panel dan menu terminal membaca/menulis **state yang sama** (`/etc/xray`),
+jadi akun yang dibuat di panel langsung tampil di menu, dan sebaliknya.
+Menu terminal password tetap ada: ketik `menu`.
+
+Ringan untuk VPS 1 CPU / 1 GB: Python stdlib saja, tanpa database,
+tanpa framework.
+
+## Install (satu perintah)
+
+Di VPS fresh (root):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/roodyzain7/roodyzain-panel/main/install-panel.sh -o /tmp/install-panel.sh && bash /tmp/install-panel.sh
+```
+
+Yang terpasang baru panelnya. Buka `http://IP-VPS:3000/panel/`, login
+password panel yang ditampilkan installer, lalu tekan
+**Start Installation** — HAProxy, Nginx, Xray, dan SlowDNS dipasang dari
+panel (log jalan langsung), tidak perlu install lewat terminal semua.
+Isi domain utama, domain DNSTT SlowDNS, dan password instalasi ROODYZAIN.
+
+Sesudah instalasi bahan selesai, panel pindah ke
+`https://<domain>/panel/` (di belakang HAProxy, bind `127.0.0.1`) dan
+port 3000 ditutup otomatis dari luar.
+
+> Port 3000 tidak terbuka? Itu firewall cloud — buka TCP 3000 di
+> security group provider (dan `ufw allow 3000/tcp` bila ufw aktif).
+
+## Menu panel
+
+- **Dashboard** — akun aktif, online 15 menit, trafik, expired ≤ 3 hari,
+  status Xray/HAProxy/Nginx/SlowDNS.
+- **Buat Akun** — VLESS / VMess / Trojan / SSH. Urutan sama menu
+  terminal: User → Masa aktif → Limit IP (0 = Bebas, kosong = default).
+  Trojan passwordnya UUID. Client disinkron ke semua inbound
+  protokolnya (WS, gRPC, SlowDNS, HTTPUpgrade, XHTTP + mirror WS).
+- **Akun** — daftar, expired, online, perpanjang, hapus.
+- **Output Akun** — format ◇, tiap link tombol **Salin** sekali ketuk:
+  WS TLS/non-TLS, gRPC, SlowDNS 1FTunnel, DNSTT DeemXray (VLESS saja,
+  type DNS CAA). Tanpa section HC, tanpa DNSTT VMess/Trojan, tanpa QR.
+- **SlowDNS** — status 1FTunnel/DNSTT, nameserver, akun online.
+- **Sistem** — load CPU, RAM, disk, uptime, trafik, status service.
+- **Pengaturan** — domain, backup database akun (unduh `.tar.gz`),
+  cek update panel, installer bahan, keluar.
+
+## Batas
+
+- OS didukung hanya **Ubuntu 20.04, Ubuntu 22.04, Debian 12**
+  (sama bahan ROODYZAIN).
+- Login panel password saja (tanpa username), sesi 7 hari.
+- Ganti domain penuh termasuk sertifikat tetap lewat menu terminal
+  (Features → Ganti Domain); panel hanya menyimpan nama domain.
+- Output DNSTT DeemXray tampil bila bahan menyediakan domain DNSTT
+  (`/etc/xray/dnstt-domain`); 1FTunnel tampil bila nameserver + public
+  key bahan terbaca.
+- Start Installation mengunduh bahan dari repo `roodyzain-vpn` dan
+  menjalankan installer-nya mode non-interaktif dengan flock anti dobel
+  dan timeout 60 menit. Password instalasi diverifikasi terhadap hash
+  pemilik di `setup.sh` bahan — panel tidak menyimpannya.
+
+## Isi repo
+
+| File | Guna |
+|---|---|
+| `install-panel.sh` | Install panel satu perintah + verifikasi HTTP 200 |
+| `panel.py` | Server panel (stdlib, bind `127.0.0.1:3000` / bootstrap `0.0.0.0:3000`) |
+| `rzstate.py` | Baca/tulis state akun ROODYZAIN (marker `// __RZ_CLIENTS__`, insert tekstual, lock + atomik) |
+| `apply-panel-routing.py` | Routing HAProxy `/panel/` + tutup bootstrap port 3000 |
+| `roodyzain-panel.service` | Unit systemd |
+| `tests/test_panel.py` | Tes mock lokal (state contoh + HTTP + installer dry-run) |
+
+## Tes lokal (mock, tanpa VPS)
+
+```bash
+python3 tests/test_panel.py
+```

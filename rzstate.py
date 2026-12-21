@@ -1,0 +1,515 @@
+#!/usr/bin/env python3
+"""rzstate — baca/tulis state akun ROODYZAIN yang sama dengan menu terminal.
+
+State (konvensi rzlib):
+  domain      : <state>/domain
+  config Xray : <state>/config.json, marker // __RZ_CLIENTS__ per inbound
+  DB akun     : <state>/<proto>/.<proto>.db  "### <user> <exp> <id>"
+  Limit IP    : <state>/limitip.db "<user> <batas>" (0=bebas, absen=default)
+Config TIDAK pernah ditulis ulang dengan json.dumps (marker hilang);
+client disisipkan/dihapus tekstual sebelum marker, pola sama rzlib,
+dengan lock flock + tulis atomik + validasi JSON hasil edit.
+"""
+import base64
+import fcntl
+import json
+import os
+import re
+import subprocess
+import tempfile
+import uuid
+from datetime import date, timedelta
+
+MARKER = "// __RZ_CLIENTS__"
+PROTOS = ("vless", "vmess", "trojan", "ssh")
+XRAY_PROTOS = ("vless", "vmess", "trojan")
+# Semua inbound protokol (sinkron client ke semuanya yang ada di config).
+PROTO_INBOUNDS = {
+    "vless": ["vless-ws", "vless-grpc", "vless-slowdns",
+              "vless-httpupgrade", "vless-xhttp"],
+    "vmess": ["vmess-ws", "vmess-grpc", "vmess-slowdns",
+              "vmess-httpupgrade", "vmess-xhttp"],
+    "trojan": ["trojan-ws", "trojan-grpc", "trojan-slowdns",
+               "trojan-httpupgrade", "trojan-xhttp"],
+}
+WS_MIRROR = {"vless-ws": "vless-ws-proxy", "vmess-ws": "vmess-ws-proxy",
+             "trojan-ws": "trojan-ws-proxy"}
+USER_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+DOMAIN_RE = re.compile(
+    r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$")
+
+
+class StateError(Exception):
+    pass
+
+
+class RzState:
+    def __init__(self, state_dir=None, mock=False):
+        self.dir = state_dir or os.environ.get("RZ_XRAY_DIR", "/etc/xray")
+        self.config = os.environ.get(
+            "RZ_XRAY_CONFIG", os.path.join(self.dir, "config.json"))
+        # Mock: jangan sentuh user sistem / systemctl (tes lokal).
+        self.mock = mock or os.environ.get("RZ_PANEL_MOCK") == "1"
+
+    # ---------- file dasar ----------
+    def _read(self, name, default=""):
+        try:
+            with open(os.path.join(self.dir, name)) as f:
+                return f.read().strip()
+        except OSError:
+            return default
+
+    def domain(self):
+        return self._read("domain") or "belum-diatur"
+
+    def set_domain(self, domain):
+        domain = domain.strip().lower()
+        if not DOMAIN_RE.match(domain):
+            raise StateError("Format domain tidak valid.")
+        os.makedirs(self.dir, exist_ok=True)
+        self._atomic_write(os.path.join(self.dir, "domain"), domain + "\n")
+
+    def db_file(self, proto):
+        return os.path.join(self.dir, proto, ".%s.db" % proto)
+
+    def _atomic_write(self, path, text):
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".",
+                                   prefix=".rz-panel-")
+        try:
+            with os.fdopen(fd, "w") as f:
+                f.write(text)
+            try:
+                os.chmod(tmp, os.stat(path).st_mode & 0o7777)
+            except OSError:
+                pass
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+    # ---------- DB akun ----------
+    def accounts(self, proto=None):
+        out = []
+        for p in ([proto] if proto else PROTOS):
+            try:
+                lines = open(self.db_file(p)).read().splitlines()
+            except OSError:
+                lines = []
+            for ln in lines:
+                m = re.match(r"^###\s+(\S+)\s+(\S+)\s+(\S+)\s*$", ln)
+                if m:
+                    out.append({"proto": p, "user": m.group(1),
+                                "exp": m.group(2), "id": m.group(3)})
+        return out
+
+    def get_account(self, proto, user):
+        for a in self.accounts(proto):
+            if a["user"] == user:
+                return a
+        return None
+
+    def _db_add(self, proto, user, exp, cid):
+        path = self.db_file(proto)
+        rows = [a for a in self.accounts(proto) if a["user"] != user]
+        rows.append({"user": user, "exp": exp, "id": cid})
+        self._atomic_write(path, "".join(
+            "### %s %s %s\n" % (a["user"], a["exp"], a["id"]) for a in rows))
+
+    def _db_del(self, proto, user):
+        rows = [a for a in self.accounts(proto) if a["user"] != user]
+        self._atomic_write(self.db_file(proto), "".join(
+            "### %s %s %s\n" % (a["user"], a["exp"], a["id"]) for a in rows))
+
+    def _db_set_exp(self, proto, user, exp):
+        rows = self.accounts(proto)
+        found = False
+        for a in rows:
+            if a["user"] == user:
+                a["exp"] = exp
+                found = True
+        if not found:
+            raise StateError("Akun tidak ditemukan.")
+        self._atomic_write(self.db_file(proto), "".join(
+            "### %s %s %s\n" % (a["user"], a["exp"], a["id"]) for a in rows))
+
+    # ---------- limit IP ----------
+    def limit_ip_default(self):
+        m = re.search(r"^IP_LIMIT=([0-9]+)", self._read("limitip.conf"),
+                      re.M)
+        return int(m.group(1)) if m else 2
+
+    def limit_ip_get(self, user):
+        for ln in self._read("limitip.db").splitlines():
+            parts = ln.split()
+            if len(parts) == 2 and parts[0] == user and parts[1].isdigit():
+                return int(parts[1])
+        return self.limit_ip_default()
+
+    def limit_ip_set(self, user, limit):
+        rows = []
+        for ln in self._read("limitip.db").splitlines():
+            parts = ln.split()
+            if len(parts) == 2 and parts[0] != user:
+                rows.append(ln)
+        rows.append("%s %d" % (user, limit))
+        self._atomic_write(os.path.join(self.dir, "limitip.db"),
+                           "\n".join(rows) + "\n")
+
+    def limit_ip_del(self, user):
+        rows = [ln for ln in self._read("limitip.db").splitlines()
+                if ln.split()[:1] != [user]]
+        self._atomic_write(os.path.join(self.dir, "limitip.db"),
+                           ("\n".join(rows) + "\n") if rows else "")
+
+    # ---------- config Xray (tekstual, pola rzlib) ----------
+    def _config_text(self):
+        try:
+            with open(self.config) as f:
+                return f.read()
+        except OSError:
+            raise StateError("Config Xray tidak ditemukan: %s" % self.config)
+
+    def has_tag(self, text, tag):
+        return re.search(r'"tag"\s*:\s*"%s"' % re.escape(tag), text) is not None
+
+    def _validate(self, text):
+        stripped = "\n".join(
+            ln for ln in text.splitlines()
+            if not ln.strip().startswith("//")
+            and not ln.strip().startswith("###"))
+        try:
+            json.loads(stripped)
+        except ValueError as e:
+            raise StateError("Hasil edit config bukan JSON valid: %s" % e)
+
+    def _add_one(self, text, tag, client_json):
+        m = re.search(r'"tag"\s*:\s*"%s"' % re.escape(tag), text)
+        if not m:
+            raise StateError("Inbound '%s' tidak ditemukan." % tag)
+        mi = text.find(MARKER, m.start())
+        if mi < 0:
+            raise StateError("Marker tidak ditemukan setelah tag '%s'." % tag)
+        lb = text.rfind("[", 0, mi)
+        if lb < 0:
+            raise StateError("Array clients tidak ditemukan untuk '%s'." % tag)
+        head, tail = text[:mi], text[mi:]
+        if head[lb + 1:].strip() == "":
+            new_head = head + client_json + "\n  "
+        else:
+            h = head.rstrip()
+            if not h.endswith(","):
+                h += ","
+            new_head = h + "\n  " + client_json + "\n  "
+        return new_head + tail
+
+    def _del_one(self, text, tag, cid):
+        m = re.search(r'"tag"\s*:\s*"%s"' % re.escape(tag), text)
+        if not m:
+            return text, 0
+        mi = text.find(MARKER, m.start())
+        if mi < 0:
+            return text, 0
+        lb = text.rfind("[", 0, mi)
+        rb = text.find("]", mi)
+        if lb < 0 or rb < 0:
+            return text, 0
+        seg = text[lb + 1:rb]
+        pat = re.compile(r'\{[^{}]*"(?:id|password)"\s*:\s*"%s"[^{}]*\},?\s*'
+                         % re.escape(cid))
+        new_seg, n = pat.subn("", seg)
+        if n == 0:
+            return text, 0
+        new_seg = re.sub(r",\s*,", ",", new_seg)
+        new_seg = re.sub(r",(\s*" + re.escape(MARKER) + r")", r"\1", new_seg)
+        new_seg = new_seg.rstrip()
+        if new_seg.endswith(","):
+            new_seg = new_seg[:-1]
+        new_seg += "\n  "
+        return text[:lb + 1] + new_seg + text[rb:], n
+
+    def _locked_config_edit(self, fn):
+        os.makedirs(os.path.dirname(self.config) or ".", exist_ok=True)
+        lock_path = os.path.join(os.path.dirname(self.config) or ".",
+                                 ".rz-config.lock")
+        with open(lock_path, "a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            text = self._config_text()
+            new_text = fn(text)
+            if new_text != text:
+                self._validate(new_text)
+                self._atomic_write(self.config, new_text)
+            return new_text
+
+    @staticmethod
+    def client_json(proto, user, cid):
+        if proto in ("vless", "vmess"):
+            return '{"id":"%s","email":"%s"}' % (cid, user)
+        return '{"password":"%s","email":"%s"}' % (cid, user)
+
+    def xray_add_account(self, proto, user, cid):
+        """Sisip client ke semua inbound protokol yang ada (+mirror WS).
+        Satu edit atomik: gagal di tengah = config tidak berubah."""
+        client = self.client_json(proto, user, cid)
+
+        def fn(text):
+            tags = [t for t in PROTO_INBOUNDS[proto] if self.has_tag(text, t)]
+            if not tags:
+                raise StateError(
+                    "Tidak ada inbound %s di config — bahan belum terinstall?"
+                    % proto)
+            for tag in tags:
+                text = self._add_one(text, tag, client)
+                mirror = WS_MIRROR.get(tag)
+                if mirror and self.has_tag(text, mirror):
+                    text = self._add_one(text, mirror, client)
+            return text
+        self._locked_config_edit(fn)
+
+    def xray_del_account(self, proto, cid):
+        def fn(text):
+            for tag in PROTO_INBOUNDS[proto] + list(WS_MIRROR.values()):
+                if self.has_tag(text, tag):
+                    text, _ = self._del_one(text, tag, cid)
+            return text
+        try:
+            self._locked_config_edit(fn)
+        except StateError:
+            if not self.mock:
+                raise
+
+    def xray_restart(self):
+        if self.mock:
+            return
+        try:
+            subprocess.run(["systemctl", "restart", "xray"],
+                           timeout=30, capture_output=True)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    # ---------- buat / hapus / renew ----------
+    def create_account(self, proto, user, days, limit_ip=None, password=""):
+        """Urutan sama menu terminal: User -> Masa aktif -> Limit IP.
+        limit_ip None = default, 0 = bebas."""
+        if proto not in PROTOS:
+            raise StateError("Protokol tidak dikenal.")
+        user = (user or "").strip().lower()
+        if not USER_RE.match(user):
+            raise StateError("Username hanya a-z 0-9 _ - , maks 32 karakter.")
+        if not (1 <= int(days) <= 3650):
+            raise StateError("Masa aktif harus 1-3650 hari.")
+        if self.get_account(proto, user):
+            raise StateError("Akun %s '%s' sudah ada." % (proto, user))
+        exp = (date.today() + timedelta(days=int(days))).isoformat()
+        if limit_ip is None or limit_ip == "":
+            limit_ip = self.limit_ip_default()
+        limit_ip = int(limit_ip)
+        if not (0 <= limit_ip <= 100):
+            raise StateError("Limit IP harus 0-100 (0 = bebas).")
+
+        if proto == "ssh":
+            cid = password or ""
+            if not (1 <= len(cid) <= 32):
+                raise StateError("Password SSH 1-32 karakter.")
+            self._ssh_create_system(user, cid, exp)
+            try:
+                self._db_add(proto, user, exp, cid)
+                self.limit_ip_set(user, limit_ip)
+            except BaseException:
+                self._ssh_delete_system(user)
+                raise
+        else:
+            # Trojan baru passwordnya UUID (sama menu terminal).
+            cid = str(uuid.uuid4())
+            self.xray_add_account(proto, user, cid)
+            try:
+                self._db_add(proto, user, exp, cid)
+                self.limit_ip_set(user, limit_ip)
+            except BaseException:
+                self.xray_del_account(proto, cid)
+                raise
+            self.xray_restart()
+        return self.get_account(proto, user)
+
+    def delete_account(self, proto, user):
+        acc = self.get_account(proto, user)
+        if not acc:
+            raise StateError("Akun tidak ditemukan.")
+        if proto == "ssh":
+            self._ssh_delete_system(user)
+        else:
+            self.xray_del_account(proto, acc["id"])
+        self._db_del(proto, user)
+        self.limit_ip_del(user)
+        if proto != "ssh":
+            self.xray_restart()
+
+    def renew_account(self, proto, user, days):
+        acc = self.get_account(proto, user)
+        if not acc:
+            raise StateError("Akun tidak ditemukan.")
+        if not (1 <= int(days) <= 3650):
+            raise StateError("Tambah masa aktif harus 1-3650 hari.")
+        try:
+            base = max(date.fromisoformat(acc["exp"]), date.today())
+        except ValueError:
+            base = date.today()
+        exp = (base + timedelta(days=int(days))).isoformat()
+        self._db_set_exp(proto, user, exp)
+        if proto == "ssh" and not self.mock:
+            subprocess.run(["chage", "-E", exp, user],
+                           timeout=15, capture_output=True)
+        return self.get_account(proto, user)
+
+    def _ssh_create_system(self, user, password, exp):
+        if self.mock:
+            return
+        r = subprocess.run(
+            ["useradd", "-M", "-s", "/usr/sbin/nologin", "-e", exp, user],
+            timeout=15, capture_output=True, text=True)
+        if r.returncode != 0:
+            raise StateError("Gagal membuat user sistem '%s'." % user)
+        r = subprocess.run(["chpasswd"], input="%s:%s\n" % (user, password),
+                           timeout=15, capture_output=True, text=True)
+        if r.returncode != 0:
+            subprocess.run(["userdel", "-f", user],
+                           timeout=15, capture_output=True)
+            raise StateError("Gagal mengatur password SSH.")
+
+    def _ssh_delete_system(self, user):
+        if self.mock:
+            return
+        subprocess.run(["userdel", "-f", user],
+                       timeout=15, capture_output=True)
+
+    # ---------- SlowDNS / output ----------
+    def slowdns_info(self):
+        """Baca domain+pubkey 1FTunnel dari service/file bahan (tanpa HC)."""
+        svc = ""
+        for p in (os.environ.get("RZ_SLOWDNS_1FT_SERVICE",
+                                 "/etc/systemd/system/slowdns-1ftunnel.service"),):
+            try:
+                svc = open(p).read()
+            except OSError:
+                pass
+        m = re.search(r"-xray-domain\s+(\S+)", svc)
+        x1ft = m.group(1) if m else self._read("slowdns-x1ft-domain")
+        pub = ""
+        for p in (os.environ.get("RZ_SLOWDNS_1FT_PUBKEY_FILE",
+                                 "/root/slowdns-1ftunnel/server.pub"),
+                  os.path.join(self.dir, "slowdns-1ftunnel.pub")):
+            try:
+                pub = open(p).read().strip()
+                if pub:
+                    break
+            except OSError:
+                pass
+        return {
+            "x1ft_domain": x1ft,
+            "ns1ft_domain": re.sub(r"^x1ft", "ns1ft", x1ft) if x1ft else "",
+            "pubkey": pub,
+            # Domain DNSTT DeemXray bila bahan menyediakannya.
+            "dnstt_domain": self._read("dnstt-domain"),
+            "ip": self._read("server-ip"),
+        }
+
+    def output_sections(self, acc):
+        """[(judul, isi)] format ◇: WS + 1FTunnel + DNSTT DeemXray.
+        Tanpa section HC, tanpa DNSTT VMess/Trojan, tanpa QR."""
+        proto, user, cid = acc["proto"], acc["user"], acc["id"]
+        dom = self.domain()
+        sd = self.slowdns_info()
+        secs = [("◇ Info Akun",
+                 "Protokol : %s\nUsername : %s\nExpired  : %s\nLimit IP : %s"
+                 % (proto.upper(), user, acc["exp"],
+                    "Bebas" if self.limit_ip_get(user) == 0
+                    else "%d IP" % self.limit_ip_get(user)))]
+        if proto == "vless":
+            secs.append(("◇ VLESS WS TLS",
+                         "vless://%s@%s:443?encryption=none&security=tls"
+                         "&sni=%s&type=ws&host=%s&path=%%2Fvless#%s"
+                         % (cid, dom, dom, dom, user)))
+            secs.append(("◇ VLESS WS non-TLS",
+                         "vless://%s@%s:80?encryption=none&security=none"
+                         "&type=ws&host=%s&path=%%2Fvless#%s"
+                         % (cid, dom, dom, user)))
+            secs.append(("◇ VLESS gRPC",
+                         "vless://%s@%s:443?encryption=none&security=tls"
+                         "&sni=%s&type=grpc&serviceName=vless-grpc&mode=gun#%s"
+                         % (cid, dom, dom, user)))
+        elif proto == "vmess":
+            for label, port, tls in (("WS TLS", "443", "tls"),
+                                     ("WS non-TLS", "80", "none")):
+                j = json.dumps(
+                    {"v": "2", "ps": user, "add": dom, "port": port,
+                     "id": cid, "aid": "0", "net": "ws", "path": "/vmess",
+                     "type": "none", "host": dom, "tls": tls},
+                    separators=(",", ":"))
+                secs.append(("◇ VMess " + label, "vmess://" +
+                             base64.b64encode(j.encode()).decode()))
+        elif proto == "trojan":
+            secs.append(("◇ Trojan WS TLS",
+                         "trojan://%s@%s:443?sni=%s&type=ws&host=%s"
+                         "&path=%%2Ftrojan#%s" % (cid, dom, dom, dom, user)))
+            secs.append(("◇ Trojan WS non-TLS",
+                         "trojan://%s@%s:80?security=none&type=ws&host=%s"
+                         "&path=%%2Ftrojan#%s" % (cid, dom, dom, user)))
+        elif proto == "ssh":
+            secs.append(("◇ SSH",
+                         "Host     : %s\nPort     : 443 / 80 / 22\n"
+                         "Username : %s\nPassword : %s" % (dom, user, cid)))
+        # SlowDNS 1FTunnel (semua protokol Xray + SSH ns1ft)
+        if sd["x1ft_domain"] and sd["pubkey"]:
+            ns = sd["ns1ft_domain"] if proto == "ssh" else sd["x1ft_domain"]
+            body = ("Nameserver : %s\nDNS Server : %s\nPublic Key : %s\n"
+                    "Type       : 1F" % (ns, sd["ip"] or dom, sd["pubkey"]))
+            if proto == "vless":
+                body += ("\nLink       : vless://%s@%s:80?encryption=none"
+                         "&security=none&type=ws&host=%s&path=%%2Fvless"
+                         "#%s-1ftunnel" % (cid, dom, dom, user))
+            elif proto == "vmess":
+                j = json.dumps(
+                    {"v": "2", "ps": user + "-1ftunnel", "add": dom,
+                     "port": "80", "id": cid, "aid": "0", "net": "ws",
+                     "type": "none", "host": dom, "path": "/vmess",
+                     "tls": ""}, separators=(",", ":"))
+                body += "\nLink       : vmess://" + \
+                    base64.b64encode(j.encode()).decode()
+            elif proto == "trojan":
+                body += ("\nLink       : trojan://%s@%s:80?security=none"
+                         "&type=ws&host=%s&path=%%2Ftrojan#%s-1ftunnel"
+                         % (cid, dom, dom, user))
+            secs.append(("◇ SlowDNS 1FTunnel", body))
+        # DNSTT DeemXray hanya VLESS, type CAA.
+        if proto == "vless" and sd["dnstt_domain"]:
+            secs.append(("◇ DNSTT DeemXray",
+                         "dnstt://%s@%s:53?protocol=vless&domain=%s"
+                         "&dns=1.1.1.1%%3A53&qtype=CAA&transport=udp"
+                         "&utls=none#%s-DNSTT\nType DNS : CAA\n"
+                         "MTU      : 1200 (turunkan 1000/800 bila bengong)"
+                         % (cid, sd["ip"] or dom, sd["dnstt_domain"], user)))
+        return secs
+
+    # ---------- online ----------
+    def online_users(self, minutes=15):
+        """Username yang terlihat di access log Xray N menit terakhir."""
+        import time
+        log = os.environ.get("RZ_ACCESS_LOG", "/var/log/xray/access.log")
+        users = set()
+        try:
+            cutoff = time.time() - minutes * 60
+            with open(log, errors="ignore") as f:
+                for ln in f:
+                    m = re.search(r"email:\s*(\S+)", ln)
+                    if m:
+                        users.add(m.group(1))
+            # Log tanpa timestamp per baris yang andal: bila file tua,
+            # anggap tidak ada yang online.
+            if os.path.getmtime(log) < cutoff:
+                return set()
+        except OSError:
+            pass
+        return users
