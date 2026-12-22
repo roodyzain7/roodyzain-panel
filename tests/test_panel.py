@@ -144,8 +144,15 @@ def test_state():
     on = st.online_ips()
     check("online hitung IP unik publik (2 IP)",
           on.get("aku") == {"203.0.113.7", "203.0.113.8"})
-    check("online via internal/CF tetap online tanpa IP terbaca",
-          on.get("ikhsan") == set() and on.get("ssh01") == set())
+    check("online via SlowDNS/DNSTT terhitung 1 sesi/device",
+          on.get("ikhsan") == {"sesi-4444"} and on.get("ssh01") == set())
+    det = st.online_detail()
+    check("online_detail count sesi+IP",
+          det["aku"]["count"] == 2 and det["ikhsan"]["count"] == 1)
+    st.block_user("aku")
+    check("block tercatat", "aku" in st.locked_users())
+    st.unblock_user("aku")
+    check("unblock bersih", "aku" not in st.locked_users())
     check("di luar jendela tidak online", "lama" not in on)
     check("online_users dari online_ips",
           st.online_users() == {"aku", "ikhsan", "ssh01"})

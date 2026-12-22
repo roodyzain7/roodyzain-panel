@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from rzstate import RzState, StateError, DOMAIN_RE, PROTOS
 
-VERSION = "1.1.1"
+VERSION = "1.1.2"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("RZ_PANEL_DATA", "/var/lib/roodyzain-panel")
 STATE = RzState()
@@ -428,6 +428,10 @@ input,select{width:100%;background:#0b1220;border:1px solid #2a3d63;color:#fff;b
 .on-dot{position:absolute;right:-2px;bottom:-2px;width:13px;height:13px;border-radius:50%;background:#22c55e;border:2px solid #131e33}
 .off-dot{position:absolute;right:-2px;bottom:-2px;width:13px;height:13px;border-radius:50%;background:#475569;border:2px solid #131e33}
 .on-txt{color:#34d399;font-size:12px;font-weight:700}
+.block-dot{position:absolute;right:-2px;bottom:-2px;width:13px;height:13px;border-radius:50%;background:#ef4444;border:2px solid #131e33}
+.block-txt{color:#f87171;font-size:12px;font-weight:800}
+.badge.block{background:#450a0a;color:#fca5a5}
+.unblock{margin-top:8px;padding:8px 14px;border-radius:10px;border:1px solid #14532d;background:#123524;color:#86efac;font-weight:800;cursor:pointer}
 .badge{font-size:11px;padding:4px 8px;border-radius:999px;background:#123524;color:#34d399;white-space:nowrap}
 .badge.warn{background:#3a2b10;color:#fbbf24}.badge.off{background:#1e2c47;color:#94a9c4}
 .out{background:#0b1220;border:1px solid #223353;border-radius:14px;padding:13px;margin-bottom:10px}
@@ -491,6 +495,7 @@ def svc_row(name, label=None):
 # ---------------------------------------------------------------- handler
 class Handler(BaseHTTPRequestHandler):
     server_version = "ROODYZAIN-Panel/" + VERSION
+    protocol_version = "HTTP/1.1"
 
     def log_message(self, *args):
         pass
@@ -506,11 +511,15 @@ class Handler(BaseHTTPRequestHandler):
         for k, v in (headers or {}).items():
             self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def redirect(self, path, headers=None):
         self.send_response(303)
         self.send_header("Location", path)
+        self.send_header("Content-Length", "0")
         for k, v in (headers or {}).items():
             self.send_header(k, v)
         self.end_headers()
@@ -559,7 +568,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/buat":
                 return self.buat_page(sid, flash)
             if path == "/akun":
-                return self.akun_page(flash)
+                return self.akun_page(sid, flash)
             m = re.match(r"^/akun/(vless|vmess|trojan|shadowsocks|hysteria2|ssh)/([a-z0-9_-]+)$",
                          path)
             if m:
@@ -588,6 +597,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_html(page("Error", "<h2>Error</h2>"
                                        "<section class=\"card\">%s</section>"
                                        % esc(e)), 400)
+        except Exception as e:
+            return self.send_html(page("Error", "<h2>Error</h2>"
+                                       "<section class=\"card\">%s</section>"
+                                       % esc(e)), 500)
         return self.send_html(page("404", "<h2>Tidak ditemukan</h2>"), 404)
 
     # ---- POST ----
@@ -619,9 +632,13 @@ class Handler(BaseHTTPRequestHandler):
                     acc["proto"], acc["user"],
                     urllib.parse.quote("Akun berhasil dibuat")))
             m = re.match(r"^/akun/(vless|vmess|trojan|shadowsocks|hysteria2|ssh)/"
-                         r"([a-z0-9_-]+)/(hapus|renew)$", path)
+                         r"([a-z0-9_-]+)/(hapus|renew|unblock|block)$", path)
             if m:
                 proto, user, act = m.groups()
+                if act in ("unblock", "block"):
+                    (STATE.unblock_user if act == "unblock" else STATE.block_user)(user)
+                    return self.redirect("/panel/akun?msg=" + urllib.parse.quote(
+                        "Akun %s %s" % (user, "di-unblock" if act == "unblock" else "di-block")))
                 if act == "hapus":
                     STATE.delete_account(proto, user)
                     return self.redirect("/panel/akun?msg=" +
@@ -780,8 +797,9 @@ document.querySelectorAll('.chip').forEach(function(c){
                STATE.limit_ip_default(), csrf_field(sid))
         self.send_html(page("Buat Akun", body, "buat", flash))
 
-    def akun_page(self, flash=""):
-        online = STATE.online_ips()
+    def akun_page(self, sid=None, flash=""):
+        online = STATE.online_detail()
+        locked = STATE.locked_users()
         today = date.today()
         rows = []
         for a in sorted(STATE.accounts(),
@@ -796,15 +814,24 @@ document.querySelectorAll('.chip').forEach(function(c){
                 badge = '<span class="badge warn">%d hari lagi</span>' % left
             else:
                 badge = '<span class="badge off">%d hari</span>' % left
-            if a["user"] in online:
-                n = len(online[a["user"]])
+            lim = STATE.limit_ip_get(a["user"])
+            limtxt = ("limit %d" % lim) if lim else "limit bebas"
+            if a["user"] in locked:
+                dot = '<span class="block-dot"></span>'
+                badge = '<span class="badge block">⛔ Block</span>'
+                status = '<span class="block-txt">● Block • melebihi %s</span>' % limtxt
+                if sid:
+                    status += ('<form method="post" action="/panel/akun/%s/%s/unblock">%s'
+                               '<button class="unblock">Unblock</button></form>'
+                               % (a["proto"], a["user"], csrf_field(sid)))
+            elif a["user"] in online:
+                n = online[a["user"]]["count"]
                 dot = '<span class="on-dot"></span>'
-                status = ('<span class="on-txt">● Online • %d IP/device</span>'
-                          % n if n else
-                          '<span class="on-txt">● Online</span>')
+                status = ('<span class="on-txt">● Online • %d IP/device • %s</span>'
+                          % (n, limtxt))
             else:
                 dot = '<span class="off-dot"></span>'
-                status = '<span class="mut">○ Offline</span>'
+                status = '<span class="mut">○ Offline • %s</span>' % limtxt
             rows.append(
                 '<div class="row"><div style="display:flex;gap:11px;'
                 'align-items:center"><div class="avatar-wrap">'
@@ -1216,7 +1243,10 @@ sertifikat tetap lewat menu terminal (Features → Ganti Domain).</p>
                          "attachment; filename=roodyzain-backup.tar.gz")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def update_check(self):
         msg = "Tidak bisa cek update (jaringan?)."

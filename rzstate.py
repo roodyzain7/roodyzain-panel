@@ -694,7 +694,37 @@ class RzState:
             return False
         return True
 
-    def online_ips(self, minutes=None):
+    def locked_users(self):
+        d=os.path.join(self.dir,"limitip-state","locked")
+        try: return set(os.listdir(d))
+        except OSError: return set()
+    def unblock_user(self,user):
+        if not USER_RE.match(user): raise StateError("User tidak valid.")
+        if self.mock:
+            f=os.path.join(self.dir,"limitip-state","locked",user)
+            try: os.remove(f)
+            except OSError: pass
+            return
+        r=subprocess.run([os.environ.get("RZ_LIMITIP_BIN","limitip"),"unlock",user],capture_output=True,text=True,timeout=60)
+        if r.returncode!=0: raise StateError("Unblock gagal: "+(r.stdout+r.stderr)[-300:])
+    def block_user(self,user):
+        if not USER_RE.match(user): raise StateError("User tidak valid.")
+        if self.mock:
+            d=os.path.join(self.dir,"limitip-state","locked"); os.makedirs(d,exist_ok=True)
+            open(os.path.join(d,user),"w").write("# mock block\n"); return
+        r=subprocess.run([os.environ.get("RZ_LIMITIP_BIN","limitip"),"lock",user],capture_output=True,text=True,timeout=60)
+        if r.returncode!=0: raise StateError("Block gagal: "+(r.stdout+r.stderr)[-300:])
+    def online_detail(self, minutes=None):
+        """{user:{ips,sessions,count}}; sesi SlowDNS/DNSTT dihitung dari
+        port sumber internal yang persisten per tunnel (IP asli tidak
+        terlihat), IP publik unik untuk WS/gRPC langsung."""
+        raw=self.online_ips(minutes,detail=True)
+        out={}
+        for u,d in raw.items():
+            ips=d["ips"]; ses=d["sessions"]
+            out[u]={"ips":ips,"sessions":ses,"count":max(1,len(ips)+len(ses))}
+        return out
+    def online_ips(self, minutes=None, detail=False):
         """{user: {IP publik}} yang aktif dalam jendela menit terakhir.
 
         Sumber access log Xray, format per baris:
@@ -727,10 +757,18 @@ class RzState:
                         continue
                     if ts < cutoff:
                         continue
-                    src = re.sub(r":\d+$", "", m.group(7)).strip("[]")
-                    ips = out.setdefault(m.group(8), set())
-                    if self._ip_publik(src):
-                        ips.add(src)
+                    full=m.group(7); src = re.sub(r":\d+$", "", full).strip("[]")
+                    port=full.rsplit(":",1)[-1]
+                    if detail:
+                        d=out.setdefault(m.group(8),{"ips":set(),"sessions":set()})
+                        if self._ip_publik(src): d["ips"].add(src)
+                        elif re.match(r"(127\.|10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)",src) and ("dnstt" in ln or "slowdns" in ln or "[" not in ln) and port.isdigit():
+                            d["sessions"].add(port)
+                    else:
+                        ips = out.setdefault(m.group(8), set())
+                        if self._ip_publik(src): ips.add(src)
+                        elif re.match(r"(127\.|10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)",src) and ("dnstt" in ln or "slowdns" in ln or "[" not in ln) and port.isdigit():
+                            ips.add("sesi-"+port)
         except OSError:
             pass
         if not self.mock:
@@ -741,10 +779,14 @@ class RzState:
                     p = ln.split()
                     if not p:
                         continue
-                    ips = out.setdefault(p[0], set())
                     m = re.search(r"\(([^)]+)\)\s*$", ln)
-                    if m and self._ip_publik(m.group(1)):
-                        ips.add(m.group(1))
+                    if detail:
+                        d=out.setdefault(p[0],{"ips":set(),"sessions":set()})
+                        if m and self._ip_publik(m.group(1)): d["ips"].add(m.group(1))
+                        elif m: d["sessions"].add(m.group(1))
+                    else:
+                        ips = out.setdefault(p[0], set())
+                        if m and self._ip_publik(m.group(1)): ips.add(m.group(1))
             except (OSError, subprocess.TimeoutExpired):
                 pass
         return out
