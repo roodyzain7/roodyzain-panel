@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from rzstate import RzState, StateError, DOMAIN_RE, PROTOS
 
-VERSION = "1.3.4"
+VERSION = "1.3.5"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("RZ_PANEL_DATA", "/var/lib/roodyzain-panel")
 STATE = RzState()
@@ -1411,7 +1411,8 @@ document.querySelectorAll('.chip').forEach(function(c){
                 badge = '<span class="badge off">%d hari</span>' % left
             lim = STATE.limit_ip_get(a["user"])
             limtxt = ("limit %d" % lim) if lim else "limit bebas"
-            if a["user"] in locked:
+            if a["user"] in locked and a["proto"] in (
+                    "vless", "vmess", "trojan", "shadowsocks"):
                 dot = '<span class="dot-st block-dot"></span>'
                 badge = '<span class="badge block">⛔ Block</span>'
                 status = '<span class="block-txt">● Block • melebihi %s</span>' % limtxt
@@ -1452,7 +1453,9 @@ function refreshOnline(){fetch('/panel/online.json')
   document.querySelectorAll('.akun-row').forEach(function(row){
    var u=row.dataset.user,pr=row.dataset.proto,
        dot=row.querySelector('.dot-st'),st=row.querySelector('.st-txt');
-   if(!dot||!st||d.locked.indexOf(u)>=0)return;
+   if(!dot||!st)return;
+   if(d.locked.indexOf(u)>=0&&(pr==='vless'||pr==='vmess'||
+      pr==='trojan'||pr==='shadowsocks'))return;
    var n=d.online[pr+':'+u];
    if(!n&&(pr==='vless'||pr==='vmess'||pr==='trojan'||pr==='shadowsocks'))
      n=d.online['xray:'+u];

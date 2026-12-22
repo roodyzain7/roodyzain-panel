@@ -224,6 +224,21 @@ def test_state():
                 "tcp:1.1.1.1:443 email: mati\n" % ts_ago(20))
         f.write("%s.1 from tcp:203.0.113.41:1111 accepted "
                 "tcp:1.1.1.1:443 email: segar\n" % ts_ago(5))
+        # Pola persis noob 23 Des 2026: 1 HP reconnect DNSTT 3x
+        # berurutan dalam 5 detik (sesi terakhir panjang) = 1
+        # device, bukan 3 — dulu limitip mengunci palsu akun ini.
+        for port, secs in ((57024, (480, 479)), (46523, (478, 476)),
+                           (52827, (473, 5))):
+            for sec in secs:
+                f.write("%s.1 from tcp:127.0.0.1:%d accepted "
+                        "tcp:1.1.1.1:443 [vless-dnstt >> direct] "
+                        "email: reconnect3\n" % (ts_ago(sec), port))
+        # 3 sesi benar-benar bersamaan lama = 3 device.
+        for port in (61001, 61002, 61003):
+            for sec in (300, 5):
+                f.write("%s.1 from tcp:127.0.0.1:%d accepted "
+                        "tcp:1.1.1.1:443 [vless-dnstt >> direct] "
+                        "email: bersama3\n" % (ts_ago(sec), port))
     det2 = st.online_detail()
     check("dimatikan 20 detik lalu sudah offline (cepat abu-abu)",
           "xray:mati" not in det2 and "xray:segar" in det2)
@@ -233,6 +248,10 @@ def test_state():
           det2["vless:pesawat2"]["count"] == 1)
     check("2 device aktif bersamaan = 2 device",
           det2["xray:bersama"]["count"] == 2)
+    check("3 sesi DNSTT berurutan 5 detik = 1 device (bukan block)",
+          det2["vless:reconnect3"]["count"] == 1)
+    check("3 sesi bersamaan lama = 3 device",
+          det2["vless:bersama3"]["count"] == 3)
     open(log, "w").write(log_asli)
     # XHTTP terbaru (type=xhttp mode=auto host) + HTTPUpgrade/gRPC
     # output VLESS/VMess/Trojan sama terminal, sinkron inbound xhttp.
@@ -317,6 +336,13 @@ def test_http(state_dir):
               'on-dot' in akun
               and "● Online • 2 IP/device" in akun
               and 'off-dot' in akun and "○ Offline" in akun)
+        # Badge Block hanya akun Xray: SSH nama sama tidak ikut.
+        RzState(state_dir, mock=True).block_user("aku")
+        akun_block = req("/akun")
+        check("badge Block hanya Xray, SSH nama sama bersih",
+              akun_block.count("⛔ Block") == 1
+              and "SSH • exp" in akun_block)
+        RzState(state_dir, mock=True).unblock_user("aku")
         sis = req("/sistem")
         check("info server lengkap dashboard+sistem",
               all(x in dash for x in ("Info Server", "OS", "CPU", "RAM",
