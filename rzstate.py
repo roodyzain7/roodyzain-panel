@@ -960,15 +960,48 @@ class RzState:
             open(os.path.join(d,user),"w").write("# mock block\n"); return
         r=subprocess.run([os.environ.get("RZ_LIMITIP_BIN","limitip"),"lock",user],capture_output=True,text=True,timeout=60)
         if r.returncode!=0: raise StateError("Block gagal: "+(r.stdout+r.stderr)[-300:])
+    @staticmethod
+    def _device_count(times):
+        """Jumlah device bersamaan dari {identitas:(pertama,terakhir)}.
+
+        Bukan jumlah IP/sesi kumulatif jendela 10 menit: 1 HP mode
+        pesawat/reconnect DNSTT berganti IP/port berurutan adalah
+        1 device. Identitas hanya dihitung device lain bila masa
+        aktifnya benar-benar tumpang tindih lama (>45 detik, di luar
+        masa drain koneksi lama), mulai hampir bersamaan, atau
+        muncul di tengah masa aktif panjang identitas lain."""
+        items=sorted(times.values())
+        if not items: return 1
+        def concurrent(a,b):
+            overlap=min(a[1],b[1])-max(a[0],b[0])
+            if overlap<0: return False
+            if overlap>45: return True
+            if abs(a[0]-b[0])<=10: return True
+            # Titik singkat di tengah aktif panjang identitas lain.
+            for p,q in ((a,b),(b,a)):
+                if p[0]==p[1] and q[1]-q[0]>=90 and \
+                        p[0]-q[0]>45 and q[1]-p[0]>45:
+                    return True
+            return False
+        tracks=[]
+        for it in items:
+            for tr in tracks:
+                if not any(concurrent(it,old) for old in tr):
+                    tr.append(it); break
+            else:
+                tracks.append([it])
+        return len(tracks)
     def online_detail(self, minutes=None):
         """{user:{ips,sessions,count}}; sesi SlowDNS/DNSTT dihitung dari
         port sumber internal yang persisten per tunnel (IP asli tidak
-        terlihat), IP publik unik untuk WS/gRPC langsung."""
+        terlihat), IP publik unik untuk WS/gRPC langsung. count =
+        device bersamaan (mode pesawat ganti IP bukan device baru)."""
         raw=self.online_ips(minutes,detail=True)
         out={}
         for u,d in raw.items():
             ips=d["ips"]; ses=d["sessions"]
-            out[u]={"ips":ips,"sessions":ses,"count":max(1,len(ips)+len(ses))}
+            out[u]={"ips":ips,"sessions":ses,
+                    "count":self._device_count(d.get("times",{}))}
         return out
     def online_ips(self, minutes=None, detail=False):
         """{user: {IP publik}} yang aktif dalam jendela menit terakhir.
@@ -1006,10 +1039,15 @@ class RzState:
                     full=m.group(7); src = re.sub(r":\d+$", "", full).strip("[]")
                     port=full.rsplit(":",1)[-1]
                     if detail:
-                        d=out.setdefault(m.group(8),{"ips":set(),"sessions":set()})
-                        if self._ip_publik(src): d["ips"].add(src)
+                        d=out.setdefault(m.group(8),{"ips":set(),"sessions":set(),"times":{}})
+                        ident=None
+                        if self._ip_publik(src):
+                            d["ips"].add(src); ident="ip:"+src
                         elif re.match(r"(127\.|10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)",src) and ("dnstt" in ln or "slowdns" in ln or "[" not in ln) and port.isdigit():
-                            d["sessions"].add(port)
+                            d["sessions"].add(port); ident="sesi:"+port
+                        if ident:
+                            a,b=d["times"].get(ident,(ts,ts))
+                            d["times"][ident]=(min(a,ts),max(b,ts))
                     else:
                         ips = out.setdefault(m.group(8), set())
                         if self._ip_publik(src): ips.add(src)
@@ -1027,9 +1065,13 @@ class RzState:
                         continue
                     m = re.search(r"\(([^)]+)\)\s*$", ln)
                     if detail:
-                        d=out.setdefault(p[0],{"ips":set(),"sessions":set()})
-                        if m and self._ip_publik(m.group(1)): d["ips"].add(m.group(1))
-                        elif m: d["sessions"].add(m.group(1))
+                        d=out.setdefault(p[0],{"ips":set(),"sessions":set(),"times":{}})
+                        if m and self._ip_publik(m.group(1)):
+                            d["ips"].add(m.group(1))
+                            d["times"]["ip:"+m.group(1)]=(time.time(),time.time())
+                        elif m:
+                            d["sessions"].add(m.group(1))
+                            d["times"]["sesi:"+m.group(1)]=(time.time(),time.time())
                     else:
                         ips = out.setdefault(p[0], set())
                         if m and self._ip_publik(m.group(1)): ips.add(m.group(1))

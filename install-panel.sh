@@ -148,7 +148,7 @@ if [ -n "$PASSWORD_BARU" ]; then
     echo "  Password panel: ${PASSWORD_BARU}"
 fi
 echo "  Lalu tekan Start Installation di panel untuk memasang"
-echo "  HAProxy + Nginx + Xray + SlowDNS (menu terminal tetap ada)."
+echo "  HAProxy + Nginx + Xray + SlowDNS (fokus panel, tanpa menu terminal)."
 echo ""
 echo "  PERINGATAN port 3000: bila halaman tidak terbuka, port 3000"
 echo "  ketutup firewall cloud. Buka TCP 3000 di security group"

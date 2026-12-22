@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from rzstate import RzState, StateError, DOMAIN_RE, PROTOS
 
-VERSION = "1.2.0"
+VERSION = "1.2.4"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("RZ_PANEL_DATA", "/var/lib/roodyzain-panel")
 STATE = RzState()
@@ -276,7 +276,7 @@ class Installer:
         # dengan HOME=/, acme.sh lalu terinstall ke /.acme.sh dan
         # installer bahan gagal mencari /root/.acme.sh/acme.sh
         # (kejadian live noob 22 Des 2026).
-        env = dict(os.environ, RZ_DOMAIN=domain,
+        env = dict(os.environ, RZ_PANEL_ONLY="1", RZ_DOMAIN=domain,
                    RZ_DOMAIN_DNSTT=domain_dnstt, RZ_REPO_DIR=repo,
                    HOME="/root", USER="root", LOGNAME="root",
                    TERM="dumb", NO_COLOR="1",
@@ -326,8 +326,7 @@ class Installer:
                 "AKTIF di log. Panel: https://%s/panel/" % domain)
             return "selesai dengan catatan (belum lengkap)"
         self._penutup("✅ INSTALASI SELESAI",
-                      "Panel: https://%s/panel/ (menu terminal tetap: "
-                      "ketik menu)" % domain)
+                      "Panel: https://%s/panel/" % domain)
         return "sukses"
 
 
@@ -1500,7 +1499,7 @@ kedua tampil di output akun.</p>
 <input name="domain" value="%s" required>
 <button class="btn ghost">Simpan Domain</button></form>
 <p class="mut" style="margin-top:8px">Ganti domain penuh termasuk
-sertifikat tetap lewat menu terminal (Features → Ganti Domain).</p>
+sertifikat lewat Features → Ganti Domain.</p>
 </section>
 <section class="card"><b>Notifikasi Telegram</b>
 <div class="row"><span>Status</span><b>%s</b></div>
@@ -1522,7 +1521,7 @@ dikirim ke bot Telegram pemilik sendiri. Token disimpan mode 600,
 tidak pernah ditampilkan utuh.</p></section>
 <section class="card"><b>Tema Warna</b>
 <form method="post" action="/panel/pengaturan/tema">%s
-<label>Tema panel + menu terminal</label>
+<label>Tema panel</label>
 <select name="theme">%s</select>
 <button class="btn ghost">Ganti Tema</button></form></section>
 <section class="card"><b>Cek Update Otomatis</b>
@@ -1545,7 +1544,7 @@ di Dashboard; update tetap manual lewat Features.</p></section>
 <form method="post" action="/panel/pengaturan/update-check">%s
 <button class="btn ghost">Cek Update Panel</button></form>
 <div class="row" style="margin-top:8px"><span>Menu terminal (password)</span>
-<span class="ok">Tetap ada — ketik menu</span></div>
+<span class="ok">Tidak dipasang — fokus panel</span></div>
 <div class="row"><span>Installer bahan</span>
 <a href="/panel/installer">Start Installation ›</a></div>
 </section>

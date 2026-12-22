@@ -178,6 +178,35 @@ def test_state():
           situs_aku["total"] == 5
           and dict(situs_aku["per_user"])["aku"] == 5
           and dict(situs_aku["per_user"])["ikhsan"] == 2)
+    # Mode pesawat: 1 HP ganti IP/sesi DNSTT berurutan = 1 device,
+    # bukan 4. Dua identitas aktif tumpang tindih lama = 2 device.
+    def ts_ago(sec):
+        return time.strftime("%Y/%m/%d %H:%M:%S",
+                             time.localtime(time.time() - sec))
+    log_asli = open(log).read()
+    with open(log, "w") as f:
+        for i, sec in enumerate((480, 360, 240, 120)):
+            f.write("%s.1 from tcp:203.0.113.%d:1111 accepted "
+                    "tcp:1.1.1.1:443 email: pesawat\n" % (ts_ago(sec), 20 + i))
+            f.write("%s.1 from tcp:127.0.0.1:%d accepted "
+                    "tcp:1.1.1.1:443 [vless-dnstt >> direct] "
+                    "email: pesawat2\n" % (ts_ago(sec), 5000 + i))
+        f.write("%s.1 from tcp:203.0.113.30:1111 accepted "
+                "tcp:1.1.1.1:443 email: bersama\n" % ts_ago(300))
+        f.write("%s.1 from tcp:203.0.113.31:1111 accepted "
+                "tcp:1.1.1.1:443 email: bersama\n" % ts_ago(290))
+        f.write("%s.1 from tcp:203.0.113.30:1111 accepted "
+                "tcp:1.1.1.1:443 email: bersama\n" % ts_ago(60))
+        f.write("%s.1 from tcp:203.0.113.31:1111 accepted "
+                "tcp:1.1.1.1:443 email: bersama\n" % ts_ago(50))
+    det2 = st.online_detail()
+    check("mode pesawat 4 IP berurutan = 1 device",
+          det2["pesawat"]["count"] == 1)
+    check("reconnect DNSTT 4 sesi berurutan = 1 device",
+          det2["pesawat2"]["count"] == 1)
+    check("2 device aktif bersamaan = 2 device",
+          det2["bersama"]["count"] == 2)
+    open(log, "w").write(log_asli)
     # XHTTP terbaru (type=xhttp mode=auto host) + HTTPUpgrade/gRPC
     # output VLESS/VMess/Trojan sama terminal, sinkron inbound xhttp.
     st.create_account("vless", "xhttp01", 30, 2)
