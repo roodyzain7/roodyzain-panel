@@ -15,6 +15,7 @@ import sys
 import time
 
 CFG = os.environ.get("RZ_HAPROXY_CFG", "/etc/haproxy/haproxy.cfg")
+NGINX_CFG = os.environ.get("RZ_NGINX_CFG", "/etc/nginx/conf.d/xray.conf")
 ENV_FILE = os.environ.get("RZ_PANEL_ENV", "/etc/roodyzain-panel/panel.env")
 PORT = os.environ.get("RZ_PANEL_PORT", "3000")
 
@@ -23,6 +24,55 @@ USE = "    use_backend panel_backend if is_panel\n"
 BACKEND = ("\nbackend panel_backend\n"
            "    mode http\n"
            "    server rz_panel 127.0.0.1:%s check\n" % PORT)
+
+
+def apply_nginx_panel():
+    """HTTPS: HAProxy mode tcp menerima ssl_hello sebelum path HTTP
+    terbaca, jadi acl path /panel tidak kena dan trafik jatuh ke
+    nginx 18080 (404). Pasang location /panel/ di server 18080."""
+    if not os.path.isfile(NGINX_CFG):
+        return 0
+    text = open(NGINX_CFG).read()
+    marker = "    location / {\n        return 404;\n    }"
+    grpc_marker = "    location /vmess-grpc {"
+    if marker not in text and grpc_marker not in text:
+        print("Penanda nginx tidak ditemukan — routing nginx dilewati.")
+        return 0
+    loc = ("    location /panel/ {\n"
+           "        proxy_http_version 1.1;\n"
+           "        proxy_pass http://127.0.0.1:%s;\n"
+           "        proxy_set_header Host $host;\n"
+           "        proxy_set_header X-Real-IP $remote_addr;\n"
+           "        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n"
+           "        proxy_set_header X-Forwarded-Proto https;\n"
+           "        client_max_body_size 16m;\n"
+           "    }\n\n" % PORT)
+    # Browser negosiasi ALPN h2 -> HAProxy melempar ke nginx gRPC 1013,
+    # HTTP/1.1 -> nginx 18080. Panel harus ada di semua server nginx:
+    # buang blok lama lalu pasang ulang di tiap penanda (idempoten).
+    stripped = re.sub(r"(?ms)^    location /panel/ \{.*?^    \}\n\n?",
+                      "", text)
+    # Tiap server nginx (18080/1010/1013) punya penanda 404 sendiri.
+    new = stripped.replace(marker, loc + marker)
+    if new == text:
+        print("Routing nginx /panel/ sudah ada.")
+        return 0
+    backup = NGINX_CFG + ".bak-panel-" + time.strftime("%Y%m%d-%H%M%S")
+    shutil.copy2(NGINX_CFG, backup)
+    with open(NGINX_CFG, "w") as f:
+        f.write(new)
+    if shutil.which("nginx"):
+        r = subprocess.run(["nginx", "-t"], timeout=30,
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            shutil.copy2(backup, NGINX_CFG)
+            print("Config nginx tidak valid, rollback:\n"
+                  + (r.stdout + r.stderr))
+            return 1
+        subprocess.run(["systemctl", "reload", "nginx"],
+                       timeout=30, capture_output=True)
+    print("Routing nginx /panel/ terpasang (backup: %s)." % backup)
+    return 0
 
 
 def main():
@@ -55,6 +105,9 @@ def main():
         subprocess.run(["systemctl", "reload", "haproxy"],
                        timeout=30, capture_output=True)
         print("Routing /panel/ terpasang (backup: %s)." % backup)
+    rc = apply_nginx_panel()
+    if rc:
+        return rc
     # Tutup bootstrap: panel hanya di 127.0.0.1 di belakang HAProxy.
     if os.path.isfile(ENV_FILE):
         env = open(ENV_FILE).read()

@@ -166,6 +166,9 @@ class Installer:
         self.log_path = os.path.join(DATA_DIR, "installer.log")
 
     def log(self, text):
+        # Bersihkan kode warna ANSI dari installer bahan — di halaman
+        # log panel kode itu tampil mentah ([1;34m dll, 22 Des 2026).
+        text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text)
         with open(self.log_path, "a") as f:
             f.write(text if text.endswith("\n") else text + "\n")
 
@@ -247,8 +250,14 @@ class Installer:
             raise StateError("Password instalasi salah.")
         self.log("Password instalasi benar. Menjalankan installer bahan "
                  "(HAProxy/Nginx/Xray/SlowDNS)...")
+        # HOME wajib /root eksplisit: service systemd panel jalan
+        # dengan HOME=/, acme.sh lalu terinstall ke /.acme.sh dan
+        # installer bahan gagal mencari /root/.acme.sh/acme.sh
+        # (kejadian live noob 22 Des 2026).
         env = dict(os.environ, RZ_DOMAIN=domain,
                    RZ_DOMAIN_DNSTT=domain_dnstt, RZ_REPO_DIR=repo,
+                   HOME="/root", USER="root", LOGNAME="root",
+                   TERM="dumb", NO_COLOR="1",
                    DEBIAN_FRONTEND="noninteractive")
         # flock anti dobel + timeout anti-macet (maks 60 menit).
         proc = subprocess.Popen(
@@ -258,15 +267,23 @@ class Installer:
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         for ln in proc.stdout:
             self.log(ln.rstrip("\n"))
-        if proc.wait() != 0:
-            raise StateError("Installer bahan berhenti dengan error — "
-                             "lihat log di atas.")
-        self.log("Bahan terinstall. Memasang routing panel /panel/...")
+        rc = proc.wait()
+        # Routing panel dipasang WALAU installer bahan gagal di akhir:
+        # HAProxy/Nginx sudah tertimpa config bahan, tanpa routing
+        # panel 404 dari luar dan log di HP bengong (polling kena 404)
+        # padahal instalasi sudah berhenti (tes fresh noob 22 Des 2026).
+        self.log("Memasang routing panel /panel/...")
         routing = os.path.join(BASE_DIR, "apply-panel-routing.py")
         if os.path.isfile(routing):
-            r = subprocess.run(["python3", routing], timeout=60,
-                               capture_output=True, text=True)
-            self.log((r.stdout + r.stderr).strip() or "routing selesai")
+            try:
+                r = subprocess.run(["python3", routing], timeout=60,
+                                   capture_output=True, text=True)
+                self.log((r.stdout + r.stderr).strip() or "routing selesai")
+            except Exception as e:
+                self.log("Routing panel gagal: %s" % e)
+        if rc != 0:
+            raise StateError("Installer bahan berhenti dengan error — "
+                             "lihat log di atas.")
         self.log("INSTALASI SELESAI — panel: https://%s/panel/ "
                  "(menu terminal tetap: ketik menu)" % domain)
 
@@ -826,7 +843,7 @@ var offset=0,logEl=document.getElementById('log'),
     stEl=document.getElementById('status');
 function poll(){
  fetch('/panel/installer/log?offset='+offset)
-  .then(function(r){return r.json()})
+  .then(function(r){if(!r.ok)throw new Error(r.status);return r.json()})
   .then(function(d){
    if(d.log){if(offset===0)logEl.textContent='';
      logEl.textContent+=d.log;logEl.scrollTop=logEl.scrollHeight;}

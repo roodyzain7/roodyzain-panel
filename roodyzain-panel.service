@@ -6,6 +6,7 @@ After=network.target
 Type=simple
 WorkingDirectory=/opt/roodyzain-panel
 EnvironmentFile=/etc/roodyzain-panel/panel.env
+Environment=HOME=/root USER=root LOGNAME=root
 ExecStart=/usr/bin/python3 /opt/roodyzain-panel/panel.py
 Restart=always
 RestartSec=3
