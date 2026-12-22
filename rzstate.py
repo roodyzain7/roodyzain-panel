@@ -660,6 +660,9 @@ class RzState:
             secs.append(("◇ SSH",
                          "Host     : %s\nPort     : 443 / 80 / 22\n"
                          "Username : %s\nPassword : %s" % (dom, user, cid)))
+            secs.append(("◇ SSH UDPGW",
+                         "Host     : %s\nUDPGW    : 7100-7600\n"
+                         "Username : %s\nPassword : %s" % (dom, user, cid)))
         # Domain kedua: link WS TLS domain2 (sertifikat SAN kedua domain).
         dom2 = self._read("domain2")
         if dom2 and proto in ("vless", "vmess", "trojan", "shadowsocks"):

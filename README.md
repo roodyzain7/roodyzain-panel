@@ -19,7 +19,7 @@ curl -fsSL https://raw.githubusercontent.com/roodyzain7/roodyzain-panel/main/ins
 
 Yang terpasang baru panelnya. Buka `http://IP-VPS:3000/panel/`, login
 password panel yang ditampilkan installer, lalu tekan
-**Start Installation** — HAProxy, Nginx, Xray, dan SlowDNS dipasang dari
+**Start Installation** — HAProxy, Nginx, Xray, SlowDNS, dan UDPGW (badvpn 7100-7600) dipasang dari
 panel (log jalan langsung), tidak perlu install lewat terminal semua.
 Isi domain utama, domain DNSTT DeemXray (kosong = `dnstt.<domain>`),
 dan password instalasi ROODYZAIN.
@@ -34,7 +34,7 @@ port 3000 ditutup otomatis dari luar.
 ## Menu panel
 
 - **Dashboard** — akun aktif, online 15 menit, trafik, expired ≤ 3 hari,
-  status Xray/HAProxy/Nginx/SlowDNS.
+  status Xray/HAProxy/Nginx/SlowDNS/UDPGW.
 - **Buat Akun** — VLESS / VMess / Trojan / Shadowsocks / Hysteria2 / SSH.
   Urutan sama menu terminal: User → Masa aktif → Limit IP (0 = Bebas,
   kosong = default). Trojan passwordnya UUID, Shadowsocks acak.
@@ -45,7 +45,8 @@ port 3000 ditutup otomatis dari luar.
 - **Output Akun** — format ◇, tiap link tombol **Salin** sekali ketuk:
   WS TLS/non-TLS, gRPC, HTTPUpgrade, XHTTP terbaru (type=xhttp
   mode=auto, TLS/non-TLS), SlowDNS HC (VLESS/SSH, type NULL), 1FTunnel,
-  DNSTT DeemXray (VLESS saja, type DNS CAA). Tanpa DNSTT VMess/Trojan,
+  DNSTT DeemXray (VLESS saja, type DNS CAA), SSH UDPGW 7100-7600.
+  Tanpa DNSTT VMess/Trojan,
   tanpa QR.
 - **SlowDNS** — status HC/1FTunnel/DNSTT, nameserver, public key,
   akun online, trial 1 hari, **edit nameserver** (HC, 1FTunnel Xray,
@@ -56,7 +57,8 @@ port 3000 ditutup otomatis dari luar.
   (padanan menu terminal Features [14] `sitestat`).
 - **Features** — Limit IP (default/user/auto-lock), Kuota, Guard,
   Cloudflare WARP, Backup/Restore, Domain Kedua, Ganti Domain +
-  sertifikat, Restart Service, Update Script + Update Panel.
+  sertifikat, UDPGW (status + restart), **Fix** (perbaiki service
+  yang mati / cek saja), Restart Service, Update Script + Update Panel.
   Pekerjaan lama jalan di latar dengan log di halaman Features.
 - **Sistem** — load CPU, RAM, disk, uptime, trafik, status service.
 - **Log Server** — 100 baris terakhir journal Xray/HAProxy/Nginx/

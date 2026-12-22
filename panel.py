@@ -95,6 +95,29 @@ def service_status(name):
         return "unknown"
 
 
+UDPGW_PORTS = (7100, 7200, 7300, 7400, 7500, 7600)
+
+
+def udpgw_status():
+    """[(port, status)] badvpn-udpgw per port (unit badvpn-<port>)."""
+    return [(port, service_status("badvpn-udpgw@%d" % port))
+            for port in UDPGW_PORTS]
+
+
+def udpgw_row():
+    sts = udpgw_status()
+    aktif = [str(port) for port, st in sts if st in ("active", "mock")]
+    if len(aktif) == len(sts):
+        cls, text = "ok", "● Jalan " + "-".join(
+            [str(UDPGW_PORTS[0]), str(UDPGW_PORTS[-1])])
+    elif aktif:
+        cls, text = "bad", "● Sebagian: " + ", ".join(aktif)
+    else:
+        cls, text = "bad", "● " + (sts[0][1] if sts else "unknown")
+    return ('<div class="row"><span>UDPGW</span>'
+            '<span class="%s">%s</span></div>' % (cls, esc(text)))
+
+
 def system_info():
     info = {"cpu_load": "-", "ram": "-", "ram_pct": 0,
             "disk": "-", "disk_pct": 0, "uptime": "-"}
@@ -188,6 +211,38 @@ def hapus_menu_terminal(root="/"):
     return terhapus
 
 
+def pastikan_udpgw():
+    """UDPGW nyala sesudah Start Installation: unit template
+    badvpn-udpgw@<port> (yang dicek script fix) + enable 7100-7600.
+    Binary dibangun bahan (RZ_INSTALL_BADVPN=1); tanpa binary dilewati."""
+    if not os.path.isfile("/usr/bin/badvpn-udpgw"):
+        return "binary badvpn-udpgw belum ada, UDPGW dilewati"
+    unit = "/etc/systemd/system/badvpn-udpgw@.service"
+    isi = ("[Unit]\nDescription=ROODYZAIN badvpn-udpgw UDP gateway "
+           "(port %i)\nAfter=network.target\n\n[Service]\n"
+           "Type=simple\nExecStart=/usr/bin/badvpn-udpgw "
+           "--listen-addr 127.0.0.1:%i --max-clients 1000\n"
+           "Restart=always\nRestartSec=3\n\n[Install]\n"
+           "WantedBy=multi-user.target\n")
+    try:
+        if not os.path.isfile(unit) or open(unit).read() != isi:
+            with open(unit, "w") as f:
+                f.write(isi)
+        subprocess.run(["systemctl", "daemon-reload"], timeout=30)
+        for port in (7100, 7200, 7300):
+            subprocess.run(["systemctl", "disable", "--now",
+                            "badvpn-%d" % port], timeout=30,
+                           capture_output=True)
+        for port in UDPGW_PORTS:
+            subprocess.run(["systemctl", "enable", "--now",
+                            "badvpn-udpgw@%d" % port], timeout=30,
+                           capture_output=True)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return "UDPGW gagal dinyalakan: %s" % e
+    aktif = [str(port) for port, st in udpgw_status() if st == "active"]
+    return "UDPGW aktif port: %s" % (", ".join(aktif) or "tidak ada")
+
+
 class Installer:
     """Start Installation: unduh repo roodyzain-vpn, verifikasi password
     instalasi terhadap hash di setup.sh, jalankan mode non-interaktif
@@ -262,7 +317,7 @@ class Installer:
             self.log("[DRY-RUN] Unduh repo roodyzain-vpn — dilewati.")
             self.log("[DRY-RUN] Verifikasi password instalasi — dilewati.")
             self.log("[DRY-RUN] bash setup.sh --background-run "
-                     "RZ_DOMAIN=%s RZ_DOMAIN_DNSTT=%s"
+                     "RZ_INSTALL_BADVPN=1 RZ_DOMAIN=%s RZ_DOMAIN_DNSTT=%s"
                      % (domain, domain_dnstt))
             self.log("[DRY-RUN] Pasang routing HAProxy /panel/ — dilewati.")
             self._penutup("✅ INSTALASI SELESAI (dry-run)")
@@ -307,12 +362,12 @@ class Installer:
         if not hmac.compare_digest(got, m.group(1)):
             raise StateError("Password instalasi salah.")
         self.log("Password instalasi benar. Menjalankan installer bahan "
-                 "(HAProxy/Nginx/Xray/SlowDNS)...")
+                 "(HAProxy/Nginx/Xray/SlowDNS/UDPGW)...")
         # HOME wajib /root eksplisit: service systemd panel jalan
         # dengan HOME=/, acme.sh lalu terinstall ke /.acme.sh dan
         # installer bahan gagal mencari /root/.acme.sh/acme.sh
         # (kejadian live noob 22 Des 2026).
-        env = dict(os.environ, RZ_DOMAIN=domain,
+        env = dict(os.environ, RZ_INSTALL_BADVPN="1", RZ_DOMAIN=domain,
                    RZ_DOMAIN_DNSTT=domain_dnstt, RZ_REPO_DIR=repo,
                    HOME="/root", USER="root", LOGNAME="root",
                    TERM="dumb", NO_COLOR="1",
@@ -329,6 +384,7 @@ class Installer:
                 belum_lengkap = True
             self.log(ln.rstrip("\n"))
         rc = proc.wait()
+        self.log(pastikan_udpgw())
         terhapus = hapus_menu_terminal()
         self.log("Menu terminal dihapus (fokus panel): %d item."
                  % len(terhapus))
@@ -997,7 +1053,7 @@ dipasang dari panel — tidak perlu install lewat terminal semua.</p>
 <div class="card stat"><b>%d</b><span>Expired ≤ 3 hari</span></div>
 </div>
 <section class="card"><b>Status service</b>
-%s%s%s%s
+%s%s%s%s%s
 <div class="row"><span>Panel</span><span class="ok">● Jalan v%s</span></div>
 </section>
 <p class="mut"><a href="/panel/sistem">Sistem ›</a> ·
@@ -1007,7 +1063,7 @@ dipasang dari panel — tidak perlu install lewat terminal semua.</p>
 """ % (upd_card, install_card, aktif, len(online), STATE.online_window(), traffic_text(), soon,
        svc_row("xray", "Xray"), svc_row("haproxy", "HAProxy"),
        svc_row("nginx", "Nginx"), svc_row("slowdns-1ftunnel", "SlowDNS"),
-       VERSION)
+       udpgw_row(), VERSION)
         self.send_html(page("Dashboard", body, "", flash))
 
     def buat_page(self, sid, flash=""):
@@ -1254,6 +1310,7 @@ subdomain domain lain asal record NS-nya menunjuk domain utama ini.</p>
                                ("dropbear", "Dropbear"),
                                ("semua", "Semua")))
         log = JOB.read()
+        udpgw_html = udpgw_row()
         body = """
 <h2>Features</h2>
 <section class="card"><b>Trial 1 hari</b>
@@ -1343,6 +1400,24 @@ kedua tampil di output akun.</p>
 <input name="domain" required placeholder="id.contoh.web.id">
 <button class="btn ghost">Ganti Domain + Sertifikat</button></form></section>
 
+<section class="card"><b>UDPGW</b>
+%s
+<p class="mut" style="margin:8px 0">Gateway UDP badvpn buat sesi SSH,
+port 7100-7600. Output akun SSH menampilkan UDPGW.</p>
+<form method="post" action="/panel/features/restart">%s
+<input type="hidden" name="svc" value="udpgw">
+<button class="btn ghost">Restart UDPGW</button></form></section>
+
+<section class="card"><b>Fix</b>
+<p class="mut" style="margin:8px 0">Perbaiki service yang mati
+(Xray/HAProxy/Nginx/SlowDNS/UDPGW/dll.) — hanya yang OFF direstart.</p>
+<form method="post" action="/panel/features/fix">%s
+<input type="hidden" name="mode" value="fix">
+<button class="btn">Fix — Perbaiki Service</button></form>
+<form method="post" action="/panel/features/fix">%s
+<input type="hidden" name="mode" value="check">
+<button class="btn ghost">Cek Saja (tanpa restart)</button></form></section>
+
 <section class="card"><b>Restart Service</b>
 <p class="mut" style="margin:8px 0">Ketuk service yang mau direstart.</p>
 %s</section>
@@ -1363,8 +1438,8 @@ kedua tampil di output akun.</p>
        esc(cmd_status(["guard", "status"])), csrf,
        esc(cmd_status(["warp", "status"])), csrf,
        backup_rows, csrf, esc(STATE.domain2() or "(belum ada)"),
-       csrf, csrf, esc(STATE.domain()), csrf, svc_btns,
-       csrf, csrf,
+       csrf, csrf, esc(STATE.domain()), csrf, udpgw_html, csrf, csrf,
+       csrf, svc_btns, csrf, csrf,
        " (berjalan...)" if JOB.running else "",
        esc(log or "(belum ada log)"))
         self.send_html(page("Features", body, "features", flash))
@@ -1388,7 +1463,12 @@ kedua tampil di output akun.</p>
             svc = form.get("svc", "")
             allowed = ("xray", "haproxy", "nginx", "slowdns-1ftunnel",
                        "hysteria2", "dropbear", "ssh")
-            if svc == "semua":
+            if svc == "udpgw":
+                JOB.start("Restart UDPGW", lambda: "\n".join(
+                    "badvpn-udpgw@%d: %s" % (port, run_cmd(
+                        ["systemctl", "restart", "badvpn-udpgw@%d" % port],
+                        timeout=60)) for port in UDPGW_PORTS))
+            elif svc == "semua":
                 JOB.start("Restart semua service", lambda: "\n".join(
                     "%s: %s" % (x, run_cmd(
                         ["systemctl", "restart", x], timeout=60))
@@ -1399,6 +1479,14 @@ kedua tampil di output akun.</p>
             else:
                 raise StateError("Service tidak dikenal.")
             return go("Restart dijalankan, lihat log.")
+        if act == "fix":
+            mode = form.get("mode", "fix")
+            if mode not in ("fix", "check"):
+                raise StateError("Mode fix tidak valid.")
+            cmd = ["fix"] if mode == "fix" else ["fix", "--check"]
+            JOB.start("Fix" if mode == "fix" else "Fix --check",
+                      lambda: run_cmd(cmd, timeout=600))
+            return go("Fix dijalankan, lihat log.")
         if act in ("guard", "warp", "autolock"):
             mode = form.get("mode", "")
             cmd = {"guard": ["guard", mode], "warp": ["warp", mode],
@@ -1513,11 +1601,11 @@ kedua tampil di output akun.</p>
 <div class="row"><span>Uptime</span><span class="mut">%s</span></div>
 <div class="row"><span>Trafik sejak boot</span><b>%s</b></div>
 </section>
-<section class="card"><b>Status service</b>%s%s%s%s</section>
+<section class="card"><b>Status service</b>%s%s%s%s%s</section>
 """ % (s["cpu_load"], s["ram"], s["ram_pct"], s["disk"], s["disk_pct"],
        s["uptime"], traffic_text(), svc_row("xray", "Xray"),
        svc_row("haproxy", "HAProxy"), svc_row("nginx", "Nginx"),
-       svc_row("slowdns-1ftunnel", "SlowDNS"))
+       svc_row("slowdns-1ftunnel", "SlowDNS"), udpgw_row())
         self.send_html(page("Sistem", body, "pengaturan"))
 
     def pengaturan_page(self, sid, flash=""):

@@ -83,6 +83,10 @@ def test_state():
     check("trojan limit bebas", st.limit_ip_get("aku") == 0)
     ssh = st.create_account("ssh", "ssh01", 30, 1, password="rahasia1")
     check("ssh tersimpan", ssh["id"] == "rahasia1")
+    ssh_secs = dict(st.output_sections(ssh))
+    check("output SSH UDPGW tampil",
+          "◇ SSH UDPGW" in ssh_secs
+          and "7100-7600" in ssh_secs["◇ SSH UDPGW"])
     check("output HC tampil SSH",
           any(t == "◇ SlowDNS HC" for t, _ in st.output_sections(ssh)))
     try:
@@ -375,6 +379,14 @@ def test_hapus_menu():
     open(os.path.join(root, "root/.bashrc"), "w").write(
         "export A=1\nmenu\n")
     panel_mod.hapus_menu_terminal(root)
+    check("udpgw status mock 7100-7600",
+          [port for port, _ in panel_mod.udpgw_status()] ==
+          [7100, 7200, 7300, 7400, 7500, 7600] and "UDPGW" in panel_mod.udpgw_row())
+    src = open(os.path.join(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))), "panel.py")).read()
+    check("installer nyalakan UDPGW + aksi Fix ada",
+          'RZ_INSTALL_BADVPN="1"' in src and 'act == "fix"' in src
+          and '"/panel/features/fix"' in src)
     check("menu terminal terhapus, pendukung tetap",
           not os.path.exists(os.path.join(root, "usr/bin/menu"))
           and not os.path.exists(os.path.join(root, "usr/bin/features"))
