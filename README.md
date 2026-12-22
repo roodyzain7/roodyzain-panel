@@ -35,16 +35,23 @@ port 3000 ditutup otomatis dari luar.
 
 - **Dashboard** — akun aktif, online 15 menit, trafik, expired ≤ 3 hari,
   status Xray/HAProxy/Nginx/SlowDNS.
-- **Buat Akun** — VLESS / VMess / Trojan / SSH. Urutan sama menu
-  terminal: User → Masa aktif → Limit IP (0 = Bebas, kosong = default).
-  Trojan passwordnya UUID. Client disinkron ke semua inbound
-  protokolnya (WS, gRPC, SlowDNS, HTTPUpgrade, XHTTP + mirror WS).
+- **Buat Akun** — VLESS / VMess / Trojan / Shadowsocks / Hysteria2 / SSH.
+  Urutan sama menu terminal: User → Masa aktif → Limit IP (0 = Bebas,
+  kosong = default). Trojan passwordnya UUID, Shadowsocks acak.
+  Client disinkron ke semua inbound protokolnya (WS, gRPC, SlowDNS,
+  HTTPUpgrade, XHTTP + mirror WS). **Trial 1 hari** sekali klik
+  (VLESS, limit IP 3).
 - **Akun** — daftar, expired, online, perpanjang, hapus.
 - **Output Akun** — format ◇, tiap link tombol **Salin** sekali ketuk:
   WS TLS/non-TLS, gRPC, SlowDNS HC (VLESS/SSH, type NULL), 1FTunnel,
   DNSTT DeemXray (VLESS saja, type DNS CAA). Tanpa DNSTT VMess/Trojan,
   tanpa QR.
-- **SlowDNS** — status HC/1FTunnel/DNSTT, nameserver, akun online.
+- **SlowDNS** — status HC/1FTunnel/DNSTT, nameserver, public key,
+  akun online, trial 1 hari.
+- **Features** — Limit IP (default/user/auto-lock), Kuota, Guard,
+  Cloudflare WARP, Backup/Restore, Ganti Domain + sertifikat,
+  Restart Service, Update Script + Update Panel dari GitHub.
+  Pekerjaan lama jalan di latar dengan log di halaman Features.
 - **Sistem** — load CPU, RAM, disk, uptime, trafik, status service.
 - **Pengaturan** — domain, backup database akun (unduh `.tar.gz`),
   cek update panel, installer bahan, keluar.
@@ -54,8 +61,8 @@ port 3000 ditutup otomatis dari luar.
 - OS didukung hanya **Ubuntu 20.04, Ubuntu 22.04, Debian 12**
   (sama bahan ROODYZAIN).
 - Login panel password saja (tanpa username), sesi 7 hari.
-- Ganti domain penuh termasuk sertifikat tetap lewat menu terminal
-  (Features → Ganti Domain); panel hanya menyimpan nama domain.
+- Ganti domain penuh termasuk sertifikat dari menu Features panel
+  (domain baru harus sudah mengarah ke VPS).
 - Output DNSTT DeemXray tampil bila bahan menyediakan domain DNSTT
   (`/etc/xray/dnstt-domain`); 1FTunnel tampil bila nameserver + public
   key bahan terbaca.

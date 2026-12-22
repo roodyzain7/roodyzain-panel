@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from rzstate import RzState, StateError, DOMAIN_RE, PROTOS
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("RZ_PANEL_DATA", "/var/lib/roodyzain-panel")
 STATE = RzState()
@@ -320,6 +320,81 @@ class Installer:
 
 
 INSTALLER = Installer()
+
+
+class Job:
+    """Pekerjaan latar Features (warp/guard/domain/update/restore):
+    satu-satu, log ke file, halaman Features menampilkan log terakhir."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.running = False
+        self.title = ""
+        self.log_path = os.path.join(DATA_DIR, "features.log")
+
+    def start(self, title, fn):
+        with self.lock:
+            if self.running:
+                raise StateError("Pekerjaan lain sedang berjalan: %s"
+                                 % self.title)
+            self.running = True
+            self.title = title
+        os.makedirs(DATA_DIR, exist_ok=True)
+        open(self.log_path, "w").write(title + "\n")
+        threading.Thread(target=self._run, daemon=True,
+                         args=(fn,)).start()
+
+    def _run(self, fn):
+        try:
+            out = fn()
+            self.log(out or "Selesai.")
+        except Exception as e:
+            self.log("[GAGAL] %s" % e)
+        finally:
+            self.running = False
+
+    def log(self, text):
+        text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", str(text))
+        with open(self.log_path, "a") as f:
+            f.write(text if text.endswith("\n") else text + "\n")
+
+    def read(self):
+        try:
+            return open(self.log_path, errors="ignore").read()[-8000:]
+        except OSError:
+            return ""
+
+
+JOB = Job()
+
+
+def run_cmd(args, timeout=120, env_extra=None, stdin_text=None):
+    """Jalankan perintah terminal ROODYZAIN non-interaktif, tangkap output."""
+    if DRY_RUN:
+        return "[DRY-RUN] " + " ".join(args)
+    env = dict(os.environ, HOME="/root", TERM="dumb", NO_COLOR="1")
+    if env_extra:
+        env.update(env_extra)
+    try:
+        r = subprocess.run(args, timeout=timeout, capture_output=True,
+                           text=True, env=env, input=stdin_text)
+    except FileNotFoundError:
+        raise StateError("Perintah '%s' belum terpasang di server ini."
+                         % args[0])
+    except subprocess.TimeoutExpired:
+        raise StateError("Perintah '%s' timeout %d detik."
+                         % (args[0], timeout))
+    out = (r.stdout + r.stderr).strip()
+    if r.returncode not in (0, 2):
+        raise StateError(out or ("Perintah gagal (kode %d)." % r.returncode))
+    return out or "Selesai."
+
+
+def cmd_status(args):
+    try:
+        return run_cmd(args, timeout=30).splitlines()[-1][:120]
+    except Exception as e:
+        return str(e)[:120]
+
 LOGIN_FAILS = {}
 
 
@@ -357,7 +432,7 @@ input,select{width:100%;background:#0b1220;border:1px solid #2a3d63;color:#fff;b
 .copy{margin-top:10px;width:100%;padding:10px;border-radius:10px;border:1px solid #2a3d63;background:#16263f;color:#fff;font-weight:700;cursor:pointer}
 .meter{height:8px;background:#0b1220;border-radius:99px;overflow:hidden;margin-top:8px}
 .meter i{display:block;height:100%;background:linear-gradient(90deg,#14b8a6,#2563eb)}
-nav{position:fixed;left:50%;transform:translateX(-50%);bottom:0;width:min(430px,100%);background:rgba(13,22,40,.97);border-top:1px solid #223353;display:grid;grid-template-columns:repeat(5,1fr);padding:9px 4px 12px;text-align:center;font-size:11px;color:#94a9c4;z-index:9}
+nav{position:fixed;left:50%;transform:translateX(-50%);bottom:0;width:min(430px,100%);background:rgba(13,22,40,.97);border-top:1px solid #223353;display:grid;grid-template-columns:repeat(6,1fr);padding:9px 4px 12px;text-align:center;font-size:11px;color:#94a9c4;z-index:9}
 nav a{color:#94a9c4;text-decoration:none}nav b{display:block;font-size:19px;margin-bottom:3px}
 nav .on{color:#2dd4bf}
 .flash{background:#123524;border:1px solid #14532d;color:#86efac;border-radius:14px;padding:12px;margin-top:14px;font-size:13px}
@@ -374,6 +449,7 @@ def esc(s):
 def page(title, body, active="", flash="", flash_err=False):
     nav_items = [("", "⌂", "Dashboard"), ("buat", "＋", "Buat"),
                  ("akun", "☰", "Akun"), ("slowdns", "◉", "SlowDNS"),
+                 ("features", "✦", "Features"),
                  ("pengaturan", "⚙", "Atur")]
     nav = "".join(
         '<a href="%s" class="%s"><b>%s</b>%s</a>'
@@ -480,12 +556,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self.buat_page(sid, flash)
             if path == "/akun":
                 return self.akun_page(flash)
-            m = re.match(r"^/akun/(vless|vmess|trojan|ssh)/([a-z0-9_-]+)$",
+            m = re.match(r"^/akun/(vless|vmess|trojan|shadowsocks|hysteria2|ssh)/([a-z0-9_-]+)$",
                          path)
             if m:
                 return self.output_page(sid, m.group(1), m.group(2), flash)
             if path == "/slowdns":
-                return self.slowdns_page()
+                return self.slowdns_page(sid, flash)
+            if path == "/features":
+                return self.features_page(sid, flash)
             if path == "/sistem":
                 return self.sistem_page()
             if path == "/pengaturan":
@@ -536,7 +614,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.redirect("/panel/akun/%s/%s?msg=%s" % (
                     acc["proto"], acc["user"],
                     urllib.parse.quote("Akun berhasil dibuat")))
-            m = re.match(r"^/akun/(vless|vmess|trojan|ssh)/"
+            m = re.match(r"^/akun/(vless|vmess|trojan|shadowsocks|hysteria2|ssh)/"
                          r"([a-z0-9_-]+)/(hapus|renew)$", path)
             if m:
                 proto, user, act = m.groups()
@@ -557,6 +635,13 @@ class Handler(BaseHTTPRequestHandler):
                                          "terminal."))
             if path == "/pengaturan/update-check":
                 return self.update_check()
+            if path == "/trial":
+                acc = STATE.create_trial()
+                return self.redirect("/panel/akun/vless/%s?msg=%s" % (
+                    acc["user"], urllib.parse.quote(
+                        "Trial 1 hari berhasil dibuat")))
+            if path.startswith("/features/"):
+                return self.features_action(sid, path, form)
             if path == "/installer/start":
                 INSTALLER.start(form.get("domain", "").strip().lower(),
                                 form.get("domain_dnstt", "").strip().lower(),
@@ -646,9 +731,12 @@ dipasang dari panel — tidak perlu install lewat terminal semua.</p>
         self.send_html(page("Dashboard", body, "", flash))
 
     def buat_page(self, sid, flash=""):
+        labels = {"vless": "VLESS", "vmess": "VMess", "trojan": "Trojan",
+                  "shadowsocks": "Shadowsocks", "hysteria2": "Hysteria2",
+                  "ssh": "SSH"}
         chips = "".join(
             '<button type="button" class="chip%s" data-proto="%s">%s</button>'
-            % (" on" if p == "vless" else "", p, p.upper())
+            % (" on" if p == "vless" else "", p, labels[p])
             for p in PROTOS)
         body = """
 <h2>Buat Akun</h2>
@@ -658,16 +746,22 @@ dipasang dari panel — tidak perlu install lewat terminal semua.</p>
 <label>Protokol</label><div class="chips">%s</div>
 <label>Username</label>
 <input name="user" maxlength="32" required placeholder="pembeli01">
-<div id="pwrow" style="display:none"><label>Password SSH</label>
-<input name="password" maxlength="32" placeholder="1-32 karakter"></div>
+<div id="pwrow" style="display:none"><label id="pwlabel">Password</label>
+<input name="password" maxlength="64"
+ placeholder="kosong = dibuatkan (Hysteria2)"></div>
 <label>Masa aktif (hari)</label>
 <input name="days" type="number" min="1" max="3650" value="30" required>
 <label>Limit IP (0 = Bebas, kosong = default %d)</label>
 <input name="limit_ip" type="number" min="0" max="100" placeholder="%d">
 <button class="btn">Buat Akun</button></form>
 <p class="mut" style="margin-top:10px">Urutan sama menu terminal:
-User → Masa aktif → Limit IP. Trojan passwordnya UUID.</p>
+User → Masa aktif → Limit IP. Trojan passwordnya UUID, Shadowsocks acak 16 karakter.</p>
 </section>
+<section class="card"><b>Trial 1 hari</b>
+<p class="mut" style="margin:8px 0">Sekali klik, akun VLESS trial
+1 hari limit IP 3.</p>
+<form method="post" action="/panel/trial">%s
+<button class="btn ghost">Buat Trial 1 Hari</button></form></section>
 <script>
 document.querySelectorAll('.chip').forEach(function(c){
  c.onclick=function(){
@@ -675,10 +769,11 @@ document.querySelectorAll('.chip').forEach(function(c){
   c.classList.add('on');
   document.getElementById('proto').value=c.dataset.proto;
   document.getElementById('pwrow').style.display=
-    c.dataset.proto==='ssh'?'block':'none';
+    (c.dataset.proto==='ssh'||c.dataset.proto==='hysteria2')?'block':'none';
+  document.getElementById('pwlabel').textContent=c.dataset.proto==='ssh'?'Password SSH':'Password Hysteria2 (kosong = acak)';
  };});
 </script>""" % (csrf_field(sid), chips, STATE.limit_ip_default(),
-               STATE.limit_ip_default())
+               STATE.limit_ip_default(), csrf_field(sid))
         self.send_html(page("Buat Akun", body, "buat", flash))
 
     def akun_page(self, flash=""):
@@ -748,9 +843,10 @@ document.querySelectorAll('[data-copy]').forEach(function(b){
                proto, user, esc(user), csrf_field(sid))
         self.send_html(page("Output " + user, body, "akun", flash))
 
-    def slowdns_page(self):
+    def slowdns_page(self, sid=None, flash=""):
         sd = STATE.slowdns_info()
-        rows = [svc_row("slowdns-1ftunnel", "SlowDNS 1FTunnel")]
+        rows = [svc_row("slowdns-1ftunnel", "SlowDNS (HC+1FTunnel+DNSTT)"),
+                svc_row("xray", "Xray DNSTT")]
         if sd["x1ft_domain"]:
             rows.append('<div class="row"><span>Nameserver 1FTunnel</span>'
                         '<span class="mut">%s</span></div>'
@@ -765,11 +861,285 @@ document.querySelectorAll('[data-copy]').forEach(function(b){
                         % esc(sd["dnstt_domain"]))
         rows.append('<div class="row"><span>Akun online 15 menit</span>'
                     '<b>%d</b></div>' % len(STATE.online_users()))
-        body = ("<h2>SlowDNS</h2><section class=\"card\">%s"
+        if sd.get("pubkey"):
+            rows.append('<div class="row"><span>Public key 1FTunnel</span>'
+                        '<span class="mut">%s…</span></div>'
+                        % esc(sd["pubkey"][:16]))
+        if sd.get("hc_pubkey"):
+            rows.append('<div class="row"><span>Public key HC</span>'
+                        '<span class="mut">%s…</span></div>'
+                        % esc(sd["hc_pubkey"][:16]))
+        trial = ""
+        if sid:
+            trial = ('<section class="card"><b>Trial 1 hari</b>'
+                     '<form method="post" action="/panel/trial">%s'
+                     '<button class="btn">Buat Trial 1 Hari</button>'
+                     '</form></section>' % csrf_field(sid))
+        body = ("<h2>Status SlowDNS</h2><section class=\"card\">%s"
                 "<p class=\"mut\" style=\"margin-top:10px\">Output akun "
-                "HC (VLESS/SSH, type NULL) + 1FTunnel + DNSTT DeemXray VLESS type CAA.</p>"
-                "</section>" % "".join(rows))
-        self.send_html(page("SlowDNS", body, "slowdns"))
+                "HC (VLESS/SSH, type NULL) + 1FTunnel + DNSTT DeemXray "
+                "VLESS type CAA, MTU 1200.</p></section>%s"
+                % ("".join(rows), trial))
+        self.send_html(page("SlowDNS", body, "slowdns", flash))
+
+    # ---- Features ----
+    def features_page(self, sid, flash=""):
+        csrf = csrf_field(sid)
+        quota = STATE.quota_list()
+        quota_rows = "".join(
+            '<div class="row"><span>%s</span><span class="mut">%s</span></div>'
+            % (esc(u), "tanpa batas" if g == 0 else "%d GB" % g)
+            for u, g in sorted(quota.items())) or \
+            '<p class="mut">Belum ada kuota diset.</p>'
+        backups = []
+        try:
+            backups = sorted(
+                [f for f in os.listdir("/root")
+                 if f.startswith("roodyzain-backup") and
+                 f.endswith(".tar.gz")], reverse=True)[:10]
+        except OSError:
+            pass
+        backup_rows = "".join(
+            '<div class="row"><span class="mut">%s</span>'
+            '<form method="post" action="/panel/features/restore" '
+            'onsubmit="return confirm(\'Restore %s? Config sekarang '
+            'ditimpa.\')">%s<input type="hidden" name="file" value="%s">'
+            '<button class="chip">Restore</button></form></div>'
+            % (esc(f), esc(f), csrf, esc(f)) for f in backups) or \
+            '<p class="mut">Belum ada backup di /root.</p>'
+        svc_btns = "".join(
+            '<form method="post" action="/panel/features/restart" '
+            'style="display:inline">%s<input type="hidden" name="svc" '
+            'value="%s"><button class="chip">%s</button></form> '
+            % (csrf, svc, label)
+            for svc, label in (("xray", "Xray"), ("haproxy", "HAProxy"),
+                               ("nginx", "Nginx"),
+                               ("slowdns-1ftunnel", "SlowDNS"),
+                               ("hysteria2", "Hysteria2"),
+                               ("dropbear", "Dropbear"),
+                               ("semua", "Semua")))
+        log = JOB.read()
+        body = """
+<h2>Features</h2>
+<section class="card"><b>Trial 1 hari</b>
+<p class="mut" style="margin:8px 0">Sekali klik: akun VLESS trial
+1 hari, limit IP 3, output lengkap HC + 1FTunnel + DNSTT.</p>
+<form method="post" action="/panel/trial">%s
+<button class="btn">Buat Trial 1 Hari</button></form></section>
+
+<section class="card"><b>Limit IP</b>
+<div class="row"><span>Default sekarang</span><b>%d IP</b></div>
+<form method="post" action="/panel/features/limit-default">%s
+<label>Limit IP default (0 = bebas)</label>
+<input name="limit" type="number" min="0" max="100" required>
+<button class="btn ghost">Simpan Default</button></form>
+<form method="post" action="/panel/features/limit-user">%s
+<label>Username</label><input name="user" maxlength="32" required>
+<label>Limit IP user (0 = bebas)</label>
+<input name="limit" type="number" min="0" max="100" required>
+<button class="btn ghost">Simpan Limit User</button></form>
+<form method="post" action="/panel/features/autolock">%s
+<label>Auto-lock akun melebihi limit</label>
+<select name="mode"><option value="on">Nyala</option>
+<option value="off">Mati</option></select>
+<button class="btn ghost">Terapkan Auto-lock</button></form></section>
+
+<section class="card"><b>Kuota</b>%s
+<form method="post" action="/panel/features/quota">%s
+<label>Username</label><input name="user" maxlength="32" required>
+<label>Kuota GB (0 = tanpa batas)</label>
+<input name="gb" type="number" min="0" required>
+<button class="btn ghost">Simpan Kuota</button></form>
+<p class="mut" style="margin-top:8px">Kuota ambang laporan dari
+jumlah koneksi, sama seperti menu terminal.</p></section>
+
+<section class="card"><b>Guard</b>
+<div class="row"><span>Status</span><span class="mut">%s</span></div>
+<form method="post" action="/panel/features/guard">%s
+<select name="mode"><option value="on">Nyalakan</option>
+<option value="off">Matikan</option>
+<option value="scan">Pindai sekarang</option></select>
+<button class="btn ghost">Terapkan Guard</button></form></section>
+
+<section class="card"><b>Cloudflare WARP</b>
+<div class="row"><span>Status</span><span class="mut">%s</span></div>
+<form method="post" action="/panel/features/warp">%s
+<select name="mode"><option value="on">Nyalakan</option>
+<option value="off">Matikan</option></select>
+<button class="btn ghost">Terapkan WARP</button></form>
+<p class="mut" style="margin-top:8px">Buat VPS routing jelek;
+tidak memperbaiki SlowDNS RTO.</p></section>
+
+<section class="card"><b>Backup / Restore</b>%s
+<form method="post" action="/panel/features/backup">%s
+<button class="btn ghost">Buat Backup Sekarang</button></form>
+<div class="row" style="margin-top:8px"><span>Unduh state akun</span>
+<a href="/panel/pengaturan/backup">Unduh ›</a></div></section>
+
+<section class="card"><b>Ganti Domain</b>
+<div class="row"><span>Domain sekarang</span><b>%s</b></div>
+<form method="post" action="/panel/features/domain"
+ onsubmit="return confirm('Ganti domain + terbitkan sertifikat baru?')">%s
+<label>Domain baru (sudah mengarah ke VPS ini)</label>
+<input name="domain" required placeholder="id.contoh.web.id">
+<button class="btn ghost">Ganti Domain + Sertifikat</button></form></section>
+
+<section class="card"><b>Restart Service</b>
+<p class="mut" style="margin:8px 0">Ketuk service yang mau direstart.</p>
+%s</section>
+
+<section class="card"><b>Update</b>
+<form method="post" action="/panel/features/update-script">%s
+<select name="mode"><option value="check">Cek update script</option>
+<option value="update">Update script sekarang</option></select>
+<button class="btn ghost">Script ROODYZAIN</button></form>
+<form method="post" action="/panel/features/update-panel"
+ onsubmit="return confirm('Update panel? Panel restart sebentar.')">%s
+<button class="btn ghost">Update Panel dari GitHub</button></form></section>
+
+<h2>Log Features%s</h2>
+<pre class="log">%s</pre>
+""" % (csrf, STATE.limit_ip_default(), csrf, csrf, csrf,
+       quota_rows, csrf,
+       esc(cmd_status(["guard", "status"])), csrf,
+       esc(cmd_status(["warp", "status"])), csrf,
+       backup_rows, csrf, esc(STATE.domain()), csrf, svc_btns,
+       csrf, csrf,
+       " (berjalan...)" if JOB.running else "",
+       esc(log or "(belum ada log)"))
+        self.send_html(page("Features", body, "features", flash))
+
+    def features_action(self, sid, path, form):
+        act = path[len("/features/"):]
+        def go(msg):
+            return self.redirect("/panel/features?msg=" +
+                                 urllib.parse.quote(msg))
+        if act == "limit-default":
+            STATE.limit_ip_set_default(int(form.get("limit") or 0))
+            return go("Limit IP default disimpan.")
+        if act == "limit-user":
+            user = form.get("user", "").strip().lower()
+            STATE.limit_ip_set(user, int(form.get("limit") or 0))
+            return go("Limit IP %s disimpan." % user)
+        if act == "quota":
+            STATE.quota_set(form.get("user", ""), int(form.get("gb") or 0))
+            return go("Kuota disimpan.")
+        if act == "restart":
+            svc = form.get("svc", "")
+            allowed = ("xray", "haproxy", "nginx", "slowdns-1ftunnel",
+                       "hysteria2", "dropbear", "ssh")
+            if svc == "semua":
+                JOB.start("Restart semua service", lambda: "\n".join(
+                    "%s: %s" % (x, run_cmd(
+                        ["systemctl", "restart", x], timeout=60))
+                    for x in allowed))
+            elif svc in allowed:
+                JOB.start("Restart " + svc, lambda: run_cmd(
+                    ["systemctl", "restart", svc], timeout=60))
+            else:
+                raise StateError("Service tidak dikenal.")
+            return go("Restart dijalankan, lihat log.")
+        if act in ("guard", "warp", "autolock"):
+            mode = form.get("mode", "")
+            cmd = {"guard": ["guard", mode], "warp": ["warp", mode],
+                   "autolock": ["limitip", "autolock", mode]}[act]
+            if mode not in ("on", "off", "scan"):
+                raise StateError("Mode tidak valid.")
+            JOB.start("%s %s" % (act, mode),
+                      lambda: run_cmd(cmd, timeout=600))
+            return go("%s %s dijalankan, lihat log." % (act, mode))
+        if act == "backup":
+            JOB.start("Backup", lambda: run_cmd(
+                ["backup", "backup"], timeout=300))
+            return go("Backup dijalankan, lihat log.")
+        if act == "restore":
+            fname = os.path.basename(form.get("file", ""))
+            if not (fname.startswith("roodyzain-backup") and
+                    fname.endswith(".tar.gz")):
+                raise StateError("File backup tidak valid.")
+            JOB.start("Restore " + fname,
+                      lambda: self._restore_backup(fname))
+            return go("Restore dijalankan, lihat log.")
+        if act == "domain":
+            domain = form.get("domain", "").strip().lower()
+            if not DOMAIN_RE.match(domain):
+                raise StateError("Format domain tidak valid.")
+            JOB.start("Ganti domain " + domain, lambda: run_cmd(
+                ["manage-hostnames"], timeout=900,
+                stdin_text=domain + "\ny\n"))
+            return go("Ganti domain dijalankan, lihat log.")
+        if act == "update-script":
+            mode = form.get("mode", "check")
+            if mode not in ("check", "update"):
+                raise StateError("Mode tidak valid.")
+            JOB.start("Update script " + mode, lambda: run_cmd(
+                ["selfupdate", mode], timeout=900,
+                env_extra={"RZ_SELFUPDATE_AUTO": "1"}))
+            return go("Update script dijalankan, lihat log.")
+        if act == "update-panel":
+            JOB.start("Update panel", self._update_panel)
+            return go("Update panel dijalankan, lihat log.")
+        raise StateError("Aksi Features tidak dikenal.")
+
+    def _restore_backup(self, fname):
+        path = os.path.join("/root", fname)
+        if DRY_RUN:
+            return "[DRY-RUN] restore " + path
+        if not os.path.isfile(path):
+            raise StateError("File backup tidak ditemukan.")
+        with tarfile.open(path) as tf:
+            for m in tf.getmembers():
+                if m.name.startswith("/") or ".." in m.name.split("/"):
+                    raise StateError("Backup berisi path tidak aman.")
+            tf.extractall("/")
+        out = []
+        for svc in ("xray", "haproxy", "nginx"):
+            out.append("%s: %s" % (svc, run_cmd(
+                ["systemctl", "restart", svc], timeout=60)))
+        return "Restore selesai.\n" + "\n".join(out)
+
+    def _update_panel(self):
+        if DRY_RUN:
+            return "[DRY-RUN] update panel dari GitHub"
+        work = "/tmp/roodyzain-panel-update"
+        shutil.rmtree(work, ignore_errors=True)
+        os.makedirs(work)
+        tarball = os.path.join(work, "panel.tar.gz")
+        url = ("https://github.com/roodyzain7/roodyzain-panel/archive/"
+               "refs/heads/main.tar.gz")
+        req = urllib.request.Request(url, headers={"User-Agent": "rz-panel"})
+        with urllib.request.urlopen(req, timeout=120) as r, \
+                open(tarball, "wb") as f:
+            shutil.copyfileobj(r, f)
+        with tarfile.open(tarball) as tf:
+            for m in tf.getmembers():
+                if m.name.startswith("/") or ".." in m.name.split("/"):
+                    raise StateError("Tarball panel berisi path tidak aman.")
+            tf.extractall(work)
+        src = os.path.join(work, "roodyzain-panel-main")
+        files = ["panel.py", "rzstate.py", "apply-panel-routing.py",
+                 "install-panel.sh", "VERSION", "README.md"]
+        for fn in files:
+            if not os.path.isfile(os.path.join(src, fn)):
+                raise StateError("File panel %s tidak ditemukan." % fn)
+        for fn in ("panel.py", "rzstate.py"):
+            r = subprocess.run(["python3", "-m", "py_compile",
+                                os.path.join(src, fn)],
+                               capture_output=True, text=True, timeout=60)
+            if r.returncode != 0:
+                raise StateError("Panel baru gagal py_compile %s." % fn)
+        backup = os.path.join(
+            DATA_DIR, "backup-panel-" + time.strftime("%Y%m%d-%H%M%S"))
+        os.makedirs(backup, exist_ok=True)
+        for fn in files:
+            cur = os.path.join(BASE_DIR, fn)
+            if os.path.isfile(cur):
+                shutil.copy2(cur, os.path.join(backup, fn))
+            shutil.copy2(os.path.join(src, fn), cur)
+        subprocess.Popen(["bash", "-c",
+                          "sleep 2; systemctl restart roodyzain-panel"])
+        return ("Panel diperbarui, backup lama di %s. "
+                "Panel restart sebentar." % backup)
 
     def sistem_page(self):
         s = system_info()

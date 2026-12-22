@@ -28,15 +28,17 @@ def check(name, cond):
 def make_state(tmp):
     os.makedirs(tmp, exist_ok=True)
     inbounds = []
-    for proto in ("vless", "vmess", "trojan"):
+    for proto in ("vless", "vmess", "trojan", "ss"):
         for suffix in (("ws", "ws-proxy", "grpc", "slowdns", "dnstt",
                         "httpupgrade", "xhttp") if proto == "vless" else
+                       ("ws", "ws-proxy", "grpc") if proto == "ss" else
                        ("ws", "ws-proxy", "grpc", "slowdns",
                         "httpupgrade", "xhttp")):
             inbounds.append(
                 '{"tag":"%s-%s","port":10000,"protocol":"%s",'
                 '"settings":{"clients":[\n  // __RZ_CLIENTS__\n]}}'
-                % (proto, suffix, proto))
+                % (proto, suffix,
+                   "shadowsocks" if proto == "ss" else proto))
     with open(os.path.join(tmp, "config.json"), "w") as f:
         f.write('{"inbounds":[\n' + ",\n".join(inbounds) + "\n]}\n")
     open(os.path.join(tmp, "domain"), "w").write("id.contoh.web.id\n")
@@ -59,7 +61,7 @@ def test_state():
     cfg = open(os.path.join(tmp, "config.json")).read()
     check("vless sinkron semua inbound+mirror (7x)",
           cfg.count(acc["id"]) == 7)
-    check("marker config tetap ada", cfg.count("// __RZ_CLIENTS__") == 19)
+    check("marker config tetap ada", cfg.count("// __RZ_CLIENTS__") == 22)
     check("limitip.db tertulis", st.limit_ip_get("pembeli01") == 2)
     secs = dict(st.output_sections(acc))
     check("output WS tampil", "◇ VLESS WS TLS" in secs)
@@ -88,6 +90,34 @@ def test_state():
         check("duplikat ditolak", False)
     except StateError:
         check("duplikat ditolak", True)
+    ss = st.create_account("shadowsocks", "ss01", 30, 2)
+    cfg = open(os.path.join(tmp, "config.json")).read()
+    check("shadowsocks sinkron ss-ws+mirror+grpc (3x)",
+          cfg.count(ss["id"]) == 3)
+    check("output shadowsocks tampil",
+          any("Shadowsocks" in t for t, _ in st.output_sections(ss)))
+    hy_cfg = os.path.join(tmp, "hy2.yaml")
+    open(hy_cfg, "w").write("listen: :443\nauth:\n  type: userpass\n"
+                            "  userpass: {}\n")
+    os.environ["RZ_HYSTERIA_CONFIG"] = hy_cfg
+    hy = st.create_account("hysteria2", "hy01", 30, None)
+    check("hysteria2 masuk config+DB",
+          "hy01" in open(hy_cfg).read()
+          and st.get_account("hysteria2", "hy01") is not None)
+    check("output hysteria2 tampil",
+          any("Hysteria2" in t for t, _ in st.output_sections(hy)))
+    st.delete_account("hysteria2", "hy01")
+    check("hysteria2 terhapus config",
+          "hy01" not in open(hy_cfg).read())
+    trial = st.create_trial()
+    check("trial 1 hari limit 3",
+          trial["user"].startswith("trial")
+          and st.limit_ip_get(trial["user"]) == 3)
+    st.quota_set("pembeli01", 50)
+    check("kuota tersimpan", st.quota_list().get("pembeli01") == 50)
+    st.limit_ip_set_default(5)
+    check("limit default tersimpan", st.limit_ip_default() == 5)
+    st.limit_ip_set_default(2)
     renewed = st.renew_account("vless", "pembeli01", 30)
     check("renew menambah exp", renewed["exp"] > acc["exp"])
     st.delete_account("vless", "pembeli01")
@@ -157,6 +187,14 @@ def test_http(state_dir):
               all(x in req(p) for p, x in
                   [("/akun", "web01"), ("/slowdns", "1FTunnel"),
                    ("/sistem", "Sistem"), ("/pengaturan", "Backup")]))
+        feat = req("/features")
+        check("halaman features lengkap",
+              all(x in feat for x in
+                  ("Limit IP", "Kuota", "Guard", "WARP", "Backup",
+                   "Ganti Domain", "Restart Service", "Update",
+                   "Trial 1 hari")))
+        check("buat akun ada shadowsocks+hysteria2",
+              "Shadowsocks" in buat and "Hysteria2" in buat)
     finally:
         proc.terminate()
         try:

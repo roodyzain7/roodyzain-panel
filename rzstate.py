@@ -15,14 +15,17 @@ import fcntl
 import json
 import os
 import re
+import secrets
+import string
 import subprocess
 import tempfile
 import uuid
 from datetime import date, timedelta
 
 MARKER = "// __RZ_CLIENTS__"
-PROTOS = ("vless", "vmess", "trojan", "ssh")
-XRAY_PROTOS = ("vless", "vmess", "trojan")
+PROTOS = ("vless", "vmess", "trojan", "shadowsocks", "hysteria2", "ssh")
+XRAY_PROTOS = ("vless", "vmess", "trojan", "shadowsocks")
+SS_METHOD = "aes-128-gcm"
 # Semua inbound protokol (sinkron client ke semuanya yang ada di config).
 PROTO_INBOUNDS = {
     "vless": ["vless-ws", "vless-grpc", "vless-slowdns", "vless-dnstt",
@@ -31,9 +34,10 @@ PROTO_INBOUNDS = {
               "vmess-httpupgrade", "vmess-xhttp"],
     "trojan": ["trojan-ws", "trojan-grpc", "trojan-slowdns",
                "trojan-httpupgrade", "trojan-xhttp"],
+    "shadowsocks": ["ss-ws", "ss-grpc"],
 }
 WS_MIRROR = {"vless-ws": "vless-ws-proxy", "vmess-ws": "vmess-ws-proxy",
-             "trojan-ws": "trojan-ws-proxy"}
+             "trojan-ws": "trojan-ws-proxy", "ss-ws": "ss-ws-proxy"}
 USER_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
 DOMAIN_RE = re.compile(
     r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$")
@@ -70,6 +74,8 @@ class RzState:
         self._atomic_write(os.path.join(self.dir, "domain"), domain + "\n")
 
     def db_file(self, proto):
+        if proto == "hysteria2":
+            return os.path.join(self.dir, "hysteria2", ".hysteria.db")
         return os.path.join(self.dir, proto, ".%s.db" % proto)
 
     def _atomic_write(self, path, text):
@@ -248,6 +254,9 @@ class RzState:
     def client_json(proto, user, cid):
         if proto in ("vless", "vmess"):
             return '{"id":"%s","email":"%s"}' % (cid, user)
+        if proto == "shadowsocks":
+            return ('{"method":"%s","password":"%s","email":"%s"}'
+                    % (SS_METHOD, cid, user))
         return '{"password":"%s","email":"%s"}' % (cid, user)
 
     def xray_add_account(self, proto, user, cid):
@@ -310,7 +319,19 @@ class RzState:
         if not (0 <= limit_ip <= 100):
             raise StateError("Limit IP harus 0-100 (0 = bebas).")
 
-        if proto == "ssh":
+        if proto == "hysteria2":
+            cid = password or "".join(secrets.choice(
+                string.ascii_letters + string.digits) for _ in range(16))
+            if not (1 <= len(cid) <= 64) or any(c.isspace() for c in cid):
+                raise StateError("Password Hysteria2 1-64 karakter tanpa spasi.")
+            self._hy2_cfg("add", user, cid)
+            try:
+                self._db_add(proto, user, exp, cid)
+            except BaseException:
+                self._hy2_cfg("del", user)
+                raise
+            self._hy2_restart()
+        elif proto == "ssh":
             cid = password or ""
             if not (1 <= len(cid) <= 32):
                 raise StateError("Password SSH 1-32 karakter.")
@@ -322,8 +343,11 @@ class RzState:
                 self._ssh_delete_system(user)
                 raise
         else:
-            # Trojan baru passwordnya UUID (sama menu terminal).
-            cid = str(uuid.uuid4())
+            # Trojan baru passwordnya UUID; Shadowsocks password acak
+            # 16 karakter (sama menu terminal).
+            cid = ("".join(secrets.choice(
+                string.ascii_letters + string.digits) for _ in range(16))
+                if proto == "shadowsocks" else str(uuid.uuid4()))
             self.xray_add_account(proto, user, cid)
             try:
                 self._db_add(proto, user, exp, cid)
@@ -340,11 +364,15 @@ class RzState:
             raise StateError("Akun tidak ditemukan.")
         if proto == "ssh":
             self._ssh_delete_system(user)
+        elif proto == "hysteria2":
+            self._hy2_cfg("del", user)
         else:
             self.xray_del_account(proto, acc["id"])
         self._db_del(proto, user)
         self.limit_ip_del(user)
-        if proto != "ssh":
+        if proto == "hysteria2":
+            self._hy2_restart()
+        elif proto != "ssh":
             self.xray_restart()
 
     def renew_account(self, proto, user, days):
@@ -363,6 +391,94 @@ class RzState:
             subprocess.run(["chage", "-E", exp, user],
                            timeout=15, capture_output=True)
         return self.get_account(proto, user)
+
+
+    # ---------- Hysteria2 (config YAML auth.userpass) ----------
+    def _hy2_config(self):
+        return os.environ.get("RZ_HYSTERIA_CONFIG",
+                              "/etc/hysteria2/config.yaml")
+
+    def _hy2_cfg(self, op, user, password=""):
+        if self.mock and not os.path.isfile(self._hy2_config()):
+            return
+        try:
+            import yaml
+        except ImportError:
+            raise StateError("PyYAML tidak tersedia (python3-yaml).")
+        cfg = self._hy2_config()
+        try:
+            with open(cfg) as f:
+                data = yaml.safe_load(f) or {}
+        except OSError:
+            raise StateError("Config Hysteria2 tidak ditemukan: %s" % cfg)
+        auth = data.setdefault("auth", {})
+        if not isinstance(auth, dict):
+            raise StateError("Bagian auth config Hysteria2 rusak.")
+        up = auth.setdefault("userpass", {})
+        if not isinstance(up, dict):
+            raise StateError("auth.userpass config Hysteria2 rusak.")
+        if op == "add":
+            auth["type"] = "userpass"
+            up[user] = password
+        elif op == "del":
+            up.pop(user, None)
+        self._atomic_write(cfg, yaml.safe_dump(
+            data, sort_keys=False, default_flow_style=False,
+            allow_unicode=True))
+
+    def _hy2_restart(self):
+        if self.mock:
+            return
+        try:
+            subprocess.run(["systemctl", "restart", "hysteria2"],
+                           timeout=30, capture_output=True)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    # ---------- trial 1 hari ----------
+    def create_trial(self):
+        """Trial sekali klik: VLESS 1 hari, limit IP 3."""
+        for _ in range(20):
+            user = "trial" + secrets.token_hex(2)
+            if not self.get_account("vless", user):
+                return self.create_account("vless", user, 1, 3)
+        raise StateError("Gagal membuat nama trial unik.")
+
+    # ---------- kuota / limit default (Features) ----------
+    def quota_list(self):
+        out = {}
+        for ln in self._read("quota.db").splitlines():
+            parts = ln.split()
+            if len(parts) == 2 and parts[1].isdigit():
+                out[parts[0]] = int(parts[1])
+        return out
+
+    def quota_set(self, user, gb):
+        user = (user or "").strip().lower()
+        if not USER_RE.match(user):
+            raise StateError("Username tidak valid.")
+        gb = int(gb)
+        if not (0 <= gb <= 100000):
+            raise StateError("Kuota harus 0-100000 GB.")
+        rows = ["%s %d" % (u, g) for u, g in self.quota_list().items()
+                if u != user]
+        rows.append("%s %d" % (user, gb))
+        self._atomic_write(os.path.join(self.dir, "quota.db"),
+                           "\n".join(rows) + "\n")
+
+    def limit_ip_set_default(self, limit):
+        limit = int(limit)
+        if not (0 <= limit <= 100):
+            raise StateError("Limit IP default harus 0-100.")
+        text = self._read("limitip.conf")
+        if re.search(r"^IP_LIMIT=", text, re.M):
+            text = re.sub(r"^IP_LIMIT=.*$", "IP_LIMIT=%d" % limit,
+                          text, flags=re.M)
+        else:
+            text = (text + "\n" if text else "") + "IP_LIMIT=%d\n" % limit
+        if not text.endswith("\n"):
+            text += "\n"
+        self._atomic_write(os.path.join(self.dir, "limitip.conf"), text)
 
     def _ssh_create_system(self, user, password, exp):
         if self.mock:
@@ -471,6 +587,24 @@ class RzState:
             secs.append(("◇ Trojan WS non-TLS",
                          "trojan://%s@%s:80?security=none&type=ws&host=%s"
                          "&path=%%2Ftrojan#%s" % (cid, dom, dom, user)))
+        elif proto == "shadowsocks":
+            for label, port in (("WS TLS", 443), ("WS non-TLS", 80)):
+                raw = "%s:%s@%s:%d" % (SS_METHOD, cid, dom, port)
+                secs.append(("◇ Shadowsocks " + label,
+                             "ss://" + base64.b64encode(
+                                 raw.encode()).decode() + "#" + user +
+                             "\nMethod : %s\nPath   : /ss-ws" % SS_METHOD))
+            raw = "%s:%s@%s:443" % (SS_METHOD, cid, dom)
+            secs.append(("◇ Shadowsocks gRPC",
+                         "ss://" + base64.b64encode(raw.encode()).decode() +
+                         "?type=grpc&serviceName=ss-grpc#" + user))
+        elif proto == "hysteria2":
+            import urllib.parse as _up
+            secs.append(("◇ Hysteria2",
+                         "hysteria2://%s:%s@%s:443?insecure=0&sni=%s"
+                         "#Hysteria2-%s\nTransport : UDP\nPort      : 443"
+                         % (_up.quote(user, safe=""),
+                            _up.quote(cid, safe=""), dom, dom, user)))
         elif proto == "ssh":
             secs.append(("◇ SSH",
                          "Host     : %s\nPort     : 443 / 80 / 22\n"
