@@ -6,7 +6,8 @@
 # Yang dipasang HANYA panelnya (ringan, Python stdlib). Bahan
 # HAProxy/Nginx/Xray/SlowDNS dipasang sesudahnya dari panel lewat
 # tombol Start Installation — tidak perlu install lewat terminal semua.
-# Password panel: argumen pertama, atau dibuatkan zain+6hex.
+# Password panel: ditanyakan saat install (tulis sendiri, kosong =
+# dibuatkan zain+6hex), atau argumen pertama untuk install otomatis.
 # Mode bootstrap: panel membuka 0.0.0.0:3000 supaya bisa diakses
 # http://IP:3000/panel/ sebelum bahan terinstall. Sesudah Start
 # Installation berhasil, routing HAProxy /panel/ dipasang dan bind
@@ -72,6 +73,10 @@ if [ -f "$ENV_FILE" ] && grep -q '^RZ_PANEL_PASSWORD_HASH=' "$ENV_FILE"; then
     info "Password panel lama dipertahankan."
 else
     PASSWORD_BARU="${1:-}"
+    if [ -z "$PASSWORD_BARU" ] && [ -t 0 ]; then
+        echo ""
+        read -r -p "Password panel (tulis sendiri, kosong = dibuatkan otomatis): " PASSWORD_BARU || PASSWORD_BARU=""
+    fi
     if [ -z "$PASSWORD_BARU" ]; then
         PASSWORD_BARU="zain$(head -c 3 /dev/urandom | od -An -tx1 | tr -d ' \n')"
     fi
