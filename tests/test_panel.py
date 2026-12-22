@@ -124,6 +124,31 @@ def test_state():
     cfg = open(os.path.join(tmp, "config.json")).read()
     check("hapus bersih dari config", acc["id"] not in cfg)
     check("hapus bersih dari DB", st.get_account("vless", "pembeli01") is None)
+    # Online + IP/device dari access log (jendela limitip 10 menit).
+    now = time.strftime("%Y/%m/%d %H:%M:%S")
+    old = time.strftime("%Y/%m/%d %H:%M:%S", time.localtime(time.time() - 3600))
+    log = os.path.join(tmp, "access.log")
+    open(log, "w").write(
+        "%s.1 from tcp:203.0.113.7:1111 accepted tcp:1.1.1.1:443 "
+        "[vless-ws >> direct] email: aku\n"
+        "%s.2 from 203.0.113.8:2222 accepted tcp:1.1.1.1:443 email: aku\n"
+        "%s.3 from tcp:203.0.113.7:3333 accepted tcp:1.1.1.1:443 "
+        "email: aku\n"
+        "%s.4 from tcp:127.0.0.1:4444 accepted tcp:1.1.1.1:443 "
+        "email: ikhsan\n"
+        "%s.5 from tcp:104.16.1.1:5555 accepted tcp:1.1.1.1:443 "
+        "email: ssh01\n"
+        "%s.6 from tcp:203.0.113.9:6666 accepted tcp:1.1.1.1:443 "
+        "email: lama\n" % (now, now, now, now, now, old))
+    os.environ["RZ_ACCESS_LOG"] = log
+    on = st.online_ips()
+    check("online hitung IP unik publik (2 IP)",
+          on.get("aku") == {"203.0.113.7", "203.0.113.8"})
+    check("online via internal/CF tetap online tanpa IP terbaca",
+          on.get("ikhsan") == set() and on.get("ssh01") == set())
+    check("di luar jendela tidak online", "lama" not in on)
+    check("online_users dari online_ips",
+          st.online_users() == {"aku", "ikhsan", "ssh01"})
     return tmp
 
 
@@ -183,6 +208,11 @@ def test_http(state_dir):
             time.sleep(0.2)
         check("installer dry-run selesai + log streaming",
               "INSTALASI SELESAI (dry-run)" in log)
+        akun = req("/akun")
+        check("akun online titik hijau + jumlah IP/device",
+              'class="on-dot"' in akun
+              and "● Online • 2 IP/device" in akun
+              and 'class="off-dot"' in akun and "○ Offline" in akun)
         check("halaman akun/slowdns/sistem/pengaturan",
               all(x in req(p) for p, x in
                   [("/akun", "web01"), ("/slowdns", "1FTunnel"),

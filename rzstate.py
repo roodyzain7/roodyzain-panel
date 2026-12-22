@@ -655,22 +655,99 @@ class RzState:
         return secs
 
     # ---------- online ----------
-    def online_users(self, minutes=15):
-        """Username yang terlihat di access log Xray N menit terakhir."""
+    def online_window(self):
+        """Jendela menit online: WINDOW_MIN limitip.conf, default 10
+        (sama jendela hitung limitip)."""
+        m = re.search(r"^WINDOW_MIN=([0-9]+)", self._read("limitip.conf"),
+                      re.M)
+        if m and int(m.group(1)) > 0:
+            return int(m.group(1))
+        return 10
+
+    @staticmethod
+    def _ip_publik(ip):
+        """IP device pembeli? Lewati localhost/privat (proxy/SlowDNS
+        internal) dan edge Cloudflare (berganti tiap koneksi, satu HP
+        terbaca ratusan IP) — pola sama scan_log limitip."""
+        if ":" in ip:  # IPv6: hanya lewati awalan edge Cloudflare
+            return not re.match(
+                r"(2400:cb00|2606:4700|2803:f800|2405:b500|2405:8100|"
+                r"2a06:98c0|2c0f:f248):", ip)
+        o = ip.split(".")
+        if len(o) != 4 or not all(x.isdigit() for x in o):
+            return False
+        a, b, c = int(o[0]), int(o[1]), int(o[2])
+        if a in (127, 10) or (a, b) == (192, 168) or \
+                (a == 172 and 16 <= b <= 31):
+            return False
+        cf = [(173, 245, 48, 63), (103, 21, 244, 247), (103, 22, 200, 203),
+              (103, 31, 4, 7), (141, 101, 64, 127), (108, 162, 192, 255),
+              (190, 93, 240, 255), (188, 114, 96, 111), (197, 234, 240, 243),
+              (198, 41, 128, 255), (131, 0, 72, 75)]
+        if any((a, b) == (x, y) and lo <= c <= hi for x, y, lo, hi in cf):
+            return False
+        if a == 162 and b in (158, 159):
+            return False
+        if a == 104 and 16 <= b <= 27:
+            return False
+        if a == 172 and 64 <= b <= 71:
+            return False
+        return True
+
+    def online_ips(self, minutes=None):
+        """{user: {IP publik}} yang aktif dalam jendela menit terakhir.
+
+        Sumber access log Xray, format per baris:
+        "2026/12/22 23:13:39.196288 from tcp:<IP>:<port> accepted ...
+        email: <user>" (awalan tcp:/udp: bisa absen di jalur PROXY).
+        User yang terlihat tapi IP-nya internal/CF (SlowDNS, DNSTT,
+        proxy oranye) tetap masuk dengan set kosong = online, jumlah
+        IP/device tidak terbaca dari log. SSH ditambah dari `who`.
+        """
         import time
+        if minutes is None:
+            minutes = self.online_window()
+        cutoff = time.time() - minutes * 60
+        out = {}
         log = os.environ.get("RZ_ACCESS_LOG", "/var/log/xray/access.log")
-        users = set()
         try:
-            cutoff = time.time() - minutes * 60
             with open(log, errors="ignore") as f:
                 for ln in f:
-                    m = re.search(r"email:\s*(\S+)", ln)
-                    if m:
-                        users.add(m.group(1))
-            # Log tanpa timestamp per baris yang andal: bila file tua,
-            # anggap tidak ada yang online.
-            if os.path.getmtime(log) < cutoff:
-                return set()
+                    m = re.match(
+                        r"(\d{4})/(\d{2})/(\d{2}) (\d{2}):(\d{2}):(\d{2})"
+                        r".*?\bfrom (?:tcp:|udp:)?(\S+) accepted .*"
+                        r"\bemail:\s*(\S+)", ln)
+                    if not m:
+                        continue
+                    try:
+                        ts = time.mktime(tuple(
+                            int(m.group(i)) for i in range(1, 7)) +
+                            (0, 0, -1))
+                    except (ValueError, OverflowError):
+                        continue
+                    if ts < cutoff:
+                        continue
+                    src = re.sub(r":\d+$", "", m.group(7)).strip("[]")
+                    ips = out.setdefault(m.group(8), set())
+                    if self._ip_publik(src):
+                        ips.add(src)
         except OSError:
             pass
-        return users
+        if not self.mock:
+            try:
+                r = subprocess.run(["who"], capture_output=True, text=True,
+                                   timeout=5)
+                for ln in r.stdout.splitlines():
+                    p = ln.split()
+                    if not p:
+                        continue
+                    ips = out.setdefault(p[0], set())
+                    m = re.search(r"\(([^)]+)\)\s*$", ln)
+                    if m and self._ip_publik(m.group(1)):
+                        ips.add(m.group(1))
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        return out
+
+    def online_users(self, minutes=None):
+        return set(self.online_ips(minutes))

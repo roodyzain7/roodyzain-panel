@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from rzstate import RzState, StateError, DOMAIN_RE, PROTOS
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("RZ_PANEL_DATA", "/var/lib/roodyzain-panel")
 STATE = RzState()
@@ -424,6 +424,10 @@ input,select{width:100%;background:#0b1220;border:1px solid #2a3d63;color:#fff;b
 .btn{width:100%;margin-top:16px;background:linear-gradient(135deg,#14b8a6,#2563eb);color:#fff;border:0;padding:14px;border-radius:14px;font-size:15px;font-weight:800;cursor:pointer}
 .btn.danger{background:#7f1d1d}.btn.ghost{background:#16263f;border:1px solid #2a3d63}
 .avatar{width:40px;height:40px;border-radius:12px;background:linear-gradient(135deg,#14b8a6,#2563eb);display:flex;align-items:center;justify-content:center;font-weight:800;flex:none}
+.avatar-wrap{position:relative;flex:none}
+.on-dot{position:absolute;right:-2px;bottom:-2px;width:13px;height:13px;border-radius:50%;background:#22c55e;border:2px solid #131e33}
+.off-dot{position:absolute;right:-2px;bottom:-2px;width:13px;height:13px;border-radius:50%;background:#475569;border:2px solid #131e33}
+.on-txt{color:#34d399;font-size:12px;font-weight:700}
 .badge{font-size:11px;padding:4px 8px;border-radius:999px;background:#123524;color:#34d399;white-space:nowrap}
 .badge.warn{background:#3a2b10;color:#fbbf24}.badge.off{background:#1e2c47;color:#94a9c4}
 .out{background:#0b1220;border:1px solid #223353;border-radius:14px;padding:13px;margin-bottom:10px}
@@ -714,7 +718,7 @@ dipasang dari panel — tidak perlu install lewat terminal semua.</p>
 <h2>Dashboard</h2>
 <div class="grid">
 <div class="card stat"><b>%d</b><span>Akun aktif</span></div>
-<div class="card stat"><b>%d</b><span>Online 15 menit</span></div>
+<div class="card stat"><b>%d</b><span>Online %d menit</span></div>
 <div class="card stat"><b>%s</b><span>Trafik sejak boot</span></div>
 <div class="card stat"><b>%d</b><span>Expired ≤ 3 hari</span></div>
 </div>
@@ -724,7 +728,7 @@ dipasang dari panel — tidak perlu install lewat terminal semua.</p>
 </section>
 <p class="mut"><a href="/panel/sistem">Sistem ›</a> ·
 <a href="/panel/installer">Installer ›</a></p>
-""" % (install_card, aktif, len(online), traffic_text(), soon,
+""" % (install_card, aktif, len(online), STATE.online_window(), traffic_text(), soon,
        svc_row("xray", "Xray"), svc_row("haproxy", "HAProxy"),
        svc_row("nginx", "Nginx"), svc_row("slowdns-1ftunnel", "SlowDNS"),
        VERSION)
@@ -777,7 +781,7 @@ document.querySelectorAll('.chip').forEach(function(c){
         self.send_html(page("Buat Akun", body, "buat", flash))
 
     def akun_page(self, flash=""):
-        online = STATE.online_users()
+        online = STATE.online_ips()
         today = date.today()
         rows = []
         for a in sorted(STATE.accounts(),
@@ -786,21 +790,31 @@ document.querySelectorAll('.chip').forEach(function(c){
                 left = (date.fromisoformat(a["exp"]) - today).days
             except ValueError:
                 left = -999
-            if a["user"] in online:
-                badge = '<span class="badge">Online</span>'
-            elif left < 0:
+            if left < 0:
                 badge = '<span class="badge off">Expired</span>'
             elif left <= 3:
                 badge = '<span class="badge warn">%d hari lagi</span>' % left
             else:
                 badge = '<span class="badge off">%d hari</span>' % left
+            if a["user"] in online:
+                n = len(online[a["user"]])
+                dot = '<span class="on-dot"></span>'
+                status = ('<span class="on-txt">● Online • %d IP/device</span>'
+                          % n if n else
+                          '<span class="on-txt">● Online</span>')
+            else:
+                dot = '<span class="off-dot"></span>'
+                status = '<span class="mut">○ Offline</span>'
             rows.append(
                 '<div class="row"><div style="display:flex;gap:11px;'
-                'align-items:center"><div class="avatar">%s</div><div>'
+                'align-items:center"><div class="avatar-wrap">'
+                '<div class="avatar">%s</div>%s</div><div>'
                 '<a href="/panel/akun/%s/%s"><b>%s</b></a>'
-                '<div class="mut">%s • exp %s</div></div></div>%s</div>'
-                % (esc(a["user"][:1].upper()), a["proto"], a["user"],
-                   esc(a["user"]), a["proto"].upper(), esc(a["exp"]), badge))
+                '<div class="mut">%s • exp %s</div>'
+                '<div>%s</div></div></div>%s</div>'
+                % (esc(a["user"][:1].upper()), dot, a["proto"], a["user"],
+                   esc(a["user"]), a["proto"].upper(), esc(a["exp"]),
+                   status, badge))
         body = ("<h2>Akun</h2><section class=\"card\">%s</section>"
                 % ("".join(rows) or '<p class="mut">Belum ada akun.</p>'))
         self.send_html(page("Akun", body, "akun", flash))
@@ -859,8 +873,9 @@ document.querySelectorAll('[data-copy]').forEach(function(b){
             rows.append('<div class="row"><span>DNSTT DeemXray</span>'
                         '<span class="mut">%s • type CAA</span></div>'
                         % esc(sd["dnstt_domain"]))
-        rows.append('<div class="row"><span>Akun online 15 menit</span>'
-                    '<b>%d</b></div>' % len(STATE.online_users()))
+        rows.append('<div class="row"><span>Akun online %d menit</span>'
+                    '<b>%d</b></div>' % (STATE.online_window(),
+                                         len(STATE.online_users())))
         if sd.get("pubkey"):
             rows.append('<div class="row"><span>Public key 1FTunnel</span>'
                         '<span class="mut">%s…</span></div>'
