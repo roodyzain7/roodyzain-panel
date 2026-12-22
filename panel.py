@@ -192,12 +192,23 @@ class Installer:
                              args=(domain, domain_dnstt, install_password))
         t.start()
 
+    def _penutup(self, judul, detail=""):
+        # Bacaan penutup mencolok di akhir log — di HP log berhenti
+        # tampil terasa seperti macet kalau tidak ada tanda selesai
+        # yang jelas (tes install sendiri Saitama 23 Des 2026).
+        self.log("=" * 52)
+        self.log(judul)
+        if detail:
+            self.log(detail)
+        self.log("=" * 52)
+
     def _run(self, domain, domain_dnstt, install_password):
         try:
             self.result = self._run_inner(domain, domain_dnstt,
                                           install_password) or "sukses"
         except Exception as e:  # tampilkan ke log, jangan mati diam-diam
             self.log("[GAGAL] %s" % e)
+            self._penutup("❌ INSTALASI GAGAL — lihat log di atas.")
             self.result = "gagal"
         finally:
             self.running = False
@@ -218,7 +229,7 @@ class Installer:
                      "RZ_DOMAIN=%s RZ_DOMAIN_DNSTT=%s"
                      % (domain, domain_dnstt))
             self.log("[DRY-RUN] Pasang routing HAProxy /panel/ — dilewati.")
-            self.log("INSTALASI SELESAI (dry-run)")
+            self._penutup("✅ INSTALASI SELESAI (dry-run)")
             return
         if os.geteuid() != 0:
             raise StateError("Panel harus jalan sebagai root untuk install.")
@@ -309,13 +320,14 @@ class Installer:
             raise StateError("Bahan terpasang tapi routing panel GAGAL "
                              "— panel bisa 404, lihat log di atas.")
         if belum_lengkap:
-            self.log("INSTALASI SELESAI DENGAN CATATAN (BELUM LENGKAP) "
-                     "— ada bagian opsional belum aktif, lihat daftar "
-                     "BELUM AKTIF di log. Panel: https://%s/panel/"
-                     % domain)
+            self._penutup(
+                "⚠️ INSTALASI SELESAI DENGAN CATATAN (BELUM LENGKAP)",
+                "Ada bagian opsional belum aktif, lihat daftar BELUM "
+                "AKTIF di log. Panel: https://%s/panel/" % domain)
             return "selesai dengan catatan (belum lengkap)"
-        self.log("INSTALASI SELESAI — panel: https://%s/panel/ "
-                 "(menu terminal tetap: ketik menu)" % domain)
+        self._penutup("✅ INSTALASI SELESAI",
+                      "Panel: https://%s/panel/ (menu terminal tetap: "
+                      "ketik menu)" % domain)
         return "sukses"
 
 
@@ -1608,11 +1620,15 @@ Ubuntu 22.04, Debian 12. Instalasi anti dobel (flock) dan anti-macet
 (timeout 60 menit); log jalan langsung di bawah.</p>
 </section>
 <h2>Log instalasi</h2>
+<div id="banner" style="display:none;text-align:center;font-size:22px;
+ font-weight:800;padding:18px 12px;margin:12px 0;border-radius:14px;
+ border:2px solid currentColor"></div>
 <pre class="log" id="log">(belum ada log)</pre>
 <p class="mut" id="status"></p>
 <script>
 var offset=0,logEl=document.getElementById('log'),
-    stEl=document.getElementById('status');
+    stEl=document.getElementById('status'),
+    bnEl=document.getElementById('banner');
 function poll(){
  fetch('/panel/installer/log?offset='+offset)
   .then(function(r){if(!r.ok)throw new Error(r.status);return r.json()})
@@ -1622,6 +1638,20 @@ function poll(){
    offset=d.offset;
    stEl.textContent=d.running?'Instalasi berjalan...'
      :(d.result?'Selesai: '+d.result:'');
+   if(!d.running&&d.result){
+     bnEl.style.display='block';
+     if(d.result==='gagal'){
+       bnEl.textContent='❌ INSTALASI GAGAL';
+       bnEl.style.color='#e5484d';
+     }else if(d.result.indexOf('catatan')>=0){
+       bnEl.textContent='⚠️ INSTALASI SELESAI DENGAN CATATAN';
+       bnEl.style.color='#f5a524';
+     }else{
+       bnEl.textContent='✅ INSTALASI SELESAI';
+       bnEl.style.color='#30a46c';
+     }
+     bnEl.scrollIntoView({behavior:'smooth',block:'center'});
+   }
    if(d.running)setTimeout(poll,1500);
   }).catch(function(){setTimeout(poll,3000);});
 }

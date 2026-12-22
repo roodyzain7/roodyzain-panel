@@ -250,7 +250,12 @@ def test_http(state_dir):
                 break
             time.sleep(0.2)
         check("installer dry-run selesai + log streaming",
-              "INSTALASI SELESAI (dry-run)" in log)
+              "✅ INSTALASI SELESAI (dry-run)" in log
+              and "=" * 52 in log)
+        check("banner besar INSTALASI SELESAI di halaman installer",
+              'id="banner"' in inst
+              and "✅ INSTALASI SELESAI" in inst
+              and "❌ INSTALASI GAGAL" in inst)
         akun = req("/akun")
         check("akun online titik hijau + jumlah IP/device",
               'class="on-dot"' in akun
