@@ -33,7 +33,8 @@ port 3000 ditutup otomatis dari luar.
 
 ## Menu panel
 
-- **Dashboard** — akun aktif, online 15 menit, trafik, expired ≤ 3 hari,
+- **Dashboard** — akun aktif, online sekarang (aktivitas ≤10 detik,
+  sesudah VPN dimatikan titik cepat abu-abu), trafik, expired ≤ 3 hari,
   status Xray/HAProxy/Nginx/SlowDNS/UDPGW.
 - **Buat Akun** — VLESS / VMess / Trojan / Shadowsocks / Hysteria2 / SSH.
   Urutan sama menu terminal: User → Masa aktif → Limit IP (0 = Bebas,

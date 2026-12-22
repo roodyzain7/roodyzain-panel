@@ -904,6 +904,12 @@ class RzState:
         return vals
 
     # ---------- online ----------
+    # Status hijau hanya bila aktivitas terakhir <=10 detik: sesudah
+    # VPN dimatikan titik cepat abu-abu, tidak menunggu jendela
+    # limitip 10 menit habis. Riwayat 10 menit tetap dipakai buat
+    # hitung device bersamaan (mode pesawat bukan device baru).
+    ONLINE_FRESH_SEC = 10
+
     def online_window(self):
         """Jendela menit online: WINDOW_MIN limitip.conf, default 10
         (sama jendela hitung limitip)."""
@@ -1007,7 +1013,8 @@ class RzState:
                     "count":self._device_count(d.get("times",{}))}
         return out
     def online_ips(self, minutes=None, detail=False):
-        """{user: {IP publik}} yang aktif dalam jendela menit terakhir.
+        """{user: {IP publik}} online sekarang: aktivitas terakhir
+        <=10 detik (riwayat jendela menit dipakai hitung device).
 
         Sumber access log Xray, format per baris:
         "2026/12/22 23:13:39.196288 from tcp:<IP>:<port> accepted ...
@@ -1019,8 +1026,11 @@ class RzState:
         import time
         if minutes is None:
             minutes = self.online_window()
-        cutoff = time.time() - minutes * 60
+        now = time.time()
+        cutoff = now - minutes * 60
         out = {}
+        last_seen = {}
+        ssh_now = set()
         log = os.environ.get("RZ_ACCESS_LOG", "/var/log/xray/access.log")
         try:
             with open(log, errors="ignore") as f:
@@ -1039,6 +1049,9 @@ class RzState:
                         continue
                     if ts < cutoff:
                         continue
+                    user = m.group(8)
+                    if ts > last_seen.get(user, 0):
+                        last_seen[user] = ts
                     full=m.group(7); src = re.sub(r":\d+$", "", full).strip("[]")
                     port=full.rsplit(":",1)[-1]
                     if detail:
@@ -1066,6 +1079,7 @@ class RzState:
                     p = ln.split()
                     if not p:
                         continue
+                    ssh_now.add(p[0])
                     m = re.search(r"\(([^)]+)\)\s*$", ln)
                     if detail:
                         d=out.setdefault(p[0],{"ips":set(),"sessions":set(),"times":{}})
@@ -1080,7 +1094,12 @@ class RzState:
                         if m and self._ip_publik(m.group(1)): ips.add(m.group(1))
             except (OSError, subprocess.TimeoutExpired):
                 pass
-        return out
+        # Cepat abu-abu: aktivitas terakhir >10 detik = offline,
+        # walau masih dalam jendela riwayat limitip. Sesi SSH yang
+        # sedang login (who) selalu online.
+        fresh = now - self.ONLINE_FRESH_SEC
+        return {u: v for u, v in out.items()
+                if u in ssh_now or last_seen.get(u, 0) >= fresh}
 
     def online_users(self, minutes=None):
         return set(self.online_ips(minutes))

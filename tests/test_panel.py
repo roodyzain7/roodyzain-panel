@@ -128,7 +128,8 @@ def test_state():
     cfg = open(os.path.join(tmp, "config.json")).read()
     check("hapus bersih dari config", acc["id"] not in cfg)
     check("hapus bersih dari DB", st.get_account("vless", "pembeli01") is None)
-    # Online + IP/device dari access log (jendela limitip 10 menit).
+    # Online + IP/device dari access log: status hijau hanya
+    # aktivitas <=10 detik, riwayat limitip 10 menit buat device.
     now = time.strftime("%Y/%m/%d %H:%M:%S")
     old = time.strftime("%Y/%m/%d %H:%M:%S", time.localtime(time.time() - 3600))
     log = os.path.join(tmp, "access.log")
@@ -189,7 +190,7 @@ def test_state():
                              time.localtime(time.time() - sec))
     log_asli = open(log).read()
     with open(log, "w") as f:
-        for i, sec in enumerate((480, 360, 240, 120)):
+        for i, sec in enumerate((480, 360, 240, 5)):
             f.write("%s.1 from tcp:203.0.113.%d:1111 accepted "
                     "tcp:1.1.1.1:443 email: pesawat\n" % (ts_ago(sec), 20 + i))
             f.write("%s.1 from tcp:127.0.0.1:%d accepted "
@@ -200,10 +201,18 @@ def test_state():
         f.write("%s.1 from tcp:203.0.113.31:1111 accepted "
                 "tcp:1.1.1.1:443 email: bersama\n" % ts_ago(290))
         f.write("%s.1 from tcp:203.0.113.30:1111 accepted "
-                "tcp:1.1.1.1:443 email: bersama\n" % ts_ago(60))
+                "tcp:1.1.1.1:443 email: bersama\n" % ts_ago(5))
         f.write("%s.1 from tcp:203.0.113.31:1111 accepted "
-                "tcp:1.1.1.1:443 email: bersama\n" % ts_ago(50))
+                "tcp:1.1.1.1:443 email: bersama\n" % ts_ago(2))
+        # Baru dimatikan: aktivitas terakhir 20 detik lalu harus
+        # sudah offline/abu-abu, yang 5 detik lalu masih online.
+        f.write("%s.1 from tcp:203.0.113.40:1111 accepted "
+                "tcp:1.1.1.1:443 email: mati\n" % ts_ago(20))
+        f.write("%s.1 from tcp:203.0.113.41:1111 accepted "
+                "tcp:1.1.1.1:443 email: segar\n" % ts_ago(5))
     det2 = st.online_detail()
+    check("dimatikan 20 detik lalu sudah offline (cepat abu-abu)",
+          "mati" not in det2 and "segar" in det2)
     check("mode pesawat 4 IP berurutan = 1 device",
           det2["pesawat"]["count"] == 1)
     check("reconnect DNSTT 4 sesi berurutan = 1 device",

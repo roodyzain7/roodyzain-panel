@@ -1048,7 +1048,7 @@ dipasang dari panel — tidak perlu install lewat terminal semua.</p>
 <h2>Dashboard</h2>
 <div class="grid">
 <div class="card stat"><b>%d</b><span>Akun aktif</span></div>
-<div class="card stat"><b>%d</b><span>Online %d menit</span></div>
+<div class="card stat"><b>%d</b><span>Online sekarang</span></div>
 <div class="card stat"><b>%s</b><span>Trafik sejak boot</span></div>
 <div class="card stat"><b>%d</b><span>Expired ≤ 3 hari</span></div>
 </div>
@@ -1060,7 +1060,7 @@ dipasang dari panel — tidak perlu install lewat terminal semua.</p>
 <a href="/panel/log">Log Server ›</a> ·
 <a href="/panel/situs">Situs Dikunjungi ›</a> ·
 <a href="/panel/installer">Installer ›</a></p>
-""" % (upd_card, install_card, aktif, len(online), STATE.online_window(), traffic_text(), soon,
+""" % (upd_card, install_card, aktif, len(online), traffic_text(), soon,
        svc_row("xray", "Xray"), svc_row("haproxy", "HAProxy"),
        svc_row("nginx", "Nginx"), svc_row("slowdns-1ftunnel", "SlowDNS"),
        udpgw_row(), VERSION)
