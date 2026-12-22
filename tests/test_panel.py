@@ -307,7 +307,7 @@ def test_http(state_dir):
         check("info server lengkap dashboard+sistem",
               all(x in dash for x in ("Info Server", "OS", "CPU", "RAM",
                   "Disk", "City", "ISP", "IP", "Domain", "Uptime",
-                  "Traffic bulan ini", "RX bulan ini", "TX hari ini"))
+                  "Traffic bulan ini", "RX ", "TX ", "info-row", "info-bar"))
               and "Info Server" in sis and "Traffic hari ini" in sis)
         check("halaman akun/slowdns/sistem/pengaturan",
               all(x in req(p) for p, x in

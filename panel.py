@@ -266,28 +266,45 @@ def server_info():
 
 def server_info_card():
     s = server_info()
+    os_ringkas = s["os"].replace("Debian GNU/Linux ", "Debian ") \
+        .replace(" (bookworm)", "").replace(" (bullseye)", "")
+    isp = s.get("isp", "-")
+    if isp.startswith("AS") and " " in isp:
+        isp = isp.split(" ", 1)[1]
+    isp = isp.split(",")[0]
+    up = s["uptime"].replace("0 hari 0 jam ", "").replace("0 hari ", "")
+    def bar(pct):
+        pct = max(0, min(100, int(pct)))
+        warna = "ok" if pct < 70 else "warn" if pct < 90 else "bad"
+        return ('<i class="info-bar %s"><i style="width:%d%%"></i></i>'
+                % (warna, pct))
     rows = [
-        ("OS", s["os"]),
-        ("CPU", "%d%% • %d core • load %s"
-         % (s["cpu_pct"], s["cpu_cores"], s["cpu_load"])),
-        ("RAM", "%s (%d%%)" % (s["ram"], s["ram_pct"])),
-        ("Disk", "%s (%d%%)" % (s["disk"], s["disk_pct"])),
+        ("OS", os_ringkas),
+        ("CPU", "%d%% • %d core%s"
+         % (s["cpu_pct"], s["cpu_cores"], bar(s["cpu_pct"]))),
+        ("RAM", "%s (%d%%)%s"
+         % (s["ram"], s["ram_pct"], bar(s["ram_pct"]))),
+        ("Disk", "%s (%d%%)%s"
+         % (s["disk"], s["disk_pct"], bar(s["disk_pct"]))),
         ("City", s.get("city", "-")),
-        ("ISP", s.get("isp", "-")),
+        ("ISP", isp),
         ("IP", s.get("ip", "-")),
         ("Domain", s["domain"]),
-        ("Uptime", s["uptime"]),
-        ("Traffic bulan ini (%s)" % s["month_label"], s["month_total"]),
-        ("RX bulan ini", s["month_rx"]),
-        ("TX bulan ini", s["month_tx"]),
-        ("Traffic hari ini (%s)" % s["day_label"], s["day_total"]),
-        ("RX hari ini", s["day_rx"]),
-        ("TX hari ini", s["day_tx"]),
+        ("Uptime", up),
     ]
-    return ('<h2>Info Server</h2><section class="card">%s</section>'
-            % "".join('<div class="row"><span>%s</span>'
-                      '<b style="text-align:right">%s</b></div>'
-                      % (esc(k), esc(v)) for k, v in rows))
+    html = "".join(
+        '<div class="info-row"><span>%s</span><b>%s</b></div>'
+        % (esc(k), v if "<i" in v else esc(v)) for k, v in rows)
+    for label, total, rx, tx in (
+            ("Traffic bulan ini", s["month_total"],
+             s["month_rx"], s["month_tx"]),
+            ("Traffic hari ini", s["day_total"],
+             s["day_rx"], s["day_tx"])):
+        html += ('<div class="info-row"><span>%s</span>'
+                 '<b>%s<small>RX %s • TX %s</small></b></div>'
+                 % (label, esc(total), esc(rx), esc(tx)))
+    return ('<h2>Info Server</h2><section class="card info-card">%s'
+            '</section>' % html)
 
 def bahan_terinstall():
     return os.path.isfile(STATE.config) and \
@@ -768,6 +785,18 @@ h2{font-size:16px;margin:22px 2px 10px}
 .stat b{font-size:26px;display:block}.stat span{font-size:12px;color:var(--mut)}
 .row{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid var(--line)}
 .row:last-child{border:0}
+.info-card{padding:6px 16px}
+.info-row{display:grid;grid-template-columns:118px 1fr;gap:10px;align-items:center;padding:9px 0;border-bottom:1px solid var(--line);font-size:13px}
+.info-row:last-child{border:0}
+.info-row span{color:var(--mut);white-space:nowrap}
+.info-row b{text-align:right;font-weight:700;overflow-wrap:anywhere}
+.info-row small{display:block;color:var(--mut);font-size:11px;font-weight:400;margin-top:2px}
+.info-bar{display:block;height:8px;margin-top:6px;border-radius:99px;background:var(--bg);overflow:hidden}
+.info-bar>i{display:block;height:100%;border-radius:99px;background-size:28px 28px;animation:info-bar-move .8s linear infinite;transition:width .8s ease}
+.info-bar.ok>i{background-image:repeating-linear-gradient(45deg,#34d399 0 10px,#2dd4bf 10px 20px)}
+.info-bar.warn>i{background-image:repeating-linear-gradient(45deg,#fbbf24 0 10px,#f59e0b 10px 20px)}
+.info-bar.bad>i{background-image:repeating-linear-gradient(45deg,#f87171 0 10px,#ef4444 10px 20px)}
+@keyframes info-bar-move{from{background-position:0 0}to{background-position:28px 0}}
 .ok{color:#34d399;font-size:12px;font-weight:700}.bad{color:#f87171;font-size:12px;font-weight:700}
 .mut{color:var(--mut);font-size:12px}
 label{font-size:12px;color:var(--mut);display:block;margin:12px 0 6px}
