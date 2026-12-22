@@ -25,7 +25,7 @@ PROTOS = ("vless", "vmess", "trojan", "ssh")
 XRAY_PROTOS = ("vless", "vmess", "trojan")
 # Semua inbound protokol (sinkron client ke semuanya yang ada di config).
 PROTO_INBOUNDS = {
-    "vless": ["vless-ws", "vless-grpc", "vless-slowdns",
+    "vless": ["vless-ws", "vless-grpc", "vless-slowdns", "vless-dnstt",
               "vless-httpupgrade", "vless-xhttp"],
     "vmess": ["vmess-ws", "vmess-grpc", "vmess-slowdns",
               "vmess-httpupgrade", "vmess-xhttp"],
@@ -387,7 +387,7 @@ class RzState:
 
     # ---------- SlowDNS / output ----------
     def slowdns_info(self):
-        """Baca domain+pubkey 1FTunnel dari service/file bahan (tanpa HC)."""
+        """Baca domain+pubkey SlowDNS (HC + 1FTunnel + DNSTT) dari service/file."""
         svc = ""
         for p in (os.environ.get("RZ_SLOWDNS_1FT_SERVICE",
                                  "/etc/systemd/system/slowdns-1ftunnel.service"),):
@@ -397,6 +397,18 @@ class RzState:
                 pass
         m = re.search(r"-xray-domain\s+(\S+)", svc)
         x1ft = m.group(1) if m else self._read("slowdns-x1ft-domain")
+        m = re.search(r"-hc-domain\s+(\S+)", svc)
+        hc = m.group(1) if m else self._read("slowdns-domain")
+        hc_pub = ""
+        for p in (os.environ.get("RZ_SLOWDNS_HC_PUBKEY_FILE",
+                                 "/root/slowdns/server.pub"),
+                  os.path.join(self.dir, "slowdns-hc.pub")):
+            try:
+                hc_pub = open(p).read().strip()
+                if hc_pub:
+                    break
+            except OSError:
+                pass
         pub = ""
         for p in (os.environ.get("RZ_SLOWDNS_1FT_PUBKEY_FILE",
                                  "/root/slowdns-1ftunnel/server.pub"),
@@ -411,14 +423,16 @@ class RzState:
             "x1ft_domain": x1ft,
             "ns1ft_domain": re.sub(r"^x1ft", "ns1ft", x1ft) if x1ft else "",
             "pubkey": pub,
+            "hc_domain": hc,
+            "hc_pubkey": hc_pub,
             # Domain DNSTT DeemXray bila bahan menyediakannya.
             "dnstt_domain": self._read("dnstt-domain"),
             "ip": self._read("server-ip"),
         }
 
     def output_sections(self, acc):
-        """[(judul, isi)] format ◇: WS + 1FTunnel + DNSTT DeemXray.
-        Tanpa section HC, tanpa DNSTT VMess/Trojan, tanpa QR."""
+        """[(judul, isi)] format ◇: WS + HC (VLESS/SSH) + 1FTunnel +
+        DNSTT DeemXray (VLESS saja). Tanpa DNSTT VMess/Trojan, tanpa QR."""
         proto, user, cid = acc["proto"], acc["user"], acc["id"]
         dom = self.domain()
         sd = self.slowdns_info()
@@ -461,6 +475,19 @@ class RzState:
             secs.append(("◇ SSH",
                          "Host     : %s\nPort     : 443 / 80 / 22\n"
                          "Username : %s\nPassword : %s" % (dom, user, cid)))
+        # SlowDNS HC (Type NULL) hanya VLESS + SSH — VMess/Trojan lewat
+        # HC pasti gagal (mux tidak bisa membedakan protokol).
+        if proto in ("vless", "ssh") and sd["hc_domain"] and sd["hc_pubkey"]:
+            body = ("Nameserver : %s\nDNS Server : %s\nPublic Key : %s\n"
+                    "Type       : NULL"
+                    % (sd["hc_domain"], sd["ip"] or dom, sd["hc_pubkey"]))
+            if proto == "vless":
+                body += ("\nLink       : vless://%s@%s:80?encryption=none"
+                         "&security=none&type=ws&host=%s&path=%%2Fvless"
+                         "#%s-slowdns" % (cid, dom, dom, user))
+            else:
+                body += "\nConfig     : %s:53@%s:%s" % (dom, user, cid)
+            secs.append(("◇ SlowDNS HC", body))
         # SlowDNS 1FTunnel (semua protokol Xray + SSH ns1ft)
         if sd["x1ft_domain"] and sd["pubkey"]:
             ns = sd["ns1ft_domain"] if proto == "ssh" else sd["x1ft_domain"]

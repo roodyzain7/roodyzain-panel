@@ -205,7 +205,7 @@ class Installer:
     def _run_inner(self, domain, domain_dnstt, install_password):
         if not DOMAIN_RE.match(domain):
             raise StateError("Format domain tidak valid.")
-        domain_dnstt = domain_dnstt or ("slow." + domain)
+        domain_dnstt = domain_dnstt or ("dnstt." + domain)
         if not DOMAIN_RE.match(domain_dnstt):
             raise StateError("Format domain DNSTT tidak valid.")
         self.log("Domain utama : %s" % domain)
@@ -724,6 +724,10 @@ document.querySelectorAll('[data-copy]').forEach(function(b){
             rows.append('<div class="row"><span>Nameserver 1FTunnel</span>'
                         '<span class="mut">%s</span></div>'
                         % esc(sd["x1ft_domain"]))
+        if sd.get("hc_domain"):
+            rows.append('<div class="row"><span>SlowDNS HC</span>'
+                        '<span class="mut">%s • type NULL</span></div>'
+                        % esc(sd["hc_domain"]))
         if sd["dnstt_domain"]:
             rows.append('<div class="row"><span>DNSTT DeemXray</span>'
                         '<span class="mut">%s • type CAA</span></div>'
@@ -732,7 +736,7 @@ document.querySelectorAll('[data-copy]').forEach(function(b){
                     '<b>%d</b></div>' % len(STATE.online_users()))
         body = ("<h2>SlowDNS</h2><section class=\"card\">%s"
                 "<p class=\"mut\" style=\"margin-top:10px\">Output akun "
-                "hanya 1FTunnel + DNSTT DeemXray VLESS type CAA.</p>"
+                "HC (VLESS/SSH, type NULL) + 1FTunnel + DNSTT DeemXray VLESS type CAA.</p>"
                 "</section>" % "".join(rows))
         self.send_html(page("SlowDNS", body, "slowdns"))
 
@@ -825,8 +829,8 @@ ini; record NS domain DNSTT juga menunjuk ke VPS ini.</p>
 <form method="post" action="/panel/installer/start">%s
 <label>Domain utama</label>
 <input name="domain" placeholder="id.contoh.web.id" required>
-<label>Domain DNSTT SlowDNS (kosong = slow.&lt;domain&gt;)</label>
-<input name="domain_dnstt" placeholder="slow.id.contoh.web.id">
+<label>Domain DNSTT DeemXray (kosong = dnstt.&lt;domain&gt;)</label>
+<input name="domain_dnstt" placeholder="dnstt.id.contoh.web.id">
 <label>Password instalasi ROODYZAIN</label>
 <input name="install_password" type="password" required
  autocomplete="off">

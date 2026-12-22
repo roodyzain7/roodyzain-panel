@@ -29,8 +29,10 @@ def make_state(tmp):
     os.makedirs(tmp, exist_ok=True)
     inbounds = []
     for proto in ("vless", "vmess", "trojan"):
-        for suffix in ("ws", "ws-proxy", "grpc", "slowdns",
-                       "httpupgrade", "xhttp"):
+        for suffix in (("ws", "ws-proxy", "grpc", "slowdns", "dnstt",
+                        "httpupgrade", "xhttp") if proto == "vless" else
+                       ("ws", "ws-proxy", "grpc", "slowdns",
+                        "httpupgrade", "xhttp")):
             inbounds.append(
                 '{"tag":"%s-%s","port":10000,"protocol":"%s",'
                 '"settings":{"clients":[\n  // __RZ_CLIENTS__\n]}}'
@@ -43,6 +45,9 @@ def make_state(tmp):
     open(os.path.join(tmp, "slowdns-x1ft-domain"), "w").write(
         "x1ft-id.contoh.web.id\n")
     open(os.path.join(tmp, "slowdns-1ftunnel.pub"), "w").write("a" * 64 + "\n")
+    open(os.path.join(tmp, "slowdns-domain"), "w").write(
+        "slow.id.contoh.web.id\n")
+    open(os.path.join(tmp, "slowdns-hc.pub"), "w").write("b" * 64 + "\n")
     open(os.path.join(tmp, "server-ip"), "w").write("203.0.113.10\n")
     return RzState(tmp, mock=True)
 
@@ -52,27 +57,32 @@ def test_state():
     st = make_state(tmp)
     acc = st.create_account("vless", "pembeli01", 30, 2)
     cfg = open(os.path.join(tmp, "config.json")).read()
-    check("vless sinkron semua inbound+mirror (6x)",
-          cfg.count(acc["id"]) == 6)
-    check("marker config tetap ada", cfg.count("// __RZ_CLIENTS__") == 18)
+    check("vless sinkron semua inbound+mirror (7x)",
+          cfg.count(acc["id"]) == 7)
+    check("marker config tetap ada", cfg.count("// __RZ_CLIENTS__") == 19)
     check("limitip.db tertulis", st.limit_ip_get("pembeli01") == 2)
     secs = dict(st.output_sections(acc))
     check("output WS tampil", "◇ VLESS WS TLS" in secs)
     check("output 1FTunnel tampil", "◇ SlowDNS 1FTunnel" in secs)
     check("output DNSTT DeemXray CAA tampil",
           "◇ DNSTT DeemXray" in secs and "qtype=CAA" in secs["◇ DNSTT DeemXray"])
-    check("output tanpa section HC",
-          not any("HC" in t or "NULL" in c for t, c in secs.items()))
+    check("output HC tampil VLESS type NULL",
+          "◇ SlowDNS HC" in secs and "Type       : NULL" in secs["◇ SlowDNS HC"]
+          and "slow.id.contoh.web.id" in secs["◇ SlowDNS HC"])
     vm = st.create_account("vmess", "ikhsan", 30, None)
     check("vmess limit default 2", st.limit_ip_get("ikhsan") == 2)
     check("output vmess tanpa DNSTT",
           not any("DNSTT" in t for t, _ in st.output_sections(vm)))
+    check("output vmess/trojan tanpa HC",
+          not any("HC" in t for t, _ in st.output_sections(vm)))
     tr = st.create_account("trojan", "aku", 7, 0)
     check("trojan password UUID",
           re.match(r"^[0-9a-f-]{36}$", tr["id"]) is not None)
     check("trojan limit bebas", st.limit_ip_get("aku") == 0)
     ssh = st.create_account("ssh", "ssh01", 30, 1, password="rahasia1")
     check("ssh tersimpan", ssh["id"] == "rahasia1")
+    check("output HC tampil SSH",
+          any(t == "◇ SlowDNS HC" for t, _ in st.output_sections(ssh)))
     try:
         st.create_account("vless", "pembeli01", 30, 2)
         check("duplikat ditolak", False)

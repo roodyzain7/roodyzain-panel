@@ -21,7 +21,8 @@ Yang terpasang baru panelnya. Buka `http://IP-VPS:3000/panel/`, login
 password panel yang ditampilkan installer, lalu tekan
 **Start Installation** — HAProxy, Nginx, Xray, dan SlowDNS dipasang dari
 panel (log jalan langsung), tidak perlu install lewat terminal semua.
-Isi domain utama, domain DNSTT SlowDNS, dan password instalasi ROODYZAIN.
+Isi domain utama, domain DNSTT DeemXray (kosong = `dnstt.<domain>`),
+dan password instalasi ROODYZAIN.
 
 Sesudah instalasi bahan selesai, panel pindah ke
 `https://<domain>/panel/` (di belakang HAProxy, bind `127.0.0.1`) dan
@@ -40,9 +41,10 @@ port 3000 ditutup otomatis dari luar.
   protokolnya (WS, gRPC, SlowDNS, HTTPUpgrade, XHTTP + mirror WS).
 - **Akun** — daftar, expired, online, perpanjang, hapus.
 - **Output Akun** — format ◇, tiap link tombol **Salin** sekali ketuk:
-  WS TLS/non-TLS, gRPC, SlowDNS 1FTunnel, DNSTT DeemXray (VLESS saja,
-  type DNS CAA). Tanpa section HC, tanpa DNSTT VMess/Trojan, tanpa QR.
-- **SlowDNS** — status 1FTunnel/DNSTT, nameserver, akun online.
+  WS TLS/non-TLS, gRPC, SlowDNS HC (VLESS/SSH, type NULL), 1FTunnel,
+  DNSTT DeemXray (VLESS saja, type DNS CAA). Tanpa DNSTT VMess/Trojan,
+  tanpa QR.
+- **SlowDNS** — status HC/1FTunnel/DNSTT, nameserver, akun online.
 - **Sistem** — load CPU, RAM, disk, uptime, trafik, status service.
 - **Pengaturan** — domain, backup database akun (unduh `.tar.gz`),
   cek update panel, installer bahan, keluar.
