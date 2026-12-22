@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from rzstate import RzState, StateError, DOMAIN_RE, PROTOS
 
-VERSION = "1.2.4"
+VERSION = "1.3.0"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("RZ_PANEL_DATA", "/var/lib/roodyzain-panel")
 STATE = RzState()
@@ -146,7 +146,7 @@ def system_info():
         pass
     try:
         up = int(float(open("/proc/uptime").read().split()[0]))
-        info["uptime"] = "%d hari %d jam" % (up // 86400, up % 86400 // 3600)
+        info["uptime"] = "%d hari %d jam %d menit" % (up // 86400, up % 86400 // 3600, up % 3600 // 60)
     except (OSError, ValueError):
         pass
     return info
@@ -168,6 +168,126 @@ def traffic_text():
     except (OSError, ValueError, IndexError):
         return "-"
 
+
+
+def fmt_bytes(n):
+    try:
+        n = float(n)
+    except (TypeError, ValueError):
+        return "-"
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if abs(n) < 1024 or unit == "TiB":
+            return "%.2f %s" % (n, unit) if unit != "B" else "%d B" % n
+        n /= 1024
+    return "-"
+
+def traffic_vnstat(data=None):
+    """Traffic bulan/hari ini RX/TX dari vnstat --json."""
+    out = {"month_rx": "-", "month_tx": "-", "month_total": "-",
+           "month_label": "-", "day_rx": "-", "day_tx": "-",
+           "day_total": "-", "day_label": "-"}
+    try:
+        if data is None:
+            r = subprocess.run(["vnstat", "--json"], timeout=10,
+                               capture_output=True, text=True)
+            data = json.loads(r.stdout)
+        ifaces = data.get("interfaces") or []
+        if not ifaces:
+            return out
+        # antarmuka dengan total terbesar (eth0, bukan tun/lo)
+        iface = max(ifaces, key=lambda i: (i.get("traffic", {})
+                    .get("total", {}).get("rx", 0)))
+        tr = iface.get("traffic", {})
+        today = date.today()
+        for e in tr.get("month", []):
+            d = e.get("date", {})
+            if d.get("year") == today.year and d.get("month") == today.month:
+                out["month_rx"] = fmt_bytes(e.get("rx", 0))
+                out["month_tx"] = fmt_bytes(e.get("tx", 0))
+                out["month_total"] = fmt_bytes(e.get("rx", 0) + e.get("tx", 0))
+                out["month_label"] = today.strftime("%B %Y")
+        for e in tr.get("day", []):
+            d = e.get("date", {})
+            if (d.get("year"), d.get("month"), d.get("day")) == \
+                    (today.year, today.month, today.day):
+                out["day_rx"] = fmt_bytes(e.get("rx", 0))
+                out["day_tx"] = fmt_bytes(e.get("tx", 0))
+                out["day_total"] = fmt_bytes(e.get("rx", 0) + e.get("tx", 0))
+                out["day_label"] = today.strftime("%A %d-%m-%Y")
+    except Exception:
+        pass
+    return out
+
+def ip_info():
+    """IP publik + kota + ISP (ipinfo.io), cache 24 jam di DATA_DIR."""
+    cache = os.path.join(DATA_DIR, "ipinfo.json")
+    try:
+        st = json.load(open(cache))
+        if time.time() - st.get("checked", 0) < 24 * 3600:
+            return st
+    except (OSError, ValueError):
+        st = {}
+    if STATE.mock:
+        return {"ip": "-", "city": "-", "isp": "-"}
+    try:
+        req = urllib.request.Request("https://ipinfo.io/json",
+                                     headers={"User-Agent": "rz-panel"})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            d = json.loads(r.read().decode())
+        st = {"ip": d.get("ip", "-"), "city": d.get("city", "-"),
+              "isp": d.get("org", "-"), "checked": int(time.time())}
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(cache, "w") as f:
+            json.dump(st, f)
+    except Exception:
+        st = st or {"ip": "-", "city": "-", "isp": "-"}
+    return st
+
+def server_info():
+    info = system_info()
+    info["os"] = "-"
+    try:
+        for ln in open("/etc/os-release"):
+            if ln.startswith("PRETTY_NAME="):
+                info["os"] = ln.split("=", 1)[1].strip().strip('"')
+    except OSError:
+        pass
+    info["cpu_cores"] = os.cpu_count() or 0
+    try:
+        load = os.getloadavg()[0]
+        info["cpu_pct"] = min(100, int(load * 100 /
+                                       max(1, info["cpu_cores"])))
+    except OSError:
+        info["cpu_pct"] = 0
+    info.update(ip_info())
+    info["domain"] = STATE.domain()
+    info.update(traffic_vnstat())
+    return info
+
+def server_info_card():
+    s = server_info()
+    rows = [
+        ("OS", s["os"]),
+        ("CPU", "%d%% • %d core • load %s"
+         % (s["cpu_pct"], s["cpu_cores"], s["cpu_load"])),
+        ("RAM", "%s (%d%%)" % (s["ram"], s["ram_pct"])),
+        ("Disk", "%s (%d%%)" % (s["disk"], s["disk_pct"])),
+        ("City", s.get("city", "-")),
+        ("ISP", s.get("isp", "-")),
+        ("IP", s.get("ip", "-")),
+        ("Domain", s["domain"]),
+        ("Uptime", s["uptime"]),
+        ("Traffic bulan ini (%s)" % s["month_label"], s["month_total"]),
+        ("RX bulan ini", s["month_rx"]),
+        ("TX bulan ini", s["month_tx"]),
+        ("Traffic hari ini (%s)" % s["day_label"], s["day_total"]),
+        ("RX hari ini", s["day_rx"]),
+        ("TX hari ini", s["day_tx"]),
+    ]
+    return ('<h2>Info Server</h2><section class="card">%s</section>'
+            % "".join('<div class="row"><span>%s</span>'
+                      '<b style="text-align:right">%s</b></div>'
+                      % (esc(k), esc(v)) for k, v in rows))
 
 def bahan_terinstall():
     return os.path.isfile(STATE.config) and \
@@ -541,6 +661,94 @@ def _update_watcher():
             pass
         time.sleep(1800)
 
+
+# ---------------------------------------------------------------- terjadwal
+SCHED_STATE_PATH = os.path.join(DATA_DIR, "scheduled.json")
+
+def _sched_state():
+    try:
+        return json.load(open(SCHED_STATE_PATH))
+    except (OSError, ValueError):
+        return {}
+
+def _save_sched_state(st):
+    os.makedirs(DATA_DIR, exist_ok=True)
+    tmp = SCHED_STATE_PATH + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f)
+    os.replace(tmp, SCHED_STATE_PATH)
+
+def backup_bytes():
+    """tar.gz state akun; token Telegram tidak ikut terkirim."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        if os.path.isdir(STATE.dir):
+            def _filter(ti):
+                return None if os.path.basename(ti.name) == "telegram.conf" else ti
+            tf.add(STATE.dir, arcname="xray-state", filter=_filter)
+    return buf.getvalue()
+
+def kirim_backup_telegram():
+    nama = "roodyzain-backup-%s.tar.gz" % time.strftime("%Y%m%d-%H%M")
+    return STATE.telegram_send_document(
+        backup_bytes(), nama,
+        "ROODYZAIN Panel — backup otomatis %s (%s)"
+        % (STATE.domain(), time.strftime("%d-%m-%Y %H:%M")))
+
+def akun_mau_expired(hari=3, today=None):
+    today = today or date.today()
+    out = []
+    for a in STATE.accounts():
+        try:
+            left = (date.fromisoformat(a["exp"]) - today).days
+        except ValueError:
+            continue
+        if 0 <= left <= hari:
+            out.append(dict(a, left=left))
+    return sorted(out, key=lambda a: (a["left"], a["proto"], a["user"]))
+
+def run_scheduled(now=None):
+    """Backup Telegram mingguan + notifikasi expired <=3 hari.
+    Dedup di DATA_DIR/scheduled.json; diam bila Telegram mati."""
+    now = now or time.time()
+    st = _sched_state()
+    hasil = []
+    if not STATE.telegram_info()["enabled"]:
+        return hasil
+    # notifikasi expired: sekali per akun per tanggal exp
+    terkirim = set(st.get("expired_notified", []))
+    baru = []
+    for a in akun_mau_expired():
+        kunci = "%s/%s/%s" % (a["proto"], a["user"], a["exp"])
+        if kunci not in terkirim:
+            baru.append((kunci, a))
+    if baru:
+        baris = ["ROODYZAIN: akun mau expired (<=3 hari):"]
+        for _, a in baru:
+            baris.append("- %s %s exp %s (%d hari lagi)"
+                         % (a["proto"].upper(), a["user"], a["exp"],
+                            a["left"]))
+        STATE.telegram_send("\n".join(baris))
+        terkirim.update(k for k, _ in baru)
+        st["expired_notified"] = sorted(terkirim)[-500:]
+        hasil.append("expired:%d" % len(baru))
+    # backup otomatis: tiap 7 hari
+    if now - st.get("last_backup", 0) >= 7 * 24 * 3600:
+        kirim_backup_telegram()
+        st["last_backup"] = int(now)
+        hasil.append("backup")
+    if hasil:
+        _save_sched_state(st)
+    return hasil
+
+def _scheduler():
+    while True:
+        try:
+            run_scheduled()
+        except Exception:
+            pass
+        time.sleep(3600)
+
 LOGIN_FAILS = {}
 
 
@@ -724,6 +932,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         flash = query.get("msg", [""])[0]
         try:
+            if path == "/online.json":
+                online = STATE.online_detail()
+                body = json.dumps({
+                    "online": {u: d["count"] for u, d in online.items()},
+                    "locked": sorted(STATE.locked_users())})
+                return self.send_html(body, headers={
+                    "Content-Type": "application/json",
+                    "Cache-Control": "no-store"})
             if path == "/":
                 return self.dashboard(flash)
             if path == "/buat":
@@ -837,6 +1053,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self.redirect("/panel/pengaturan?msg=" +
                                      urllib.parse.quote(
                                          "Pesan tes terkirim ke Telegram."))
+            if path == "/pengaturan/backup-telegram":
+                kirim_backup_telegram()
+                st = _sched_state(); st["last_backup"] = int(time.time())
+                _save_sched_state(st)
+                return self.redirect("/panel/pengaturan?msg=" +
+                                     urllib.parse.quote(
+                                         "Backup terkirim ke Telegram."))
             if path == "/pengaturan/tema":
                 STATE.theme_set(form.get("theme", ""))
                 return self.redirect("/panel/pengaturan?msg=" +
@@ -1048,19 +1271,26 @@ dipasang dari panel — tidak perlu install lewat terminal semua.</p>
 <h2>Dashboard</h2>
 <div class="grid">
 <div class="card stat"><b>%d</b><span>Akun aktif</span></div>
-<div class="card stat"><b>%d</b><span>Online sekarang</span></div>
+<div class="card stat"><b id="online-count">%d</b><span>Online sekarang • auto-refresh</span></div>
 <div class="card stat"><b>%s</b><span>Trafik sejak boot</span></div>
 <div class="card stat"><b>%d</b><span>Expired ≤ 3 hari</span></div>
 </div>
+%s
 <section class="card"><b>Status service</b>
 %s%s%s%s%s
 <div class="row"><span>Panel</span><span class="ok">● Jalan v%s</span></div>
 </section>
+<script>
+setInterval(function(){fetch('/panel/online.json').then(function(r){return r.json()})
+.then(function(d){document.getElementById('online-count').textContent=
+Object.keys(d.online).length;}).catch(function(){});},5000);
+</script>
 <p class="mut"><a href="/panel/sistem">Sistem ›</a> ·
 <a href="/panel/log">Log Server ›</a> ·
 <a href="/panel/situs">Situs Dikunjungi ›</a> ·
 <a href="/panel/installer">Installer ›</a></p>
 """ % (upd_card, install_card, aktif, len(online), traffic_text(), soon,
+       server_info_card(),
        svc_row("xray", "Xray"), svc_row("haproxy", "HAProxy"),
        svc_row("nginx", "Nginx"), svc_row("slowdns-1ftunnel", "SlowDNS"),
        udpgw_row(), VERSION)
@@ -1132,7 +1362,7 @@ document.querySelectorAll('.chip').forEach(function(c){
             lim = STATE.limit_ip_get(a["user"])
             limtxt = ("limit %d" % lim) if lim else "limit bebas"
             if a["user"] in locked:
-                dot = '<span class="block-dot"></span>'
+                dot = '<span class="dot-st block-dot"></span>'
                 badge = '<span class="badge block">⛔ Block</span>'
                 status = '<span class="block-txt">● Block • melebihi %s</span>' % limtxt
                 if sid:
@@ -1141,24 +1371,44 @@ document.querySelectorAll('.chip').forEach(function(c){
                                % (a["proto"], a["user"], csrf_field(sid)))
             elif a["user"] in online:
                 n = online[a["user"]]["count"]
-                dot = '<span class="on-dot"></span>'
-                status = ('<span class="on-txt">● Online • %d IP/device • %s</span>'
+                dot = '<span class="dot-st on-dot"></span>'
+                status = ('<span class="st-txt on-txt">● Online • %d IP/device • %s</span>'
                           % (n, limtxt))
             else:
-                dot = '<span class="off-dot"></span>'
-                status = '<span class="mut">○ Offline • %s</span>' % limtxt
+                dot = '<span class="dot-st off-dot"></span>'
+                status = '<span class="st-txt mut">○ Offline • %s</span>' % limtxt
             rows.append(
-                '<div class="row"><div style="display:flex;gap:11px;'
+                '<div class="row akun-row" data-user="%s" data-limit="%s">'
+                '<div style="display:flex;gap:11px;'
                 'align-items:center"><div class="avatar-wrap">'
                 '<div class="avatar">%s</div>%s</div><div>'
                 '<a href="/panel/akun/%s/%s"><b>%s</b></a>'
                 '<div class="mut">%s • exp %s</div>'
                 '<div>%s</div></div></div>%s</div>'
-                % (esc(a["user"][:1].upper()), dot, a["proto"], a["user"],
+                % (esc(a["user"]), esc(limtxt),
+                   esc(a["user"][:1].upper()), dot, a["proto"], a["user"],
                    esc(a["user"]), a["proto"].upper(), esc(a["exp"]),
                    status, badge))
-        body = ("<h2>Akun</h2><section class=\"card\">%s</section>"
-                % ("".join(rows) or '<p class="mut">Belum ada akun.</p>'))
+        script = """<script>
+function refreshOnline(){fetch('/panel/online.json')
+ .then(function(r){return r.json()}).then(function(d){
+  document.querySelectorAll('.akun-row').forEach(function(row){
+   var u=row.dataset.user,dot=row.querySelector('.dot-st'),
+       st=row.querySelector('.st-txt');
+   if(!dot||!st||d.locked.indexOf(u)>=0)return;
+   if(d.online[u]){dot.className='dot-st on-dot';
+     st.className='st-txt on-txt';
+     st.textContent='● Online • '+d.online[u]+' IP/device • '+row.dataset.limit;}
+   else{dot.className='dot-st off-dot';st.className='st-txt mut';
+     st.textContent='○ Offline • '+row.dataset.limit;}
+  });}).catch(function(){});}
+setInterval(refreshOnline,5000);
+</script>"""
+        body = ("<h2>Akun</h2><p class=\"mut\">Status online "
+                "auto-refresh tiap 5 detik.</p>"
+                "<section class=\"card\">%s</section>%s"
+                % ("".join(rows) or '<p class="mut">Belum ada akun.</p>',
+                   script))
         self.send_html(page("Akun", body, "akun", flash))
 
     def output_page(self, sid, proto, user, flash=""):
@@ -1591,19 +1841,17 @@ port 7100-7600. Output akun SSH menampilkan UDPGW.</p>
 
     def sistem_page(self):
         s = system_info()
-        body = """
-<h2>Sistem</h2><section class="card">
-<div class="row"><span>Load CPU</span><b>%s</b></div>
+        body = """<h2>Sistem</h2>
+%s
+<section class="card"><b>Pemakaian</b>
 <div class="row"><span>RAM</span><b>%s</b></div>
 <div class="meter"><i style="width:%d%%"></i></div>
 <div class="row" style="margin-top:8px"><span>Disk</span><b>%s</b></div>
 <div class="meter"><i style="width:%d%%"></i></div>
-<div class="row"><span>Uptime</span><span class="mut">%s</span></div>
-<div class="row"><span>Trafik sejak boot</span><b>%s</b></div>
 </section>
 <section class="card"><b>Status service</b>%s%s%s%s%s</section>
-""" % (s["cpu_load"], s["ram"], s["ram_pct"], s["disk"], s["disk_pct"],
-       s["uptime"], traffic_text(), svc_row("xray", "Xray"),
+""" % (server_info_card(), s["ram"], s["ram_pct"], s["disk"],
+       s["disk_pct"], svc_row("xray", "Xray"),
        svc_row("haproxy", "HAProxy"), svc_row("nginx", "Nginx"),
        svc_row("slowdns-1ftunnel", "SlowDNS"), udpgw_row())
         self.send_html(page("Sistem", body, "pengaturan"))
@@ -1643,9 +1891,12 @@ sertifikat lewat Features → Ganti Domain.</p>
 <button class="btn ghost">Simpan Telegram</button></form>
 <form method="post" action="/panel/pengaturan/telegram-test">%s
 <button class="btn ghost">Tes Kirim Pesan</button></form>
+<form method="post" action="/panel/pengaturan/backup-telegram">%s
+<button class="btn ghost">Kirim Backup ke Telegram Sekarang</button></form>
 <p class="mut" style="margin-top:8px">Akun/trial baru dari panel
 dikirim ke bot Telegram pemilik sendiri. Token disimpan mode 600,
-tidak pernah ditampilkan utuh.</p></section>
+tidak pernah ditampilkan utuh. Backup otomatis terkirim tiap 7 hari
+dan notifikasi akun expired ≤3 hari, selama Telegram nyala.</p></section>
 <section class="card"><b>Tema Warna</b>
 <form method="post" action="/panel/pengaturan/tema">%s
 <label>Tema panel</label>
@@ -1683,7 +1934,7 @@ di Dashboard; update tetap manual lewat Features.</p></section>
        esc(tg["token_masked"] or "belum diatur"), csrf_field(sid),
        esc(tg["chat_id"]), " selected" if tg["enabled"] else "",
        "" if tg["enabled"] else " selected", csrf_field(sid),
-       csrf_field(sid), theme_opts, VERSION,
+       csrf_field(sid), csrf_field(sid), theme_opts, VERSION,
        esc("v" + upd["latest"] if upd.get("latest") else "-"),
        esc(checked), csrf_field(sid),
        " selected" if upd.get("auto", True) else "",
@@ -1692,11 +1943,7 @@ di Dashboard; update tetap manual lewat Features.</p></section>
         self.send_html(page("Pengaturan", body, "pengaturan", flash))
 
     def backup_download(self):
-        buf = io.BytesIO()
-        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
-            if os.path.isdir(STATE.dir):
-                tf.add(STATE.dir, arcname="xray-state")
-        data = buf.getvalue()
+        data = backup_bytes()
         self.send_response(200)
         self.send_header("Content-Type", "application/gzip")
         self.send_header("Content-Disposition",
@@ -1793,6 +2040,7 @@ def main():
     bind = os.environ.get("RZ_PANEL_BIND", "127.0.0.1")
     port = int(os.environ.get("RZ_PANEL_PORT", "3000"))
     threading.Thread(target=_update_watcher, daemon=True).start()
+    threading.Thread(target=_scheduler, daemon=True).start()
     server = ThreadingHTTPServer((bind, port), Handler)
     print("ROODYZAIN Panel v%s di http://%s:%d/panel/"
           % (VERSION, bind, port), flush=True)

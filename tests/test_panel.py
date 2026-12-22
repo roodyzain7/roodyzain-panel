@@ -300,9 +300,15 @@ def test_http(state_dir):
               and "❌ INSTALASI GAGAL" in inst)
         akun = req("/akun")
         check("akun online titik hijau + jumlah IP/device",
-              'class="on-dot"' in akun
+              'on-dot' in akun
               and "● Online • 2 IP/device" in akun
-              and 'class="off-dot"' in akun and "○ Offline" in akun)
+              and 'off-dot' in akun and "○ Offline" in akun)
+        sis = req("/sistem")
+        check("info server lengkap dashboard+sistem",
+              all(x in dash for x in ("Info Server", "OS", "CPU", "RAM",
+                  "Disk", "City", "ISP", "IP", "Domain", "Uptime",
+                  "Traffic bulan ini", "RX bulan ini", "TX hari ini"))
+              and "Info Server" in sis and "Traffic hari ini" in sis)
         check("halaman akun/slowdns/sistem/pengaturan",
               all(x in req(p) for p, x in
                   [("/akun", "web01"), ("/slowdns", "1FTunnel"),
@@ -365,6 +371,15 @@ def test_http(state_dir):
         check("output domain kedua tampil",
               "Domain Kedua" in str(st2.output_sections(
                   st2.get_account("vless", "web01"))))
+        check("auto-refresh online akun+dashboard",
+              "auto-refresh tiap 5 detik" in akun
+              and "refreshOnline" in akun
+              and "online-count" in dash and "/panel/online.json" in dash)
+        oj = json.loads(req("/online.json"))
+        check("endpoint online.json", "online" in oj and "locked" in oj)
+        check("backup telegram manual mock",
+              "Backup terkirim ke Telegram" in req(
+                  "/pengaturan/backup-telegram", {"csrf": csrf}))
         check("buat akun ada shadowsocks+hysteria2",
               "Shadowsocks" in buat and "Hysteria2" in buat)
     finally:
@@ -396,6 +411,49 @@ def test_hapus_menu():
     check("installer nyalakan UDPGW + aksi Fix ada",
           'RZ_INSTALL_BADVPN="1"' in src and 'act == "fix"' in src
           and '"/panel/features/fix"' in src)
+    import io as _io, tarfile as _tf
+    from datetime import date as _date, timedelta as _td
+    stt = panel_mod.STATE
+    old_dir, old_mock = stt.dir, stt.mock
+    tmpd = tempfile.mkdtemp()
+    os.makedirs(os.path.join(tmpd, "vless"))
+    exp = (_date.today() + _td(days=2)).isoformat()
+    open(os.path.join(tmpd, "vless/.vless.db"), "w").write(
+        "### mauhabis %s uuid-1\n### aman %s uuid-2\n"
+        % (exp, (_date.today() + _td(days=30)).isoformat()))
+    open(os.path.join(tmpd, "telegram.conf"), "w").write(
+        'TG_BOT_TOKEN="123456:rahasia"\nTG_CHAT_ID="999"\nTG_ENABLED="1"\n')
+    stt.dir, stt.mock = tmpd, True
+    panel_mod.DATA_DIR = tempfile.mkdtemp()
+    panel_mod.SCHED_STATE_PATH = os.path.join(
+        panel_mod.DATA_DIR, "scheduled.json")
+    try:
+        soon = panel_mod.akun_mau_expired()
+        names = _tf.open(fileobj=_io.BytesIO(
+            panel_mod.backup_bytes()), mode="r:gz").getnames()
+        first = panel_mod.run_scheduled()
+        second = panel_mod.run_scheduled()
+        check("notifikasi expired <=3 hari + backup mingguan + dedup",
+              [a["user"] for a in soon] == ["mauhabis"]
+              and first == ["expired:1", "backup"] and second == [])
+        check("backup telegram tanpa token",
+              not any(n.endswith("telegram.conf") for n in names)
+              and any(n.endswith(".vless.db") for n in names))
+    finally:
+        stt.dir, stt.mock = old_dir, old_mock
+    from datetime import date as _d2
+    _today = _d2.today()
+    _vn = {"interfaces": [{"name": "eth0", "traffic": {
+        "total": {"rx": 3000, "tx": 1000},
+        "month": [{"date": {"year": _today.year, "month": _today.month},
+                   "rx": 1048576, "tx": 524288}],
+        "day": [{"date": {"year": _today.year, "month": _today.month,
+                          "day": _today.day},
+                 "rx": 2048, "tx": 1024}]}}]}
+    _tr = panel_mod.traffic_vnstat(_vn)
+    check("traffic vnstat bulan/hari RX TX",
+          _tr["month_rx"] == "1.00 MiB" and _tr["month_tx"] == "512.00 KiB"
+          and _tr["day_total"] == "3.00 KiB")
     check("menu terminal terhapus, pendukung tetap",
           not os.path.exists(os.path.join(root, "usr/bin/menu"))
           and not os.path.exists(os.path.join(root, "usr/bin/features"))

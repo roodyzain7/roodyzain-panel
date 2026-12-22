@@ -812,6 +812,44 @@ class RzState:
             raise StateError("Gagal kirim ke Telegram: %s" % e)
         return "terkirim"
 
+
+    def telegram_send_document(self, data, filename, caption=""):
+        info = self.telegram_info()
+        if not info["enabled"]:
+            raise StateError("Notifikasi Telegram masih mati.")
+        token = self._telegram_token()
+        if not token or not info["chat_id"]:
+            raise StateError("Token bot / chat ID belum diatur.")
+        if self.mock:
+            return "mock dokumen terkirim"
+        import urllib.request
+        boundary = "----rzpanel" + secrets.token_hex(8)
+        body = b""
+        for name, val in (("chat_id", info["chat_id"]),
+                          ("caption", caption)):
+            body += ("--%s\r\nContent-Disposition: form-data; "
+                     "name=\"%s\"\r\n\r\n%s\r\n"
+                     % (boundary, name, val)).encode()
+        body += ("--%s\r\nContent-Disposition: form-data; "
+                 "name=\"document\"; filename=\"%s\"\r\n"
+                 "Content-Type: application/gzip\r\n\r\n"
+                 % (boundary, filename)).encode() + data + \
+            ("\r\n--%s--\r\n" % boundary).encode()
+        req = urllib.request.Request(
+            "https://api.telegram.org/bot%s/sendDocument" % token,
+            data=body, headers={
+                "Content-Type": "multipart/form-data; boundary=" + boundary})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                if resp.status != 200:
+                    raise StateError(
+                        "Telegram menolak dokumen (HTTP %d)." % resp.status)
+        except StateError:
+            raise
+        except Exception as e:
+            raise StateError("Gagal kirim dokumen ke Telegram: %s" % e)
+        return "terkirim"
+
     def theme_get(self):
         t = self._read("theme")
         return t if t in self.THEMES else "kotak-teal"
