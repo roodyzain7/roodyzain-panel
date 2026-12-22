@@ -636,6 +636,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.sistem_page()
             if path == "/log":
                 return self.log_page(query.get("src", ["xray"])[0])
+            if path == "/situs":
+                return self.situs_page(query.get("user", [""])[0])
             if path == "/pengaturan":
                 return self.pengaturan_page(sid, flash)
             if path == "/pengaturan/backup":
@@ -838,6 +840,41 @@ class Handler(BaseHTTPRequestHandler):
                 % (label, chips, esc(text[-12000:])))
         self.send_html(page("Log Server", body, "pengaturan"))
 
+    def situs_page(self, user=""):
+        """Situs Dikunjungi: padanan Features [14] sitestat terminal —
+        domain/IP tujuan + akun dari access log Xray, total + per akun."""
+        if user and not re.match(r"^[a-z0-9_-]{1,32}$", user):
+            user = ""
+        d = STATE.sites_visited(user or None)
+        chips = ('<a class="chip%s" href="/panel/situs">Semua akun</a>'
+                 % ("" if user else " on"))
+        chips += "".join(
+            '<a class="chip%s" href="/panel/situs?user=%s">%s</a>'
+            % (" on" if u == user else "", esc(u), esc(u))
+            for u in d["users"])
+        top_rows = "".join(
+            '<div class="row"><span>%s</span><b>%d koneksi</b></div>'
+            % (esc(dom), n) for dom, n in d["top"]) or \
+            '<p class="mut">Belum ada koneksi tercatat di access log.</p>'
+        user_rows = "".join(
+            '<div class="row"><span><a href="/panel/situs?user=%s">%s</a>'
+            '</span><b>%d koneksi</b></div>' % (esc(u), esc(u), n)
+            for u, n in d["per_user"]) or \
+            '<p class="mut">Belum ada akun tercatat di access log.</p>'
+        judul = ("15 situs teratas — %s" % esc(user)) if user else \
+            "15 situs teratas (semua akun)"
+        body = """
+<h2>Situs Dikunjungi</h2>
+<div class="chips" style="margin-bottom:12px">%s</div>
+<section class="card"><b>%s</b>
+<div class="row"><span>Total koneksi tercatat</span><b>%d</b></div>
+%s
+<p class="mut" style="margin-top:8px">Hanya domain/IP tujuan.
+Isi halaman HTTPS tidak tercatat (terenkripsi).</p></section>
+<section class="card"><b>Koneksi per akun</b>%s</section>
+""" % (chips, judul, d["total"], top_rows, user_rows)
+        self.send_html(page("Situs Dikunjungi", body, "features"))
+
     # ---- halaman ----
     def login_page(self, error=""):
         body = """
@@ -915,6 +952,7 @@ dipasang dari panel — tidak perlu install lewat terminal semua.</p>
 </section>
 <p class="mut"><a href="/panel/sistem">Sistem ›</a> ·
 <a href="/panel/log">Log Server ›</a> ·
+<a href="/panel/situs">Situs Dikunjungi ›</a> ·
 <a href="/panel/installer">Installer ›</a></p>
 """ % (upd_card, install_card, aktif, len(online), STATE.online_window(), traffic_text(), soon,
        svc_row("xray", "Xray"), svc_row("haproxy", "HAProxy"),
@@ -1173,6 +1211,13 @@ subdomain domain lain asal record NS-nya menunjuk domain utama ini.</p>
 1 hari, limit IP 3, output lengkap HC + 1FTunnel + DNSTT.</p>
 <form method="post" action="/panel/trial">%s
 <button class="btn">Buat Trial 1 Hari</button></form></section>
+
+<section class="card"><b>Situs Dikunjungi</b>
+<p class="mut" style="margin:8px 0">Domain/IP yang dikunjungi akun
+dari access log Xray — total + per akun, sama menu terminal
+Features [14].</p>
+<a href="/panel/situs"><button class="btn ghost">Lihat Situs
+Dikunjungi ›</button></a></section>
 
 <section class="card"><b>Limit IP</b>
 <div class="row"><span>Default sekarang</span><b>%d IP</b></div>

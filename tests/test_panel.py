@@ -156,6 +156,42 @@ def test_state():
     check("di luar jendela tidak online", "lama" not in on)
     check("online_users dari online_ips",
           st.online_users() == {"aku", "ikhsan", "ssh01"})
+    # Situs Dikunjungi dari access log yang sama (accepted saja).
+    with open(log, "a") as f:
+        f.write("%s.7 from tcp:203.0.113.7:7777 accepted "
+                "tcp:www.google.com:443 email: aku\n"
+                "%s.8 from tcp:203.0.113.7:8888 accepted "
+                "tcp:www.google.com:443 email: aku\n"
+                "%s.9 from tcp:203.0.113.8:9999 accepted "
+                "udp:8.8.8.8:53 email: ikhsan\n"
+                "%s.10 from tcp:203.0.113.7:1010 rejected "
+                "tcp:jahat.example:443 email: aku\n"
+                % (now, now, now, now))
+    situs = st.sites_visited()
+    check("situs total + teratas semua akun",
+          situs["total"] == 9
+          and situs["top"][0] == ("1.1.1.1", 6)
+          and ("www.google.com", 2) in situs["top"]
+          and all(d != "jahat.example" for d, _ in situs["top"]))
+    situs_aku = st.sites_visited("aku")
+    check("situs per akun + koneksi per akun",
+          situs_aku["total"] == 5
+          and dict(situs_aku["per_user"])["aku"] == 5
+          and dict(situs_aku["per_user"])["ikhsan"] == 2)
+    # XHTTP terbaru (type=xhttp mode=auto host) + HTTPUpgrade/gRPC
+    # output VLESS/VMess/Trojan sama terminal, sinkron inbound xhttp.
+    st.create_account("vless", "xhttp01", 30, 2)
+    for proto, user in (("vless", "xhttp01"), ("vmess", "ikhsan"),
+                        ("trojan", "aku")):
+        secs = dict(st.output_sections(st.get_account(proto, user)))
+        check("output %s XHTTP TLS+non-TLS tampil" % proto,
+              any("XHTTP TLS" in t for t in secs)
+              and any("XHTTP non-TLS" in t for t in secs))
+    vless_secs = dict(st.output_sections(
+        st.get_account("vless", "xhttp01")))
+    check("link XHTTP vless mode=auto host path",
+          "type=xhttp&host=id.contoh.web.id&mode=auto"
+          "&path=%2Fvless-xhttp" in vless_secs["◇ VLESS XHTTP TLS"])
     return tmp
 
 
@@ -267,6 +303,15 @@ def test_http(state_dir):
               RzState(state_dir, mock=True).theme_get() == "gold"
               and "--accent:#facc15" in req("/pengaturan"))
         check("log server tampil", "Log Server" in req("/log?src=xray"))
+        situs = req("/situs")
+        check("halaman situs dikunjungi total+per akun",
+              all(x in situs for x in ("Situs Dikunjungi",
+                  "15 situs teratas (semua akun)", "www.google.com",
+                  "Koneksi per akun", "aku")))
+        check("halaman situs per akun",
+              "15 situs teratas — aku" in req("/situs?user=aku"))
+        check("features ada situs dikunjungi",
+              "Situs Dikunjungi" in feat)
         check("domain kedua di features", "Domain Kedua" in feat)
         open(os.path.join(state_dir, "domain2"), "w").write(
             "id2.contoh.web.id\n")

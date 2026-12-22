@@ -574,12 +574,39 @@ class RzState:
                          "vless://%s@%s:443?encryption=none&security=tls"
                          "&sni=%s&type=grpc&serviceName=vless-grpc&mode=gun#%s"
                          % (cid, dom, dom, user)))
+            # HTTPUpgrade + XHTTP, sama rz_link_vless terminal.
+            secs.append(("◇ VLESS HTTPUpgrade TLS",
+                         "vless://%s@%s:443?encryption=none&security=tls"
+                         "&sni=%s&type=httpupgrade"
+                         "&path=%%2Fvless-httpupgrade#VLESS-HTTPUpgrade-%s"
+                         % (cid, dom, dom, user)))
+            secs.append(("◇ VLESS HTTPUpgrade non-TLS",
+                         "vless://%s@%s:80?encryption=none&security=none"
+                         "&type=httpupgrade&path=%%2Fvless-httpupgrade"
+                         "#VLESS-HTTPUpgrade-%s" % (cid, dom, user)))
+            secs.append(("◇ VLESS XHTTP TLS",
+                         "vless://%s@%s:443?encryption=none&security=tls"
+                         "&sni=%s&type=xhttp&host=%s&mode=auto&path=%%2Fvless-xhttp"
+                         "#VLESS-XHTTP-%s" % (cid, dom, dom, dom, user)))
+            secs.append(("◇ VLESS XHTTP non-TLS",
+                         "vless://%s@%s:80?encryption=none&security=none"
+                         "&type=xhttp&host=%s&mode=auto&path=%%2Fvless-xhttp"
+                         "#VLESS-XHTTP-%s" % (cid, dom, dom, user)))
         elif proto == "vmess":
-            for label, port, tls in (("WS TLS", "443", "tls"),
-                                     ("WS non-TLS", "80", "none")):
+            # WS + gRPC + HTTPUpgrade + XHTTP, sama rz_link_vmess.
+            for label, port, net, path, tls in (
+                    ("WS TLS", "443", "ws", "/vmess", "tls"),
+                    ("WS non-TLS", "80", "ws", "/vmess", "none"),
+                    ("gRPC", "443", "grpc", "vmess-grpc", "tls"),
+                    ("HTTPUpgrade TLS", "443", "httpupgrade",
+                     "/vmess-httpupgrade", "tls"),
+                    ("HTTPUpgrade non-TLS", "80", "httpupgrade",
+                     "/vmess-httpupgrade", ""),
+                    ("XHTTP TLS", "443", "xhttp", "/vmess-xhttp", "tls"),
+                    ("XHTTP non-TLS", "80", "xhttp", "/vmess-xhttp", "")):
                 j = json.dumps(
                     {"v": "2", "ps": user, "add": dom, "port": port,
-                     "id": cid, "aid": "0", "net": "ws", "path": "/vmess",
+                     "id": cid, "aid": "0", "net": net, "path": path,
                      "type": "none", "host": dom, "tls": tls},
                     separators=(",", ":"))
                 secs.append(("◇ VMess " + label, "vmess://" +
@@ -591,6 +618,26 @@ class RzState:
             secs.append(("◇ Trojan WS non-TLS",
                          "trojan://%s@%s:80?security=none&type=ws&host=%s"
                          "&path=%%2Ftrojan#%s" % (cid, dom, dom, user)))
+            secs.append(("◇ Trojan gRPC",
+                         "trojan://%s@%s:443?security=tls&sni=%s&type=grpc"
+                         "&serviceName=trojan-grpc&mode=gun#%s"
+                         % (cid, dom, dom, user)))
+            secs.append(("◇ Trojan HTTPUpgrade TLS",
+                         "trojan://%s@%s:443?security=tls&sni=%s"
+                         "&type=httpupgrade&path=%%2Ftrojan-httpupgrade"
+                         "#Trojan-HTTPUpgrade-%s" % (cid, dom, dom, user)))
+            secs.append(("◇ Trojan HTTPUpgrade non-TLS",
+                         "trojan://%s@%s:80?security=none&type=httpupgrade"
+                         "&path=%%2Ftrojan-httpupgrade"
+                         "#Trojan-HTTPUpgrade-%s" % (cid, dom, user)))
+            secs.append(("◇ Trojan XHTTP TLS",
+                         "trojan://%s@%s:443?security=tls&sni=%s&type=xhttp&host=%s"
+                         "&mode=auto&path=%%2Ftrojan-xhttp#Trojan-XHTTP-%s"
+                         % (cid, dom, dom, dom, user)))
+            secs.append(("◇ Trojan XHTTP non-TLS",
+                         "trojan://%s@%s:80?security=none&type=xhttp&host=%s"
+                         "&mode=auto&path=%%2Ftrojan-xhttp#Trojan-XHTTP-%s"
+                         % (cid, dom, dom, user)))
         elif proto == "shadowsocks":
             for label, port in (("WS TLS", 443), ("WS non-TLS", 80)):
                 raw = "%s:%s@%s:%d" % (SS_METHOD, cid, dom, port)
@@ -992,3 +1039,41 @@ class RzState:
 
     def online_users(self, minutes=None):
         return set(self.online_ips(minutes))
+
+    # ---------- situs dikunjungi ----------
+    def sites_visited(self, user=None, limit=15):
+        """Situs/domain yang dikunjungi akun dari access log Xray.
+
+        Padanan menu terminal Features [14] `sitestat`: hanya baris
+        'accepted' yang dihitung, tujuan = domain/IP sesudah
+        tcp:/udp: tanpa port, akun dari email:. Untuk HTTPS hanya
+        domain yang kelihatan, bukan isi halaman/URL lengkap.
+        Return {"total", "top": [(domain, jumlah)], "per_user":
+        [(user, jumlah)], "users": [user tercatat]}; top/total
+        disaring ke `user` bila diisi, per_user selalu semua akun.
+        Log tidak ada/kosong = semua nol, bukan error.
+        """
+        from collections import Counter
+        log = os.environ.get("RZ_ACCESS_LOG", "/var/log/xray/access.log")
+        top, per_user = Counter(), Counter()
+        try:
+            with open(log, errors="ignore") as f:
+                for ln in f:
+                    m = re.search(
+                        r"\baccepted (?:tcp|udp):(\S+).*?\bemail:\s*(\S+)",
+                        ln)
+                    if not m:
+                        continue
+                    dest = re.sub(r":\d+$", "", m.group(1)).strip("[]")
+                    who = m.group(2)
+                    if not dest or not who:
+                        continue
+                    per_user[who] += 1
+                    if not user or who == user:
+                        top[dest] += 1
+        except OSError:
+            pass
+        return {"total": sum(top.values()),
+                "top": top.most_common(limit),
+                "per_user": per_user.most_common(20),
+                "users": sorted(per_user)}

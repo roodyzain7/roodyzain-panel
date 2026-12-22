@@ -43,13 +43,17 @@ port 3000 ditutup otomatis dari luar.
   (VLESS, limit IP 3).
 - **Akun** — daftar, expired, online, perpanjang, hapus.
 - **Output Akun** — format ◇, tiap link tombol **Salin** sekali ketuk:
-  WS TLS/non-TLS, gRPC, SlowDNS HC (VLESS/SSH, type NULL), 1FTunnel,
+  WS TLS/non-TLS, gRPC, HTTPUpgrade, XHTTP terbaru (type=xhttp
+  mode=auto, TLS/non-TLS), SlowDNS HC (VLESS/SSH, type NULL), 1FTunnel,
   DNSTT DeemXray (VLESS saja, type DNS CAA). Tanpa DNSTT VMess/Trojan,
   tanpa QR.
 - **SlowDNS** — status HC/1FTunnel/DNSTT, nameserver, public key,
   akun online, trial 1 hari, **edit nameserver** (HC, 1FTunnel Xray,
   1FTunnel SSH, DNSTT DeemXray) + daftar record NS yang harus
   dipasang di DNS; output akun ikut berubah sesudah simpan.
+- **Situs Dikunjungi** — domain/IP yang dikunjungi akun dari access
+  log Xray: 15 situs teratas total + per akun, koneksi per akun
+  (padanan menu terminal Features [14] `sitestat`).
 - **Features** — Limit IP (default/user/auto-lock), Kuota, Guard,
   Cloudflare WARP, Backup/Restore, Domain Kedua, Ganti Domain +
   sertifikat, Restart Service, Update Script + Update Panel.
