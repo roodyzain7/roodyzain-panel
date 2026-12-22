@@ -107,3 +107,5 @@ python3 tests/test_panel.py
 - v1.3.0: Info Server di Dashboard + Sistem (OS, CPU, RAM, disk, city, ISP, IP, domain, uptime, traffic bulan/hari RX/TX dari vnstat).
 
 - v1.3.3: RAM Info Server dihitung dari MemAvailable (cache/buffer tidak dihitung terpakai).
+
+- v1.3.4: status online per protokol — akun SSH tidak ikut online saat akun VLESS bernama sama dipakai (SSH hanya dari sesi login).

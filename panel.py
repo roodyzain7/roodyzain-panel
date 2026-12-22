@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from rzstate import RzState, StateError, DOMAIN_RE, PROTOS
 
-VERSION = "1.3.3"
+VERSION = "1.3.4"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("RZ_PANEL_DATA", "/var/lib/roodyzain-panel")
 STATE = RzState()
@@ -1419,8 +1419,15 @@ document.querySelectorAll('.chip').forEach(function(c){
                     status += ('<form method="post" action="/panel/akun/%s/%s/unblock">%s'
                                '<button class="unblock">Unblock</button></form>'
                                % (a["proto"], a["user"], csrf_field(sid)))
-            elif a["user"] in online:
-                n = online[a["user"]]["count"]
+            elif (a["proto"] + ":" + a["user"]) in online or (
+                    a["proto"] in ("vless", "vmess", "trojan",
+                                   "shadowsocks")
+                    and ("xray:" + a["user"]) in online):
+                # Kunci per protokol: log Xray tidak menyalakan SSH.
+                _k = a["proto"] + ":" + a["user"]
+                if _k not in online:
+                    _k = "xray:" + a["user"]
+                n = online[_k]["count"]
                 dot = '<span class="dot-st on-dot"></span>'
                 status = ('<span class="st-txt on-txt">● Online • %d IP/device • %s</span>'
                           % (n, limtxt))
@@ -1428,14 +1435,14 @@ document.querySelectorAll('.chip').forEach(function(c){
                 dot = '<span class="dot-st off-dot"></span>'
                 status = '<span class="st-txt mut">○ Offline • %s</span>' % limtxt
             rows.append(
-                '<div class="row akun-row" data-user="%s" data-limit="%s">'
+                '<div class="row akun-row" data-user="%s" data-proto="%s" data-limit="%s">'
                 '<div style="display:flex;gap:11px;'
                 'align-items:center"><div class="avatar-wrap">'
                 '<div class="avatar">%s</div>%s</div><div>'
                 '<a href="/panel/akun/%s/%s"><b>%s</b></a>'
                 '<div class="mut">%s • exp %s</div>'
                 '<div>%s</div></div></div>%s</div>'
-                % (esc(a["user"]), esc(limtxt),
+                % (esc(a["user"]), esc(a["proto"]), esc(limtxt),
                    esc(a["user"][:1].upper()), dot, a["proto"], a["user"],
                    esc(a["user"]), a["proto"].upper(), esc(a["exp"]),
                    status, badge))
@@ -1443,12 +1450,15 @@ document.querySelectorAll('.chip').forEach(function(c){
 function refreshOnline(){fetch('/panel/online.json')
  .then(function(r){return r.json()}).then(function(d){
   document.querySelectorAll('.akun-row').forEach(function(row){
-   var u=row.dataset.user,dot=row.querySelector('.dot-st'),
-       st=row.querySelector('.st-txt');
+   var u=row.dataset.user,pr=row.dataset.proto,
+       dot=row.querySelector('.dot-st'),st=row.querySelector('.st-txt');
    if(!dot||!st||d.locked.indexOf(u)>=0)return;
-   if(d.online[u]){dot.className='dot-st on-dot';
+   var n=d.online[pr+':'+u];
+   if(!n&&(pr==='vless'||pr==='vmess'||pr==='trojan'||pr==='shadowsocks'))
+     n=d.online['xray:'+u];
+   if(n){dot.className='dot-st on-dot';
      st.className='st-txt on-txt';
-     st.textContent='● Online • '+d.online[u]+' IP/device • '+row.dataset.limit;}
+     st.textContent='● Online • '+n+' IP/device • '+row.dataset.limit;}
    else{dot.className='dot-st off-dot';st.className='st-txt mut';
      st.textContent='○ Offline • '+row.dataset.limit;}
   });}).catch(function(){});}

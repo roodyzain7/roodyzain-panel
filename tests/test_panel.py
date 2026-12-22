@@ -135,7 +135,7 @@ def test_state():
     log = os.path.join(tmp, "access.log")
     open(log, "w").write(
         "%s.1 from tcp:203.0.113.7:1111 accepted tcp:1.1.1.1:443 "
-        "[vless-ws >> direct] email: aku\n"
+        "[trojan-ws >> direct] email: aku\n"
         "%s.2 from 203.0.113.8:2222 accepted tcp:1.1.1.1:443 email: aku\n"
         "%s.3 from tcp:203.0.113.7:3333 accepted tcp:1.1.1.1:443 "
         "email: aku\n"
@@ -148,19 +148,33 @@ def test_state():
     os.environ["RZ_ACCESS_LOG"] = log
     on = st.online_ips()
     check("online hitung IP unik publik (2 IP)",
-          on.get("aku") == {"203.0.113.7", "203.0.113.8"})
+          on.get("trojan:aku") == {"203.0.113.7", "203.0.113.8"})
     check("online via SlowDNS/DNSTT terhitung 1 sesi/device",
-          on.get("ikhsan") == {"sesi-4444"} and on.get("ssh01") == set())
+          on.get("vmess:ikhsan") == {"sesi-4444"}
+          and on.get("xray:ssh01") == set())
     det = st.online_detail()
     check("online_detail count sesi+IP",
-          det["aku"]["count"] == 2 and det["ikhsan"]["count"] == 1)
+          det["trojan:aku"]["count"] == 2
+          and det["vmess:ikhsan"]["count"] == 1)
+    # Regresi: SSH bernama sama tidak ikut online dari log Xray.
+    st.create_account("ssh", "aku", 30, 2, password="rahasia2")
+    check("SSH nama sama tidak ikut online log Xray",
+          "ssh:aku" not in st.online_detail()
+          and "trojan:aku" in st.online_detail())
+    os.environ["RZ_WHO_OUTPUT"] = "aku pts/0 2026-12-23 05:24 (203.0.113.50)\nroot pts/1 2026-12-23 05:24 (203.0.113.51)\n"
+    det_ssh = st.online_detail()
+    check("SSH online hanya dari sesi login who",
+          det_ssh.get("ssh:aku", {}).get("count") == 1
+          and "ssh:root" not in det_ssh)
+    del os.environ["RZ_WHO_OUTPUT"]
     st.block_user("aku")
     check("block tercatat", "aku" in st.locked_users())
     st.unblock_user("aku")
     check("unblock bersih", "aku" not in st.locked_users())
-    check("di luar jendela tidak online", "lama" not in on)
-    check("online_users dari online_ips",
-          st.online_users() == {"aku", "ikhsan", "ssh01"})
+    check("di luar jendela tidak online", "xray:lama" not in on)
+    check("online_users kunci proto:user",
+          st.online_users() == {"trojan:aku", "vmess:ikhsan",
+                                "xray:ssh01"})
     # Situs Dikunjungi dari access log yang sama (accepted saja).
     with open(log, "a") as f:
         f.write("%s.7 from tcp:203.0.113.7:7777 accepted "
@@ -212,13 +226,13 @@ def test_state():
                 "tcp:1.1.1.1:443 email: segar\n" % ts_ago(5))
     det2 = st.online_detail()
     check("dimatikan 20 detik lalu sudah offline (cepat abu-abu)",
-          "mati" not in det2 and "segar" in det2)
+          "xray:mati" not in det2 and "xray:segar" in det2)
     check("mode pesawat 4 IP berurutan = 1 device",
-          det2["pesawat"]["count"] == 1)
+          det2["xray:pesawat"]["count"] == 1)
     check("reconnect DNSTT 4 sesi berurutan = 1 device",
-          det2["pesawat2"]["count"] == 1)
+          det2["vless:pesawat2"]["count"] == 1)
     check("2 device aktif bersamaan = 2 device",
-          det2["bersama"]["count"] == 2)
+          det2["xray:bersama"]["count"] == 2)
     open(log, "w").write(log_asli)
     # XHTTP terbaru (type=xhttp mode=auto host) + HTTPUpgrade/gRPC
     # output VLESS/VMess/Trojan sama terminal, sinkron inbound xhttp.

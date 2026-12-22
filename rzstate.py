@@ -1039,7 +1039,7 @@ class RzState:
                 tracks.append([it])
         return len(tracks)
     def online_detail(self, minutes=None):
-        """{user:{ips,sessions,count}}; sesi SlowDNS/DNSTT dihitung dari
+        """{"proto:user":{ips,sessions,count}}; sesi SlowDNS/DNSTT dihitung dari
         port sumber internal yang persisten per tunnel (IP asli tidak
         terlihat), IP publik unik untuk WS/gRPC langsung. count =
         device bersamaan (mode pesawat ganti IP bukan device baru)."""
@@ -1051,15 +1051,22 @@ class RzState:
                     "count":self._device_count(d.get("times",{}))}
         return out
     def online_ips(self, minutes=None, detail=False):
-        """{user: {IP publik}} online sekarang: aktivitas terakhir
-        <=10 detik (riwayat jendela menit dipakai hitung device).
+        """{"proto:user": {IP publik}} online sekarang: aktivitas
+        terakhir <=10 detik (riwayat jendela menit hitung device).
 
-        Sumber access log Xray, format per baris:
+        Kunci per protokol, BUKAN nama user saja: akun SSH dan VLESS
+        bernama sama (mis. "aku") tidak boleh ikut online bareng.
+        Access log Xray hanya menyalakan akun Xray; SSH hanya dari
+        sesi login `who`. Format log per baris:
         "2026/12/22 23:13:39.196288 from tcp:<IP>:<port> accepted ...
-        email: <user>" (awalan tcp:/udp: bisa absen di jalur PROXY).
+        email: <user>" (awalan tcp:/udp: bisa absen di jalur PROXY,
+        tag inbound "[vless-ws >> direct]" juga bisa absen).
+        Tag absen + user cuma punya satu akun Xray = protokol itu;
+        selain itu kunci "xray:user" (panel cocokkan ke akun Xray
+        saja, tidak pernah ke SSH/Hysteria2).
         User yang terlihat tapi IP-nya internal/CF (SlowDNS, DNSTT,
         proxy oranye) tetap masuk dengan set kosong = online, jumlah
-        IP/device tidak terbaca dari log. SSH ditambah dari `who`.
+        IP/device tidak terbaca dari log.
         """
         import time
         if minutes is None:
@@ -1069,6 +1076,13 @@ class RzState:
         out = {}
         last_seen = {}
         ssh_now = set()
+        xray_protos = {}
+        ssh_users = set()
+        for a in self.accounts():
+            if a["proto"] in XRAY_PROTOS:
+                xray_protos.setdefault(a["user"], set()).add(a["proto"])
+            elif a["proto"] == "ssh":
+                ssh_users.add(a["user"])
         log = os.environ.get("RZ_ACCESS_LOG", "/var/log/xray/access.log")
         try:
             with open(log, errors="ignore") as f:
@@ -1088,12 +1102,21 @@ class RzState:
                     if ts < cutoff:
                         continue
                     user = m.group(8)
-                    if ts > last_seen.get(user, 0):
-                        last_seen[user] = ts
+                    tm = re.search(r"\[(vless|vmess|trojan|ss)-[a-z0-9_-]+\s*>>", ln)
+                    if tm:
+                        proto = ("shadowsocks" if tm.group(1) == "ss"
+                                 else tm.group(1))
+                    elif len(xray_protos.get(user, ())) == 1:
+                        proto = next(iter(xray_protos[user]))
+                    else:
+                        proto = "xray"
+                    key = proto + ":" + user
+                    if ts > last_seen.get(key, 0):
+                        last_seen[key] = ts
                     full=m.group(7); src = re.sub(r":\d+$", "", full).strip("[]")
                     port=full.rsplit(":",1)[-1]
                     if detail:
-                        d=out.setdefault(m.group(8),{"ips":set(),"sessions":set(),"times":{}})
+                        d=out.setdefault(key,{"ips":set(),"sessions":set(),"times":{}})
                         ident=None
                         if self._ip_publik(src):
                             d["ips"].add(src); ident="ip:"+src
@@ -1103,24 +1126,31 @@ class RzState:
                             a,b=d["times"].get(ident,(ts,ts))
                             d["times"][ident]=(min(a,ts),max(b,ts))
                     else:
-                        ips = out.setdefault(m.group(8), set())
+                        ips = out.setdefault(key, set())
                         if self._ip_publik(src): ips.add(src)
                         elif re.match(r"(127\.|10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)",src) and ("dnstt" in ln or "slowdns" in ln or "[" not in ln) and port.isdigit():
                             ips.add("sesi-"+port)
         except OSError:
             pass
-        if not self.mock:
+        who_out = os.environ.get("RZ_WHO_OUTPUT")
+        if who_out is None and not self.mock:
             try:
                 r = subprocess.run(["who"], capture_output=True, text=True,
                                    timeout=5)
-                for ln in r.stdout.splitlines():
+                who_out = r.stdout
+            except (OSError, subprocess.TimeoutExpired):
+                who_out = ""
+        if who_out:
+            try:
+                for ln in who_out.splitlines():
                     p = ln.split()
-                    if not p:
+                    if not p or p[0] not in ssh_users:
                         continue
-                    ssh_now.add(p[0])
+                    key = "ssh:" + p[0]
+                    ssh_now.add(key)
                     m = re.search(r"\(([^)]+)\)\s*$", ln)
                     if detail:
-                        d=out.setdefault(p[0],{"ips":set(),"sessions":set(),"times":{}})
+                        d=out.setdefault(key,{"ips":set(),"sessions":set(),"times":{}})
                         if m and self._ip_publik(m.group(1)):
                             d["ips"].add(m.group(1))
                             d["times"]["ip:"+m.group(1)]=(time.time(),time.time())
@@ -1128,7 +1158,7 @@ class RzState:
                             d["sessions"].add(m.group(1))
                             d["times"]["sesi:"+m.group(1)]=(time.time(),time.time())
                     else:
-                        ips = out.setdefault(p[0], set())
+                        ips = out.setdefault(key, set())
                         if m and self._ip_publik(m.group(1)): ips.add(m.group(1))
             except (OSError, subprocess.TimeoutExpired):
                 pass
@@ -1136,8 +1166,15 @@ class RzState:
         # walau masih dalam jendela riwayat limitip. Sesi SSH yang
         # sedang login (who) selalu online.
         fresh = now - self.ONLINE_FRESH_SEC
-        return {u: v for u, v in out.items()
-                if u in ssh_now or last_seen.get(u, 0) >= fresh}
+        res = {u: v for u, v in out.items()
+               if u in ssh_now or last_seen.get(u, 0) >= fresh}
+        # Baris bertag + tanpa tag user sama = aktivitas sama:
+        # kunci "xray:" kalah dari kunci protokol spesifik.
+        for k in list(res):
+            if k.startswith("xray:") and any(
+                    (pr + k[4:]) in res for pr in XRAY_PROTOS):
+                del res[k]
+        return res
 
     def online_users(self, minutes=None):
         return set(self.online_ips(minutes))
