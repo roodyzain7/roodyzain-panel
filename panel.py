@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from rzstate import RzState, StateError, DOMAIN_RE, PROTOS
 
-VERSION = "1.1.2"
+VERSION = "1.2.0"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("RZ_PANEL_DATA", "/var/lib/roodyzain-panel")
 STATE = RzState()
@@ -395,59 +395,112 @@ def cmd_status(args):
     except Exception as e:
         return str(e)[:120]
 
+
+# ---------------------------------------------------------------- update otomatis
+UPDATE_STATE_PATH = os.path.join(DATA_DIR, "update-check.json")
+
+def update_state():
+    try:
+        return json.load(open(UPDATE_STATE_PATH))
+    except (OSError, ValueError):
+        return {"auto": True, "latest": "", "checked": 0}
+
+def save_update_state(st):
+    os.makedirs(DATA_DIR, exist_ok=True)
+    with open(UPDATE_STATE_PATH, "w") as f:
+        json.dump(st, f)
+
+def check_update_now():
+    st = update_state()
+    try:
+        url = ("https://raw.githubusercontent.com/roodyzain7/"
+               "roodyzain-panel/main/VERSION")
+        req = urllib.request.Request(url, headers={"User-Agent": "rz-panel"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            st["latest"] = r.read().decode().strip()
+    except Exception:
+        pass
+    st["checked"] = int(time.time())
+    save_update_state(st)
+    return st
+
+def _update_watcher():
+    while True:
+        try:
+            st = update_state()
+            if st.get("auto", True) and \
+                    time.time() - st.get("checked", 0) > 6 * 3600:
+                check_update_now()
+        except Exception:
+            pass
+        time.sleep(1800)
+
 LOGIN_FAILS = {}
 
 
 # ---------------------------------------------------------------- halaman
 CSS = """
 *{box-sizing:border-box;margin:0;padding:0}
-body{font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:#0b1220;color:#e8eef7}
+body{font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:#e8eef7}
 .wrap{max-width:430px;margin:0 auto;padding:0 14px 92px}
-header{background:linear-gradient(135deg,#0f766e,#155e75 55%,#1e3a8a);margin:0 -14px;padding:26px 20px 22px;border-radius:0 0 26px 26px}
+header{background:var(--header);margin:0 -14px;padding:26px 20px 22px;border-radius:0 0 26px 26px}
 .logo{font-size:28px;font-weight:800;letter-spacing:2px}
 .sub{opacity:.85;font-size:13px;margin-top:4px}
 .pill{display:inline-block;margin-top:14px;background:rgba(255,255,255,.16);padding:6px 12px;border-radius:999px;font-size:12px}
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#34d399;margin-right:6px}
 h2{font-size:16px;margin:22px 2px 10px}
-.card{background:#131e33;border:1px solid #223353;border-radius:18px;padding:16px;margin-bottom:12px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:18px;padding:16px;margin-bottom:12px}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
-.stat b{font-size:26px;display:block}.stat span{font-size:12px;color:#94a9c4}
-.row{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid #1e2c47}
+.stat b{font-size:26px;display:block}.stat span{font-size:12px;color:var(--mut)}
+.row{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid var(--line)}
 .row:last-child{border:0}
 .ok{color:#34d399;font-size:12px;font-weight:700}.bad{color:#f87171;font-size:12px;font-weight:700}
-.mut{color:#94a9c4;font-size:12px}
-label{font-size:12px;color:#94a9c4;display:block;margin:12px 0 6px}
-input,select{width:100%;background:#0b1220;border:1px solid #2a3d63;color:#fff;border-radius:12px;padding:12px;font-size:15px}
+.mut{color:var(--mut);font-size:12px}
+label{font-size:12px;color:var(--mut);display:block;margin:12px 0 6px}
+input,select{width:100%;background:var(--bg);border:1px solid var(--border2);color:#fff;border-radius:12px;padding:12px;font-size:15px}
 .chips{display:flex;flex-wrap:wrap;gap:8px}
-.chip{padding:9px 13px;border-radius:999px;background:#0b1220;border:1px solid #2a3d63;font-size:13px;color:#e8eef7;cursor:pointer}
-.chip.on{background:#0f766e;border-color:#0f766e;font-weight:700}
-.btn{width:100%;margin-top:16px;background:linear-gradient(135deg,#14b8a6,#2563eb);color:#fff;border:0;padding:14px;border-radius:14px;font-size:15px;font-weight:800;cursor:pointer}
-.btn.danger{background:#7f1d1d}.btn.ghost{background:#16263f;border:1px solid #2a3d63}
-.avatar{width:40px;height:40px;border-radius:12px;background:linear-gradient(135deg,#14b8a6,#2563eb);display:flex;align-items:center;justify-content:center;font-weight:800;flex:none}
+.chip{padding:9px 13px;border-radius:999px;background:var(--bg);border:1px solid var(--border2);font-size:13px;color:#e8eef7;cursor:pointer}
+.chip.on{background:var(--accentdark);border-color:var(--accentdark);font-weight:700}
+.btn{width:100%;margin-top:16px;background:linear-gradient(135deg,var(--accent),var(--accent2));color:#fff;border:0;padding:14px;border-radius:14px;font-size:15px;font-weight:800;cursor:pointer}
+.btn.danger{background:#7f1d1d}.btn.ghost{background:var(--card2);border:1px solid var(--border2)}
+.avatar{width:40px;height:40px;border-radius:12px;background:linear-gradient(135deg,var(--accent),var(--accent2));display:flex;align-items:center;justify-content:center;font-weight:800;flex:none}
 .avatar-wrap{position:relative;flex:none}
-.on-dot{position:absolute;right:-2px;bottom:-2px;width:13px;height:13px;border-radius:50%;background:#22c55e;border:2px solid #131e33}
-.off-dot{position:absolute;right:-2px;bottom:-2px;width:13px;height:13px;border-radius:50%;background:#475569;border:2px solid #131e33}
+.on-dot{position:absolute;right:-2px;bottom:-2px;width:13px;height:13px;border-radius:50%;background:#22c55e;border:2px solid var(--card)}
+.off-dot{position:absolute;right:-2px;bottom:-2px;width:13px;height:13px;border-radius:50%;background:#475569;border:2px solid var(--card)}
 .on-txt{color:#34d399;font-size:12px;font-weight:700}
-.block-dot{position:absolute;right:-2px;bottom:-2px;width:13px;height:13px;border-radius:50%;background:#ef4444;border:2px solid #131e33}
+.block-dot{position:absolute;right:-2px;bottom:-2px;width:13px;height:13px;border-radius:50%;background:#ef4444;border:2px solid var(--card)}
 .block-txt{color:#f87171;font-size:12px;font-weight:800}
 .badge.block{background:#450a0a;color:#fca5a5}
 .unblock{margin-top:8px;padding:8px 14px;border-radius:10px;border:1px solid #14532d;background:#123524;color:#86efac;font-weight:800;cursor:pointer}
 .badge{font-size:11px;padding:4px 8px;border-radius:999px;background:#123524;color:#34d399;white-space:nowrap}
-.badge.warn{background:#3a2b10;color:#fbbf24}.badge.off{background:#1e2c47;color:#94a9c4}
-.out{background:#0b1220;border:1px solid #223353;border-radius:14px;padding:13px;margin-bottom:10px}
-.out h3{font-size:13px;color:#2dd4bf;margin-bottom:8px}
+.badge.warn{background:#3a2b10;color:#fbbf24}.badge.off{background:var(--line);color:var(--mut)}
+.out{background:var(--bg);border:1px solid var(--border);border-radius:14px;padding:13px;margin-bottom:10px}
+.out h3{font-size:13px;color:var(--accent);margin-bottom:8px}
 .link{font-family:ui-monospace,monospace;font-size:11px;color:#c7d5ea;word-break:break-all;line-height:1.5;white-space:pre-wrap}
-.copy{margin-top:10px;width:100%;padding:10px;border-radius:10px;border:1px solid #2a3d63;background:#16263f;color:#fff;font-weight:700;cursor:pointer}
-.meter{height:8px;background:#0b1220;border-radius:99px;overflow:hidden;margin-top:8px}
-.meter i{display:block;height:100%;background:linear-gradient(90deg,#14b8a6,#2563eb)}
-nav{position:fixed;left:50%;transform:translateX(-50%);bottom:0;width:min(430px,100%);background:rgba(13,22,40,.97);border-top:1px solid #223353;display:grid;grid-template-columns:repeat(6,1fr);padding:9px 4px 12px;text-align:center;font-size:11px;color:#94a9c4;z-index:9}
-nav a{color:#94a9c4;text-decoration:none}nav b{display:block;font-size:19px;margin-bottom:3px}
-nav .on{color:#2dd4bf}
+.copy{margin-top:10px;width:100%;padding:10px;border-radius:10px;border:1px solid var(--border2);background:var(--card2);color:#fff;font-weight:700;cursor:pointer}
+.meter{height:8px;background:var(--bg);border-radius:99px;overflow:hidden;margin-top:8px}
+.meter i{display:block;height:100%;background:linear-gradient(90deg,var(--accent),var(--accent2))}
+nav{position:fixed;left:50%;transform:translateX(-50%);bottom:0;width:min(430px,100%);background:var(--navbg);border-top:1px solid var(--border);display:grid;grid-template-columns:repeat(6,1fr);padding:9px 4px 12px;text-align:center;font-size:11px;color:var(--mut);z-index:9}
+nav a{color:var(--mut);text-decoration:none}nav b{display:block;font-size:19px;margin-bottom:3px}
+nav .on{color:var(--accent)}
 .flash{background:#123524;border:1px solid #14532d;color:#86efac;border-radius:14px;padding:12px;margin-top:14px;font-size:13px}
 .flash.err{background:#3b1111;border-color:#7f1d1d;color:#fca5a5}
-pre.log{background:#050a14;border:1px solid #223353;border-radius:14px;padding:12px;font-size:11px;line-height:1.5;white-space:pre-wrap;word-break:break-all;max-height:55vh;overflow:auto}
-a{color:#2dd4bf}
+pre.log{background:#050a14;border:1px solid var(--border);border-radius:14px;padding:12px;font-size:11px;line-height:1.5;white-space:pre-wrap;word-break:break-all;max-height:55vh;overflow:auto}
+a{color:var(--accent)}
 """
+
+THEME_CSS = {
+ "kotak-teal": "--bg:#0b1220;--card:#131e33;--card2:#16263f;--border:#223353;--border2:#2a3d63;--line:#1e2c47;--mut:#94a9c4;--accent:#2dd4bf;--accent2:#2563eb;--accentdark:#0f766e;--header:linear-gradient(135deg,#0f766e,#155e75 55%,#1e3a8a);--navbg:rgba(13,22,40,.97)",
+ "neon": "--bg:#050914;--card:#0a1428;--card2:#0d1b36;--border:#123;--border2:#1d3a5f;--line:#10233f;--mut:#7dd3fc;--accent:#22d3ee;--accent2:#38bdf8;--accentdark:#0369a1;--header:linear-gradient(135deg,#164e63,#155e75 55%,#1e3a8a);--navbg:rgba(5,9,20,.97)",
+ "gold": "--bg:#141003;--card:#211a08;--card2:#2a210c;--border:#4a3a12;--border2:#5c4a18;--line:#33270d;--mut:#d6c48a;--accent:#facc15;--accent2:#d97706;--accentdark:#a16207;--header:linear-gradient(135deg,#854d0e,#a16207 55%,#713f12);--navbg:rgba(20,16,3,.97)",
+ "cyber": "--bg:#12041c;--card:#1e0a2e;--card2:#28123d;--border:#4c1d95;--border2:#6d28d9;--line:#33124d;--mut:#d8b4fe;--accent:#f0abfc;--accent2:#c026d3;--accentdark:#86198f;--header:linear-gradient(135deg,#701a75,#86198f 55%,#4c1d95);--navbg:rgba(18,4,28,.97)",
+ "minimal": "--bg:#111;--card:#1c1c1c;--card2:#242424;--border:#333;--border2:#444;--line:#2a2a2a;--mut:#a3a3a3;--accent:#e5e5e5;--accent2:#737373;--accentdark:#404040;--header:linear-gradient(135deg,#262626,#171717);--navbg:rgba(17,17,17,.97)",
+ "retro": "--bg:#1a0f05;--card:#2a1a0a;--card2:#35220f;--border:#5c3a17;--border2:#7c4a1d;--line:#3f2812;--mut:#e7c39a;--accent:#fb923c;--accent2:#ea580c;--accentdark:#9a3412;--header:linear-gradient(135deg,#9a3412,#c2410c 55%,#7c2d12);--navbg:rgba(26,15,5,.97)",
+ "ocean": "--bg:#04121f;--card:#082033;--card2:#0b2a42;--border:#134e6f;--border2:#1a648c;--line:#0e3550;--mut:#93c5d8;--accent:#38bdf8;--accent2:#2563eb;--accentdark:#075985;--header:linear-gradient(135deg,#075985,#0369a1 55%,#1e3a8a);--navbg:rgba(4,18,31,.97)",
+ "forest": "--bg:#06140a;--card:#0c2413;--card2:#102e19;--border:#1c4a28;--border2:#256b39;--line:#14351e;--mut:#a7c4ae;--accent:#4ade80;--accent2:#16a34a;--accentdark:#166534;--header:linear-gradient(135deg,#14532d,#166534 55%,#052e16);--navbg:rgba(6,20,10,.97)",
+ "mono": "--bg:#0a0a0a;--card:#171717;--card2:#1f1f1f;--border:#2e2e2e;--border2:#3d3d3d;--line:#262626;--mut:#bdbdbd;--accent:#fafafa;--accent2:#a3a3a3;--accentdark:#525252;--header:linear-gradient(135deg,#404040,#171717);--navbg:rgba(10,10,10,.97)",
+ "sunset": "--bg:#1c0a12;--card:#2e1120;--card2:#3a1629;--border:#6b2144;--border2:#8a2a57;--line:#471a30;--mut:#e8b4c8;--accent:#fb7185;--accent2:#f97316;--accentdark:#be123c;--header:linear-gradient(135deg,#be123c,#ea580c 55%,#7c2d12);--navbg:rgba(28,10,18,.97)",
+}
 
 
 def esc(s):
@@ -468,12 +521,14 @@ def page(title, body, active="", flash="", flash_err=False):
     return ("<!doctype html><html lang=\"id\"><head><meta charset=\"utf-8\">"
             "<meta name=\"viewport\" content=\"width=device-width,"
             "initial-scale=1\"><title>ROODYZAIN — %s</title>"
-            "<style>%s</style></head><body><div class=\"wrap\">"
+            "<style>:root{%s}%s</style></head><body><div class=\"wrap\">"
             "<header><div class=\"logo\">ROODYZAIN</div>"
             "<div class=\"sub\">Mode Panel • %s</div>"
             "<span class=\"pill\"><span class=\"dot\"></span>%s</span>"
             "</header>%s%s</div><nav>%s</nav></body></html>"
-            % (esc(title), CSS, esc(STATE.domain()),
+            % (esc(title), THEME_CSS.get(STATE.theme_get(),
+                                         THEME_CSS["kotak-teal"]),
+               CSS, esc(STATE.domain()),
                "Bahan terinstall" if bahan_terinstall()
                else "Belum install bahan — Start Installation",
                flash_html, body, nav))
@@ -579,6 +634,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.features_page(sid, flash)
             if path == "/sistem":
                 return self.sistem_page()
+            if path == "/log":
+                return self.log_page(query.get("src", ["xray"])[0])
             if path == "/pengaturan":
                 return self.pengaturan_page(sid, flash)
             if path == "/pengaturan/backup":
@@ -628,6 +685,9 @@ class Handler(BaseHTTPRequestHandler):
                     int(form.get("days") or 0),
                     form.get("limit_ip") or None,
                     form.get("password", ""))
+                self._tg_notify("ROODYZAIN: akun %s %s dibuat, exp %s."
+                                % (acc["proto"].upper(), acc["user"],
+                                   acc["exp"]))
                 return self.redirect("/panel/akun/%s/%s?msg=%s" % (
                     acc["proto"], acc["user"],
                     urllib.parse.quote("Akun berhasil dibuat")))
@@ -656,8 +716,59 @@ class Handler(BaseHTTPRequestHandler):
                                          "terminal."))
             if path == "/pengaturan/update-check":
                 return self.update_check()
+            if path == "/pengaturan/telegram":
+                STATE.telegram_set(form.get("token", "").strip(),
+                                   form.get("chat_id", "").strip(),
+                                   form.get("enabled") == "on")
+                return self.redirect("/panel/pengaturan?msg=" +
+                                     urllib.parse.quote(
+                                         "Notifikasi Telegram disimpan."))
+            if path == "/pengaturan/telegram-test":
+                STATE.telegram_send(
+                    "ROODYZAIN Panel — tes notifikasi Telegram OK.")
+                return self.redirect("/panel/pengaturan?msg=" +
+                                     urllib.parse.quote(
+                                         "Pesan tes terkirim ke Telegram."))
+            if path == "/pengaturan/tema":
+                STATE.theme_set(form.get("theme", ""))
+                return self.redirect("/panel/pengaturan?msg=" +
+                                     urllib.parse.quote("Tema diganti."))
+            if path == "/pengaturan/update-auto":
+                st = update_state()
+                st["auto"] = form.get("auto") == "on"
+                save_update_state(st)
+                return self.redirect("/panel/pengaturan?msg=" +
+                                     urllib.parse.quote(
+                                         "Cek update otomatis disimpan."))
+            if path == "/slowdns/nameserver":
+                STATE.set_nameservers(
+                    form.get("hc", ""), form.get("x1ft", ""),
+                    form.get("ns1ft", ""), form.get("dnstt", ""))
+                return self.redirect("/panel/slowdns?msg=" +
+                                     urllib.parse.quote(
+                                         "Nameserver disimpan, SlowDNS "
+                                         "direstart. Pastikan record NS "
+                                         "sudah dipasang."))
+            if path == "/features/domain2":
+                mode = form.get("mode", "")
+                if mode == "set":
+                    d2 = form.get("domain2", "").strip().lower()
+                    if not DOMAIN_RE.match(d2):
+                        raise StateError("Format domain kedua tidak valid.")
+                    JOB.start("Domain kedua " + d2, lambda: run_cmd(
+                        ["domain2", "set", d2], timeout=900))
+                elif mode == "hapus":
+                    JOB.start("Hapus domain kedua", lambda: run_cmd(
+                        ["domain2", "hapus"], timeout=900))
+                else:
+                    raise StateError("Mode domain kedua tidak valid.")
+                return self.redirect("/panel/features?msg=" +
+                                     urllib.parse.quote(
+                                         "Domain kedua dijalankan, "
+                                         "lihat log Features."))
             if path == "/trial":
                 acc = STATE.create_trial()
+                self._tg_notify("ROODYZAIN: trial %s dibuat." % acc["user"])
                 return self.redirect("/panel/akun/vless/%s?msg=%s" % (
                     acc["user"], urllib.parse.quote(
                         "Trial 1 hari berhasil dibuat")))
@@ -674,6 +785,58 @@ class Handler(BaseHTTPRequestHandler):
                 "<p class=\"mut\"><a href=\"/panel/\">Kembali</a></p>"
                 % esc(e)), 400)
         return self.send_html(page("404", "<h2>Tidak ditemukan</h2>"), 404)
+
+    def _tg_notify(self, text):
+        try:
+            STATE.telegram_send(text)
+        except Exception:
+            pass
+
+    def log_page(self, src):
+        sources = {
+            "xray": ("Xray", ["journalctl", "-u", "xray", "-n", "100",
+                              "--no-pager"]),
+            "haproxy": ("HAProxy", ["journalctl", "-u", "haproxy",
+                                    "-n", "100", "--no-pager"]),
+            "nginx": ("Nginx", ["journalctl", "-u", "nginx", "-n", "100",
+                                "--no-pager"]),
+            "slowdns": ("SlowDNS", ["journalctl", "-u", "slowdns-1ftunnel",
+                                    "-n", "100", "--no-pager"]),
+            "panel": ("Panel", ["journalctl", "-u", "roodyzain-panel",
+                                "-n", "100", "--no-pager"]),
+            "access": ("Access Xray", None),
+        }
+        if src not in sources:
+            src = "xray"
+        label, cmd = sources[src]
+        if cmd is None:
+            try:
+                lines = open(os.environ.get(
+                    "RZ_ACCESS_LOG", "/var/log/xray/access.log"),
+                    errors="ignore").read().splitlines()[-100:]
+                text = "\n".join(lines) or "(log kosong)"
+            except OSError:
+                text = "(access log tidak ditemukan)"
+        elif DRY_RUN:
+            text = "[DRY-RUN] " + " ".join(cmd)
+        else:
+            try:
+                r = subprocess.run(cmd, timeout=15, capture_output=True,
+                                   text=True)
+                text = (r.stdout + r.stderr).strip() or "(log kosong)"
+            except Exception as e:
+                text = "Gagal baca log: %s" % e
+        chips = "".join(
+            '<a class="chip%s" href="/panel/log?src=%s">%s</a>'
+            % (" on" if k == src else "", k, v[0])
+            for k, v in sources.items())
+        body = ('<h2>Log Server — %s</h2><div class="chips" '
+                'style="margin-bottom:12px">%s</div>'
+                '<pre class="log">%s</pre>'
+                '<p class="mut" style="margin-top:8px">100 baris '
+                'terakhir. Refresh halaman buat log terbaru.</p>'
+                % (label, chips, esc(text[-12000:])))
+        self.send_html(page("Log Server", body, "pengaturan"))
 
     # ---- halaman ----
     def login_page(self, error=""):
@@ -730,8 +893,15 @@ class Handler(BaseHTTPRequestHandler):
 dipasang dari panel — tidak perlu install lewat terminal semua.</p>
 <a href="/panel/installer"><button class="btn">Start Installation</button></a>
 </section>"""
+        upd = update_state()
+        upd_card = ""
+        if upd.get("latest") and upd["latest"] != VERSION:
+            upd_card = ('<section class="card"><b>Update panel v%s '
+                        'tersedia</b><p class="mut" style="margin:8px 0">'
+                        'Sekarang v%s. Update lewat Features → Update '
+                        'Panel.</p></section>' % (esc(upd["latest"]), VERSION))
         body = """
-%s
+%s%s
 <h2>Dashboard</h2>
 <div class="grid">
 <div class="card stat"><b>%d</b><span>Akun aktif</span></div>
@@ -744,8 +914,9 @@ dipasang dari panel — tidak perlu install lewat terminal semua.</p>
 <div class="row"><span>Panel</span><span class="ok">● Jalan v%s</span></div>
 </section>
 <p class="mut"><a href="/panel/sistem">Sistem ›</a> ·
+<a href="/panel/log">Log Server ›</a> ·
 <a href="/panel/installer">Installer ›</a></p>
-""" % (install_card, aktif, len(online), STATE.online_window(), traffic_text(), soon,
+""" % (upd_card, install_card, aktif, len(online), STATE.online_window(), traffic_text(), soon,
        svc_row("xray", "Xray"), svc_row("haproxy", "HAProxy"),
        svc_row("nginx", "Nginx"), svc_row("slowdns-1ftunnel", "SlowDNS"),
        VERSION)
@@ -917,11 +1088,45 @@ document.querySelectorAll('[data-copy]').forEach(function(b){
                      '<form method="post" action="/panel/trial">%s'
                      '<button class="btn">Buat Trial 1 Hari</button>'
                      '</form></section>' % csrf_field(sid))
+        dom = STATE.domain()
+        ip = sd.get("ip") or dom
+        ns_rows = "".join(
+            '<div class="row"><span>NS %s</span><span class="mut">'
+            '→ %s</span></div>' % (esc(n), esc(dom))
+            for n in (sd["hc_domain"], sd["x1ft_domain"],
+                      sd["ns1ft_domain"], sd["dnstt_domain"]) if n)
+        edit = ""
+        if sid:
+            edit = """
+<section class="card"><b>Edit Nameserver SlowDNS</b>
+<p class="mut" style="margin:8px 0">Ganti nameserver tanpa terminal.
+Sesudah simpan, SlowDNS direstart dan output akun ikut berubah.
+Record NS di bawah wajib dipasang di DNS (Cloudflare) menunjuk ke
+domain utama VPS ini, kalau tidak SlowDNS tidak connect dari HP.</p>
+<form method="post" action="/panel/slowdns/nameserver">%s
+<label>Nameserver HC (HTTP Custom, type NULL)</label>
+<input name="hc" value="%s" placeholder="slow.id.contoh.web.id">
+<label>Nameserver 1FTunnel Xray (type 1F)</label>
+<input name="x1ft" value="%s" placeholder="x1ft-id.contoh.web.id">
+<label>Nameserver 1FTunnel SSH (type 1F)</label>
+<input name="ns1ft" value="%s" placeholder="ns1ft-id.contoh.web.id">
+<label>Nameserver DNSTT DeemXray (type CAA)</label>
+<input name="dnstt" value="%s" placeholder="dnstt.id.contoh.web.id">
+<button class="btn">Simpan Nameserver</button></form>
+<h2 style="margin-top:18px">Record DNS yang harus dipasang</h2>
+<div class="row"><span>A %s</span><span class="mut">→ %s</span></div>
+%s
+<p class="mut" style="margin-top:8px">Di Cloudflare: record NS
+proxy harus abu-abu (DNS only), TTL otomatis. Nameserver boleh
+subdomain domain lain asal record NS-nya menunjuk domain utama ini.</p>
+</section>""" % (csrf_field(sid), esc(sd["hc_domain"]),
+                esc(sd["x1ft_domain"]), esc(sd["ns1ft_domain"]),
+                esc(sd["dnstt_domain"]), esc(dom), esc(ip), ns_rows)
         body = ("<h2>Status SlowDNS</h2><section class=\"card\">%s"
                 "<p class=\"mut\" style=\"margin-top:10px\">Output akun "
                 "HC (VLESS/SSH, type NULL) + 1FTunnel + DNSTT DeemXray "
-                "VLESS type CAA, MTU 1200.</p></section>%s"
-                % ("".join(rows), trial))
+                "VLESS type CAA, MTU 1200.</p></section>%s%s"
+                % ("".join(rows), edit, trial))
         self.send_html(page("SlowDNS", body, "slowdns", flash))
 
     # ---- Features ----
@@ -1018,6 +1223,23 @@ tidak memperbaiki SlowDNS RTO.</p></section>
 <div class="row" style="margin-top:8px"><span>Unduh state akun</span>
 <a href="/panel/pengaturan/backup">Unduh ›</a></div></section>
 
+<section class="card"><b>Domain Kedua</b>
+<div class="row"><span>Domain kedua sekarang</span><b>%s</b></div>
+<p class="mut" style="margin:8px 0">Satu VPS dua domain: record A
+domain kedua menunjuk IP VPS ini, sertifikat SAN kedua domain
+diterbitkan otomatis (Let's Encrypt, cadangan ZeroSSL). Link domain
+kedua tampil di output akun.</p>
+<form method="post" action="/panel/features/domain2"
+ onsubmit="return confirm('Pasang domain kedua + terbitkan sertifikat?')">%s
+<input type="hidden" name="mode" value="set">
+<label>Domain kedua (sudah mengarah ke VPS ini)</label>
+<input name="domain2" placeholder="id2.contoh.web.id" required>
+<button class="btn ghost">Pasang Domain Kedua</button></form>
+<form method="post" action="/panel/features/domain2"
+ onsubmit="return confirm('Hapus domain kedua?')">%s
+<input type="hidden" name="mode" value="hapus">
+<button class="btn ghost">Hapus Domain Kedua</button></form></section>
+
 <section class="card"><b>Ganti Domain</b>
 <div class="row"><span>Domain sekarang</span><b>%s</b></div>
 <form method="post" action="/panel/features/domain"
@@ -1045,7 +1267,8 @@ tidak memperbaiki SlowDNS RTO.</p></section>
        quota_rows, csrf,
        esc(cmd_status(["guard", "status"])), csrf,
        esc(cmd_status(["warp", "status"])), csrf,
-       backup_rows, csrf, esc(STATE.domain()), csrf, svc_btns,
+       backup_rows, csrf, esc(STATE.domain2() or "(belum ada)"),
+       csrf, csrf, esc(STATE.domain()), csrf, svc_btns,
        csrf, csrf,
        " (berjalan...)" if JOB.running else "",
        esc(log or "(belum ada log)"))
@@ -1203,6 +1426,15 @@ tidak memperbaiki SlowDNS RTO.</p></section>
         self.send_html(page("Sistem", body, "pengaturan"))
 
     def pengaturan_page(self, sid, flash=""):
+        tg = STATE.telegram_info()
+        upd = update_state()
+        checked = ("belum pernah" if not upd.get("checked") else
+                   time.strftime("%d-%m-%Y %H:%M",
+                                 time.localtime(upd["checked"])))
+        theme_opts = "".join(
+            '<option value="%s"%s>%s</option>'
+            % (t, " selected" if t == STATE.theme_get() else "", t)
+            for t in STATE.THEMES)
         body = """
 <h2>Pengaturan</h2>
 <section class="card"><b>Domain</b>
@@ -1213,7 +1445,43 @@ tidak memperbaiki SlowDNS RTO.</p></section>
 <p class="mut" style="margin-top:8px">Ganti domain penuh termasuk
 sertifikat tetap lewat menu terminal (Features → Ganti Domain).</p>
 </section>
+<section class="card"><b>Notifikasi Telegram</b>
+<div class="row"><span>Status</span><b>%s</b></div>
+<div class="row"><span>Token bot</span><span class="mut">%s</span></div>
+<form method="post" action="/panel/pengaturan/telegram">%s
+<label>Token bot dari @BotFather (kosong = token lama dipertahankan)</label>
+<input name="token" type="password" autocomplete="off"
+ placeholder="123456:ABC...">
+<label>Chat ID pemilik</label>
+<input name="chat_id" value="%s" placeholder="chat id angka">
+<label>Notifikasi</label>
+<select name="enabled"><option value="on"%s>Nyala</option>
+<option value="off"%s>Mati</option></select>
+<button class="btn ghost">Simpan Telegram</button></form>
+<form method="post" action="/panel/pengaturan/telegram-test">%s
+<button class="btn ghost">Tes Kirim Pesan</button></form>
+<p class="mut" style="margin-top:8px">Akun/trial baru dari panel
+dikirim ke bot Telegram pemilik sendiri. Token disimpan mode 600,
+tidak pernah ditampilkan utuh.</p></section>
+<section class="card"><b>Tema Warna</b>
+<form method="post" action="/panel/pengaturan/tema">%s
+<label>Tema panel + menu terminal</label>
+<select name="theme">%s</select>
+<button class="btn ghost">Ganti Tema</button></form></section>
+<section class="card"><b>Cek Update Otomatis</b>
+<div class="row"><span>Versi panel</span><span class="badge">v%s</span></div>
+<div class="row"><span>Versi terbaru diketahui</span>
+<span class="mut">%s</span></div>
+<div class="row"><span>Terakhir dicek</span><span class="mut">%s</span></div>
+<form method="post" action="/panel/pengaturan/update-auto">%s
+<select name="auto"><option value="on"%s>Nyala (cek tiap 6 jam)</option>
+<option value="off"%s>Mati</option></select>
+<button class="btn ghost">Simpan Cek Otomatis</button></form>
+<p class="mut" style="margin-top:8px">Hanya mengecek + memberi tahu
+di Dashboard; update tetap manual lewat Features.</p></section>
 <section class="card">
+<div class="row"><span>Log server</span>
+<a href="/panel/log">Lihat ›</a></div>
 <div class="row"><span>Backup database akun</span>
 <a href="/panel/pengaturan/backup">Unduh ›</a></div>
 <div class="row"><span>Versi panel</span><span class="badge">v%s</span></div>
@@ -1227,8 +1495,17 @@ sertifikat tetap lewat menu terminal (Features → Ganti Domain).</p>
 <section class="card">
 <form method="post" action="/panel/logout">%s
 <button class="btn danger">Keluar</button></form></section>
-""" % (csrf_field(sid), esc(STATE._read("domain")), VERSION,
-       csrf_field(sid), csrf_field(sid))
+""" % (csrf_field(sid), esc(STATE._read("domain")),
+       "AKTIF" if tg["enabled"] else "MATI",
+       esc(tg["token_masked"] or "belum diatur"), csrf_field(sid),
+       esc(tg["chat_id"]), " selected" if tg["enabled"] else "",
+       "" if tg["enabled"] else " selected", csrf_field(sid),
+       csrf_field(sid), theme_opts, VERSION,
+       esc("v" + upd["latest"] if upd.get("latest") else "-"),
+       esc(checked), csrf_field(sid),
+       " selected" if upd.get("auto", True) else "",
+       "" if upd.get("auto", True) else " selected",
+       VERSION, csrf_field(sid), csrf_field(sid))
         self.send_html(page("Pengaturan", body, "pengaturan", flash))
 
     def backup_download(self):
@@ -1314,6 +1591,7 @@ poll();
 def main():
     bind = os.environ.get("RZ_PANEL_BIND", "127.0.0.1")
     port = int(os.environ.get("RZ_PANEL_PORT", "3000"))
+    threading.Thread(target=_update_watcher, daemon=True).start()
     server = ThreadingHTTPServer((bind, port), Handler)
     print("ROODYZAIN Panel v%s di http://%s:%d/panel/"
           % (VERSION, bind, port), flush=True)

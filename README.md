@@ -47,14 +47,21 @@ port 3000 ditutup otomatis dari luar.
   DNSTT DeemXray (VLESS saja, type DNS CAA). Tanpa DNSTT VMess/Trojan,
   tanpa QR.
 - **SlowDNS** — status HC/1FTunnel/DNSTT, nameserver, public key,
-  akun online, trial 1 hari.
+  akun online, trial 1 hari, **edit nameserver** (HC, 1FTunnel Xray,
+  1FTunnel SSH, DNSTT DeemXray) + daftar record NS yang harus
+  dipasang di DNS; output akun ikut berubah sesudah simpan.
 - **Features** — Limit IP (default/user/auto-lock), Kuota, Guard,
-  Cloudflare WARP, Backup/Restore, Ganti Domain + sertifikat,
-  Restart Service, Update Script + Update Panel dari GitHub.
+  Cloudflare WARP, Backup/Restore, Domain Kedua, Ganti Domain +
+  sertifikat, Restart Service, Update Script + Update Panel.
   Pekerjaan lama jalan di latar dengan log di halaman Features.
 - **Sistem** — load CPU, RAM, disk, uptime, trafik, status service.
-- **Pengaturan** — domain, backup database akun (unduh `.tar.gz`),
-  cek update panel, installer bahan, keluar.
+- **Log Server** — 100 baris terakhir journal Xray/HAProxy/Nginx/
+  SlowDNS/Panel + access log Xray.
+- **Pengaturan** — domain, notifikasi Telegram (token bot pemilik,
+  mode 600, tidak ditampilkan utuh; akun/trial baru terkirim),
+  tema warna (10 tema, sama menu terminal), cek update otomatis
+  tiap 6 jam (hanya memberi tahu di Dashboard), backup database
+  akun (unduh `.tar.gz`), installer bahan, keluar.
 
 ## Batas
 

@@ -230,6 +230,49 @@ def test_http(state_dir):
                   ("Limit IP", "Kuota", "Guard", "WARP", "Backup",
                    "Ganti Domain", "Restart Service", "Update",
                    "Trial 1 hari")))
+        slow = req("/slowdns")
+        check("edit nameserver + record NS tampil",
+              all(x in slow for x in ("Edit Nameserver", "Nameserver HC",
+                  "1FTunnel Xray", "1FTunnel SSH", "DNSTT DeemXray",
+                  "Record DNS yang harus dipasang", "NS slow.id.contoh.web.id")))
+        csrf = re.search(r'name="csrf" value="([0-9a-f]+)"', slow).group(1)
+        req("/slowdns/nameserver", {"csrf": csrf,
+            "hc": "slow2.id.contoh.web.id", "x1ft": "x1ft2.id.contoh.web.id",
+            "ns1ft": "ns1ft2.id.contoh.web.id",
+            "dnstt": "dnstt2.id.contoh.web.id"})
+        st2 = RzState(state_dir, mock=True)
+        sd = st2.slowdns_info()
+        check("nameserver tersimpan + output ikut berubah",
+              sd["hc_domain"] == "slow2.id.contoh.web.id"
+              and sd["x1ft_domain"] == "x1ft2.id.contoh.web.id"
+              and sd["ns1ft_domain"] == "ns1ft2.id.contoh.web.id"
+              and sd["dnstt_domain"] == "dnstt2.id.contoh.web.id"
+              and "dnstt2.id.contoh.web.id" in str(
+                  st2.output_sections(st2.get_account("vless", "web01"))))
+        peng = req("/pengaturan")
+        check("pengaturan telegram+tema+update otomatis",
+              all(x in peng for x in ("Notifikasi Telegram", "Tema Warna",
+                  "Cek Update Otomatis", "Log server")))
+        csrf = re.search(r'name="csrf" value="([0-9a-f]+)"', peng).group(1)
+        req("/pengaturan/telegram", {"csrf": csrf,
+            "token": "123456:ABC-xyz", "chat_id": "999", "enabled": "on"})
+        tg = RzState(state_dir, mock=True).telegram_info()
+        check("telegram tersimpan token termasking",
+              tg["enabled"] and tg["chat_id"] == "999"
+              and tg["token_masked"] == "****...-xyz")
+        check("tes telegram mock", "terkirim" in req(
+            "/pengaturan/telegram-test", {"csrf": csrf}))
+        req("/pengaturan/tema", {"csrf": csrf, "theme": "gold"})
+        check("tema tersimpan + css berubah",
+              RzState(state_dir, mock=True).theme_get() == "gold"
+              and "--accent:#facc15" in req("/pengaturan"))
+        check("log server tampil", "Log Server" in req("/log?src=xray"))
+        check("domain kedua di features", "Domain Kedua" in feat)
+        open(os.path.join(state_dir, "domain2"), "w").write(
+            "id2.contoh.web.id\n")
+        check("output domain kedua tampil",
+              "Domain Kedua" in str(st2.output_sections(
+                  st2.get_account("vless", "web01"))))
         check("buat akun ada shadowsocks+hysteria2",
               "Shadowsocks" in buat and "Hysteria2" in buat)
     finally:

@@ -515,6 +515,10 @@ class RzState:
         x1ft = m.group(1) if m else self._read("slowdns-x1ft-domain")
         m = re.search(r"-hc-domain\s+(\S+)", svc)
         hc = m.group(1) if m else self._read("slowdns-domain")
+        m = re.search(r"-dnstt-domain\s+(\S+)", svc)
+        dnstt = m.group(1) if m else self._read("dnstt-domain")
+        m = re.search(r"-dnstt-forward\s+\S+\s+(\S+)\s+127\.0\.0\.1:2222", svc)
+        ns1ft = m.group(1) if m else self._read("slowdns-ns1ft-domain")
         hc_pub = ""
         for p in (os.environ.get("RZ_SLOWDNS_HC_PUBKEY_FILE",
                                  "/root/slowdns/server.pub"),
@@ -537,12 +541,12 @@ class RzState:
                 pass
         return {
             "x1ft_domain": x1ft,
-            "ns1ft_domain": re.sub(r"^x1ft", "ns1ft", x1ft) if x1ft else "",
+            "ns1ft_domain": ns1ft or (re.sub(r"^x1ft", "ns1ft", x1ft) if x1ft else ""),
             "pubkey": pub,
             "hc_domain": hc,
             "hc_pubkey": hc_pub,
             # Domain DNSTT DeemXray bila bahan menyediakannya.
-            "dnstt_domain": self._read("dnstt-domain"),
+            "dnstt_domain": dnstt,
             "ip": self._read("server-ip"),
         }
 
@@ -609,6 +613,30 @@ class RzState:
             secs.append(("◇ SSH",
                          "Host     : %s\nPort     : 443 / 80 / 22\n"
                          "Username : %s\nPassword : %s" % (dom, user, cid)))
+        # Domain kedua: link WS TLS domain2 (sertifikat SAN kedua domain).
+        dom2 = self._read("domain2")
+        if dom2 and proto in ("vless", "vmess", "trojan", "shadowsocks"):
+            if proto == "vless":
+                link2 = ("vless://%s@%s:443?encryption=none&security=tls"
+                         "&sni=%s&type=ws&host=%s&path=%%2Fvless#%s-domain2"
+                         % (cid, dom2, dom2, dom2, user))
+            elif proto == "vmess":
+                j = json.dumps(
+                    {"v": "2", "ps": user + "-domain2", "add": dom2,
+                     "port": "443", "id": cid, "aid": "0", "net": "ws",
+                     "path": "/vmess", "type": "none", "host": dom2,
+                     "tls": "tls"}, separators=(",", ":"))
+                link2 = "vmess://" + base64.b64encode(j.encode()).decode()
+            elif proto == "trojan":
+                link2 = ("trojan://%s@%s:443?sni=%s&type=ws&host=%s"
+                         "&path=%%2Ftrojan#%s-domain2"
+                         % (cid, dom2, dom2, dom2, user))
+            else:
+                raw = "%s:%s@%s:443" % (SS_METHOD, cid, dom2)
+                link2 = ("ss://" + base64.b64encode(raw.encode()).decode()
+                         + "#" + user + "-domain2")
+            secs.append(("◇ Domain Kedua", "Domain : %s\nLink   : %s"
+                         % (dom2, link2)))
         # SlowDNS HC (Type NULL) hanya VLESS + SSH — VMess/Trojan lewat
         # HC pasti gagal (mux tidak bisa membedakan protokol).
         if proto in ("vless", "ssh") and sd["hc_domain"] and sd["hc_pubkey"]:
@@ -653,6 +681,177 @@ class RzState:
                          "MTU      : 1200 (turunkan 1000/800 bila bengong)"
                          % (cid, sd["ip"] or dom, sd["dnstt_domain"], user)))
         return secs
+
+
+    # ---------- telegram / tema / domain2 / nameserver ----------
+    THEMES = ("kotak-teal", "neon", "gold", "cyber", "minimal",
+              "retro", "ocean", "forest", "mono", "sunset")
+
+    def telegram_info(self):
+        """Status notifikasi Telegram; token TIDAK pernah ditampilkan utuh."""
+        conf = {}
+        try:
+            for ln in open(os.environ.get(
+                    "RZ_TG_CONF", os.path.join(self.dir, "telegram.conf"))):
+                m = re.match(r'^(TG_BOT_TOKEN|TG_CHAT_ID|TG_ENABLED)="?([^"\n]*)"?', ln.strip())
+                if m:
+                    conf[m.group(1)] = m.group(2)
+        except OSError:
+            pass
+        tok = conf.get("TG_BOT_TOKEN", "")
+        return {"enabled": conf.get("TG_ENABLED") == "1",
+                "chat_id": conf.get("TG_CHAT_ID", ""),
+                "token_masked": ("****..." + tok[-4:]) if tok else "",
+                "has_token": bool(tok)}
+
+    def telegram_set(self, token, chat_id, enabled):
+        cur = self.telegram_info()
+        # token kosong = pertahankan token lama (tidak ditampilkan di panel)
+        if token:
+            if not re.match(r"^[0-9]+:[A-Za-z0-9_-]+$", token):
+                raise StateError("Format token bot tidak valid "
+                                 "(angka:huruf dari @BotFather).")
+        else:
+            token = self._telegram_token()
+        if chat_id and not re.match(r"^-?[0-9]+$", chat_id):
+            raise StateError("Chat ID harus angka.")
+        path = os.environ.get("RZ_TG_CONF",
+                              os.path.join(self.dir, "telegram.conf"))
+        self._atomic_write(path, 'TG_BOT_TOKEN="%s"\nTG_CHAT_ID="%s"\n'
+                           'TG_ENABLED="%s"\n'
+                           % (token, chat_id, "1" if enabled else "0"))
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+        return self.telegram_info()
+
+    def _telegram_token(self):
+        try:
+            for ln in open(os.environ.get(
+                    "RZ_TG_CONF", os.path.join(self.dir, "telegram.conf"))):
+                m = re.match(r'^TG_BOT_TOKEN="?([^"\n]*)"?', ln.strip())
+                if m:
+                    return m.group(1)
+        except OSError:
+            pass
+        return ""
+
+    def telegram_send(self, text):
+        info = self.telegram_info()
+        if not info["enabled"]:
+            raise StateError("Notifikasi Telegram masih mati.")
+        token = self._telegram_token()
+        if not token or not info["chat_id"]:
+            raise StateError("Token bot / chat ID belum diatur.")
+        if self.mock:
+            return "mock terkirim"
+        import urllib.parse
+        import urllib.request
+        data = urllib.parse.urlencode(
+            {"chat_id": info["chat_id"], "text": text}).encode()
+        req = urllib.request.Request(
+            "https://api.telegram.org/bot%s/sendMessage" % token, data=data)
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                if r.status != 200:
+                    raise StateError("Telegram menolak (HTTP %d)." % r.status)
+        except StateError:
+            raise
+        except Exception as e:
+            raise StateError("Gagal kirim ke Telegram: %s" % e)
+        return "terkirim"
+
+    def theme_get(self):
+        t = self._read("theme")
+        return t if t in self.THEMES else "kotak-teal"
+
+    def theme_set(self, theme):
+        if theme not in self.THEMES:
+            raise StateError("Tema tidak dikenal.")
+        self._atomic_write(os.path.join(self.dir, "theme"), theme + "\n")
+        return theme
+
+    def domain2(self):
+        return self._read("domain2")
+
+    def set_nameservers(self, hc, x1ft, ns1ft, dnstt):
+        """Edit nameserver SlowDNS (HC/1FTunnel Xray/1FTunnel SSH/DNSTT):
+        tulis file state + unit slowdns-1ftunnel (+hc-loopback) +
+        domain inbound vless-dnstt, backup unit, restart service.
+        Kosong = pertahankan nilai sekarang."""
+        sd = self.slowdns_info()
+        vals = {"hc": (hc or sd["hc_domain"]).strip().lower(),
+                "x1ft": (x1ft or sd["x1ft_domain"]).strip().lower(),
+                "ns1ft": (ns1ft or sd["ns1ft_domain"]).strip().lower(),
+                "dnstt": (dnstt or sd["dnstt_domain"]).strip().lower()}
+        for k, v in vals.items():
+            if v and not DOMAIN_RE.match(v):
+                raise StateError("Format nameserver %s tidak valid." % k)
+        if len({v for v in vals.values() if v}) != \
+                len([v for v in vals.values() if v]):
+            raise StateError("Nameserver tidak boleh sama satu sama lain.")
+        unit = os.environ.get(
+            "RZ_SLOWDNS_1FT_SERVICE",
+            "/etc/systemd/system/slowdns-1ftunnel.service")
+        hc_unit = os.environ.get(
+            "RZ_SLOWDNS_HC_SERVICE",
+            "/etc/systemd/system/slowdns-hc-loopback.service")
+        if os.path.isfile(unit):
+            text = open(unit).read()
+            orig = text
+            def sub_flag(text, flag, val):
+                if not val:
+                    return text
+                pat = re.compile(r"(%s\s+)\S+" % re.escape(flag))
+                if pat.search(text):
+                    return pat.sub(r"\g<1>" + val, text, count=1)
+                return text.replace("ExecStart=", "ExecStart=", 1)
+            text = sub_flag(text, "-hc-domain", vals["hc"])
+            text = sub_flag(text, "-xray-domain", vals["x1ft"])
+            text = sub_flag(text, "-dnstt-domain", vals["dnstt"])
+            if vals["ns1ft"]:
+                text = re.sub(
+                    r"(-dnstt-forward\s+\S+\s+)\S+(\s+127\.0\.0\.1:2222)",
+                    r"\g<1>" + vals["ns1ft"] + r"\g<2>", text, count=1)
+            if text != orig:
+                self._atomic_write(unit + ".bak-panel", orig)
+                self._atomic_write(unit, text)
+        if vals["hc"] and os.path.isfile(hc_unit):
+            text = open(hc_unit).read()
+            new = re.sub(r"(server\.key\s+)\S+(\s+127\.0\.0\.1:2222)",
+                         r"\g<1>" + vals["hc"] + r"\g<2>", text, count=1)
+            if new != text:
+                self._atomic_write(hc_unit + ".bak-panel", text)
+                self._atomic_write(hc_unit, new)
+        for fname, val in (("slowdns-domain", vals["hc"]),
+                           ("slowdns-x1ft-domain", vals["x1ft"]),
+                           ("slowdns-ns1ft-domain", vals["ns1ft"]),
+                           ("dnstt-domain", vals["dnstt"])):
+            if val:
+                self._atomic_write(os.path.join(self.dir, fname),
+                                   val + "\n")
+        # Domain inbound vless-dnstt di config Xray ikut berubah.
+        if vals["dnstt"] and os.path.isfile(self.config):
+            def fn(text):
+                m = re.search(r'"tag"\s*:\s*"vless-dnstt"', text)
+                if not m:
+                    return text
+                seg = text[m.start():m.start() + 2000]
+                seg2 = re.sub(r'("domain"\s*:\s*")[^"]*(")',
+                              r"\g<1>" + vals["dnstt"] + r"\g<2>",
+                              seg, count=1)
+                return text[:m.start()] + seg2 + text[m.start() + 2000:]
+            self._locked_config_edit(fn)
+        if not self.mock:
+            for args in (["systemctl", "daemon-reload"],
+                         ["systemctl", "restart", "slowdns-1ftunnel"],
+                         ["systemctl", "restart", "xray"]):
+                try:
+                    subprocess.run(args, timeout=60, capture_output=True)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+        return vals
 
     # ---------- online ----------
     def online_window(self):
