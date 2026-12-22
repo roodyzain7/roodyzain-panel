@@ -454,6 +454,16 @@ def test_hapus_menu():
     check("traffic vnstat bulan/hari RX TX",
           _tr["month_rx"] == "1.00 MiB" and _tr["month_tx"] == "512.00 KiB"
           and _tr["day_total"] == "3.00 KiB")
+    _ram = panel_mod.ram_from_meminfo(
+        "MemTotal:        2014140 kB\nMemFree:          101528 kB\n"
+        "MemAvailable:    1393000 kB\nBuffers:           44208 kB\n"
+        "Cached:           900000 kB\n")
+    _ram_lama = panel_mod.ram_from_meminfo(
+        "MemTotal:        2014140 kB\nMemFree:          101528 kB\n"
+        "Buffers:           44208 kB\nCached:           900000 kB\n")
+    check("RAM pakai MemAvailable, cache tidak dihitung terpakai",
+          _ram == (2014140 - 1393000, 2014140)
+          and _ram_lama == (2014140 - 101528 - 44208 - 900000, 2014140))
     check("menu terminal terhapus, pendukung tetap",
           not os.path.exists(os.path.join(root, "usr/bin/menu"))
           and not os.path.exists(os.path.join(root, "usr/bin/features"))

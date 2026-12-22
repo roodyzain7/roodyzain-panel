@@ -105,3 +105,5 @@ python3 tests/test_panel.py
 - v1.2.9: status online auto-refresh 5 detik (Akun + Dashboard), backup otomatis ke Telegram tiap 7 hari + tombol kirim sekarang, notifikasi Telegram akun expired ≤3 hari (sekali per akun). Semua selama notifikasi Telegram nyala.
 
 - v1.3.0: Info Server di Dashboard + Sistem (OS, CPU, RAM, disk, city, ISP, IP, domain, uptime, traffic bulan/hari RX/TX dari vnstat).
+
+- v1.3.3: RAM Info Server dihitung dari MemAvailable (cache/buffer tidak dihitung terpakai).

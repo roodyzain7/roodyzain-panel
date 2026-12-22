@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from rzstate import RzState, StateError, DOMAIN_RE, PROTOS
 
-VERSION = "1.3.0"
+VERSION = "1.3.3"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("RZ_PANEL_DATA", "/var/lib/roodyzain-panel")
 STATE = RzState()
@@ -118,6 +118,32 @@ def udpgw_row():
             '<span class="%s">%s</span></div>' % (cls, esc(text)))
 
 
+def ram_from_meminfo(text):
+    """(used_kB, total_kB) dari /proc/meminfo.
+
+    Terpakai = MemTotal - MemAvailable, jadi cache/buffer yang bisa
+    dilepas kernel tidak dihitung terpakai. Kernel lama tanpa
+    MemAvailable: pakai MemFree + Buffers + Cached.
+    """
+    mem = {}
+    for ln in text.splitlines():
+        if ":" not in ln:
+            continue
+        k, v = ln.split(":", 1)
+        try:
+            mem[k] = int(v.split()[0])  # kB
+        except (ValueError, IndexError):
+            continue
+    total = mem["MemTotal"]
+    if "MemAvailable" in mem:
+        avail = mem["MemAvailable"]
+    else:
+        avail = (mem.get("MemFree", 0) + mem.get("Buffers", 0)
+                 + mem.get("Cached", 0))
+    avail = max(0, min(total, avail))
+    return total - avail, total
+
+
 def system_info():
     info = {"cpu_load": "-", "ram": "-", "ram_pct": 0,
             "disk": "-", "disk_pct": 0, "uptime": "-"}
@@ -126,12 +152,7 @@ def system_info():
     except OSError:
         pass
     try:
-        mem = {}
-        for ln in open("/proc/meminfo"):
-            k, v = ln.split(":", 1)
-            mem[k] = int(v.split()[0])  # kB
-        total, avail = mem["MemTotal"], mem.get("MemAvailable", 0)
-        used = total - avail
+        used, total = ram_from_meminfo(open("/proc/meminfo").read())
         info["ram"] = "%d MB / %d MB" % (used // 1024, total // 1024)
         info["ram_pct"] = int(used * 100 / total) if total else 0
     except (OSError, KeyError, ValueError):
