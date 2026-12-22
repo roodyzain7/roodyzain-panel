@@ -6,8 +6,10 @@
 # Yang dipasang HANYA panelnya (ringan, Python stdlib). Bahan
 # HAProxy/Nginx/Xray/SlowDNS dipasang sesudahnya dari panel lewat
 # tombol Start Installation — tidak perlu install lewat terminal semua.
-# Password panel: ditanyakan saat install (tulis sendiri, kosong =
-# dibuatkan zain+6hex), atau argumen pertama untuk install otomatis.
+# Password panel: SELALU ditanyakan saat install, walau panel lama
+# sudah ada. Tulis sendiri = mengganti; kosong = password lama
+# dipertahankan (fresh: dibuatkan zain+6hex). Argumen pertama juga
+# mengganti, untuk install otomatis.
 # Mode bootstrap: panel membuka 0.0.0.0:3000 supaya bisa diakses
 # http://IP:3000/panel/ sebelum bahan terinstall. Sesudah Start
 # Installation berhasil, routing HAProxy /panel/ dipasang dan bind
@@ -67,16 +69,25 @@ done
 python3 -m py_compile "${APP_DIR}/panel.py" "${APP_DIR}/rzstate.py" \
     "${APP_DIR}/apply-panel-routing.py" || gagal "File panel tidak valid."
 
-# Password panel: pertahankan yang lama bila env sudah ada.
-PASSWORD_BARU=""
+# Password panel: selalu ditanyakan, walau panel lama sudah ada.
+# Tulis sendiri = mengganti; kosong = lama dipertahankan, fresh =
+# dibuatkan otomatis. Argumen pertama = mengganti tanpa ditanya.
+PASSWORD_BARU="${1:-}"
+ADA_LAMA=0
 if [ -f "$ENV_FILE" ] && grep -q '^RZ_PANEL_PASSWORD_HASH=' "$ENV_FILE"; then
-    info "Password panel lama dipertahankan."
-else
-    PASSWORD_BARU="${1:-}"
-    if [ -z "$PASSWORD_BARU" ] && [ -t 0 ]; then
-        echo ""
+    ADA_LAMA=1
+fi
+if [ -z "$PASSWORD_BARU" ] && [ -t 0 ]; then
+    echo ""
+    if [ "$ADA_LAMA" = "1" ]; then
+        read -r -p "Password panel (tulis sendiri untuk mengganti, kosong = pakai yang lama): " PASSWORD_BARU || PASSWORD_BARU=""
+    else
         read -r -p "Password panel (tulis sendiri, kosong = dibuatkan otomatis): " PASSWORD_BARU || PASSWORD_BARU=""
     fi
+fi
+if [ -z "$PASSWORD_BARU" ] && [ "$ADA_LAMA" = "1" ]; then
+    info "Password panel lama dipertahankan."
+else
     if [ -z "$PASSWORD_BARU" ]; then
         PASSWORD_BARU="zain$(head -c 3 /dev/urandom | od -An -tx1 | tr -d ' \n')"
     fi
@@ -86,16 +97,27 @@ salt = secrets.token_bytes(16)
 h = hashlib.pbkdf2_hmac("sha256", os.environ["RZ_PW"].encode(), salt, 200000)
 print("pbkdf2$200000$%s$%s" % (salt.hex(), h.hex()))
 ')"
-    SECRET="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
     umask 077
-    cat > "$ENV_FILE" <<EOF
+    if [ "$ADA_LAMA" = "1" ]; then
+        # Ganti hash saja; secret/bind/port/data lama dipertahankan
+        # supaya sesi & setting panel tidak ikut kereset.
+        ENV_TMP="$(mktemp "${ENV_DIR}/.panel.env.XXXXXX")"
+        grep -v '^RZ_PANEL_PASSWORD_HASH=' "$ENV_FILE" > "$ENV_TMP" || true
+        echo "RZ_PANEL_PASSWORD_HASH=${HASH}" >> "$ENV_TMP"
+        chmod 600 "$ENV_TMP"
+        mv "$ENV_TMP" "$ENV_FILE"
+        info "Password panel diganti sesuai tulisan ketua."
+    else
+        SECRET="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+        cat > "$ENV_FILE" <<EOF
 RZ_PANEL_PASSWORD_HASH=${HASH}
 RZ_PANEL_SECRET=${SECRET}
 RZ_PANEL_BIND=0.0.0.0
 RZ_PANEL_PORT=3000
 RZ_PANEL_DATA=${DATA_DIR}
 EOF
-    chmod 600 "$ENV_FILE"
+        chmod 600 "$ENV_FILE"
+    fi
 fi
 # Pastikan bind/port/data ada di env lama juga.
 grep -q '^RZ_PANEL_BIND=' "$ENV_FILE" || echo "RZ_PANEL_BIND=0.0.0.0" >> "$ENV_FILE"
