@@ -2,9 +2,9 @@
 
 Panel web kelola akun di atas bahan **ROODYZAIN** sendiri — repo terpisah
 dari `roodyzain-vpn` (mode terminal) supaya update-nya tidak saling ganggu.
-Panel dan menu terminal membaca/menulis **state yang sama** (`/etc/xray`),
-jadi akun yang dibuat di panel langsung tampil di menu, dan sebaliknya.
-Menu terminal password tetap ada: ketik `menu`.
+Versi panel fokus panel saja: sesudah Start Installation, menu
+terminal yang ikut terpasang bahan dihapus panel (script pendukung
+non-menu tetap). Repo `roodyzain-vpn` tidak diubah.
 
 Ringan untuk VPS 1 CPU / 1 GB: Python stdlib saja, tanpa database,
 tanpa framework.

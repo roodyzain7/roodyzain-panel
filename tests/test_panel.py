@@ -362,8 +362,32 @@ def test_http(state_dir):
             proc.kill()
 
 
+def test_hapus_menu():
+    import tempfile
+    sys.path.insert(0, os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))))
+    import panel as panel_mod
+    root = tempfile.mkdtemp()
+    os.makedirs(os.path.join(root, "usr/bin"))
+    os.makedirs(os.path.join(root, "root"))
+    for nama in ("menu", "menuvless", "features", "limitip", "fix"):
+        open(os.path.join(root, "usr/bin", nama), "w").write("x")
+    open(os.path.join(root, "root/.bashrc"), "w").write(
+        "export A=1\nmenu\n")
+    panel_mod.hapus_menu_terminal(root)
+    check("menu terminal terhapus, pendukung tetap",
+          not os.path.exists(os.path.join(root, "usr/bin/menu"))
+          and not os.path.exists(os.path.join(root, "usr/bin/features"))
+          and os.path.exists(os.path.join(root, "usr/bin/limitip"))
+          and os.path.exists(os.path.join(root, "usr/bin/fix"))
+          and "menu" not in open(os.path.join(
+              root, "root/.bashrc")).read().split())
+
+
+
 if __name__ == "__main__":
     state_dir = test_state()
     test_http(state_dir)
+    test_hapus_menu()
     print("\n%d gagal" % len(FAILS))
     sys.exit(1 if FAILS else 0)

@@ -152,6 +152,42 @@ def bahan_terinstall():
 
 
 # ---------------------------------------------------------------- installer
+
+MENU_TERMINAL = ("menu", "menuvmess", "menuvless", "menutrojan",
+                 "menushadowsocks", "menussh", "menuhysteria2",
+                 "features")
+
+
+def hapus_menu_terminal(root="/"):
+    """Versi panel fokus panel: buang perintah menu terminal +
+    auto-menu login SSH yang ikut terpasang bahan. Script pendukung
+    non-menu (limitip, fix, exp, backup, dll.) tetap dipertahankan."""
+    terhapus = []
+    for d in ("usr/bin", "usr/local/bin"):
+        for nama in MENU_TERMINAL:
+            path = os.path.join(root, d, nama)
+            try:
+                os.remove(path)
+                terhapus.append(path)
+            except OSError:
+                pass
+    for rel in ("root/.bashrc", "root/.profile", "etc/bash.bashrc",
+                "etc/profile"):
+        path = os.path.join(root, rel)
+        try:
+            lines = open(path).read().splitlines(True)
+        except OSError:
+            continue
+        baru = [ln for ln in lines
+                if ln.strip() not in ("menu", "/usr/bin/menu",
+                                      "exec menu", "bash /usr/bin/menu")]
+        if len(baru) != len(lines):
+            with open(path, "w") as f:
+                f.writelines(baru)
+            terhapus.append(path + " (auto-menu)")
+    return terhapus
+
+
 class Installer:
     """Start Installation: unduh repo roodyzain-vpn, verifikasi password
     instalasi terhadap hash di setup.sh, jalankan mode non-interaktif
@@ -276,7 +312,7 @@ class Installer:
         # dengan HOME=/, acme.sh lalu terinstall ke /.acme.sh dan
         # installer bahan gagal mencari /root/.acme.sh/acme.sh
         # (kejadian live noob 22 Des 2026).
-        env = dict(os.environ, RZ_PANEL_ONLY="1", RZ_DOMAIN=domain,
+        env = dict(os.environ, RZ_DOMAIN=domain,
                    RZ_DOMAIN_DNSTT=domain_dnstt, RZ_REPO_DIR=repo,
                    HOME="/root", USER="root", LOGNAME="root",
                    TERM="dumb", NO_COLOR="1",
@@ -293,6 +329,9 @@ class Installer:
                 belum_lengkap = True
             self.log(ln.rstrip("\n"))
         rc = proc.wait()
+        terhapus = hapus_menu_terminal()
+        self.log("Menu terminal dihapus (fokus panel): %d item."
+                 % len(terhapus))
         # Routing panel dipasang WALAU installer bahan gagal di akhir:
         # HAProxy/Nginx sudah tertimpa config bahan, tanpa routing
         # panel 404 dari luar dan log di HP bengong (polling kena 404)
@@ -1603,7 +1642,7 @@ di Dashboard; update tetap manual lewat Features.</p></section>
 <h2>Start Installation</h2>
 <section class="card">
 <p class="mut">Pasang bahan ROODYZAIN (HAProxy, Nginx, Xray, SlowDNS,
-menu terminal) langsung dari panel. Domain harus sudah mengarah ke VPS
+tanpa menu terminal) langsung dari panel. Domain harus sudah mengarah ke VPS
 ini; record NS domain DNSTT juga menunjuk ke VPS ini.</p>
 <form method="post" action="/panel/installer/start">%s
 <label>Domain utama</label>
