@@ -194,8 +194,8 @@ class Installer:
 
     def _run(self, domain, domain_dnstt, install_password):
         try:
-            self._run_inner(domain, domain_dnstt, install_password)
-            self.result = "sukses"
+            self.result = self._run_inner(domain, domain_dnstt,
+                                          install_password) or "sukses"
         except Exception as e:  # tampilkan ke log, jangan mati diam-diam
             self.log("[GAGAL] %s" % e)
             self.result = "gagal"
@@ -233,7 +233,18 @@ class Installer:
         with urllib.request.urlopen(req, timeout=120) as r, \
                 open(tarball, "wb") as f:
             shutil.copyfileobj(r, f)
+        # Verifikasi tarball sebisanya: SHA-256 dicatat di log (bahan
+        # dari branch main bergerak, tidak ada SHA patokan), isi tar
+        # wajib aman (tanpa path absolut / .. keluar folder kerja)
+        # dan file wajib bahan harus ada sebelum apa pun dijalankan.
+        digest = hashlib.sha256(open(tarball, "rb").read()).hexdigest()
+        self.log("SHA-256 bahan: %s" % digest)
         with tarfile.open(tarball) as tf:
+            for member in tf.getmembers():
+                name = member.name
+                if name.startswith("/") or ".." in name.split("/"):
+                    raise StateError("Tarball bahan berisi path tidak "
+                                     "aman: %s" % name)
             tf.extractall(work)
         repo = os.path.join(work, "roodyzain-vpn-main")
         setup = os.path.join(repo, "setup.sh")
@@ -265,7 +276,10 @@ class Installer:
              "timeout", "3600", "bash", setup, "--background-run"],
             cwd=repo, env=env, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        belum_lengkap = False
         for ln in proc.stdout:
+            if "BELUM LENGKAP" in ln or "BELUM AKTIF" in ln:
+                belum_lengkap = True
             self.log(ln.rstrip("\n"))
         rc = proc.wait()
         # Routing panel dipasang WALAU installer bahan gagal di akhir:
@@ -274,18 +288,35 @@ class Installer:
         # padahal instalasi sudah berhenti (tes fresh noob 22 Des 2026).
         self.log("Memasang routing panel /panel/...")
         routing = os.path.join(BASE_DIR, "apply-panel-routing.py")
+        routing_ok = False
         if os.path.isfile(routing):
             try:
                 r = subprocess.run(["python3", routing], timeout=60,
                                    capture_output=True, text=True)
                 self.log((r.stdout + r.stderr).strip() or "routing selesai")
+                routing_ok = r.returncode == 0
             except Exception as e:
                 self.log("Routing panel gagal: %s" % e)
+        else:
+            self.log("Routing panel gagal: apply-panel-routing.py "
+                     "tidak ditemukan.")
         if rc != 0:
             raise StateError("Installer bahan berhenti dengan error — "
                              "lihat log di atas.")
+        # Status jujur: routing gagal = panel bisa 404, jangan bilang
+        # selesai; opsional gagal = selesai dengan catatan.
+        if not routing_ok:
+            raise StateError("Bahan terpasang tapi routing panel GAGAL "
+                             "— panel bisa 404, lihat log di atas.")
+        if belum_lengkap:
+            self.log("INSTALASI SELESAI DENGAN CATATAN (BELUM LENGKAP) "
+                     "— ada bagian opsional belum aktif, lihat daftar "
+                     "BELUM AKTIF di log. Panel: https://%s/panel/"
+                     % domain)
+            return "selesai dengan catatan (belum lengkap)"
         self.log("INSTALASI SELESAI — panel: https://%s/panel/ "
                  "(menu terminal tetap: ketik menu)" % domain)
+        return "sukses"
 
 
 INSTALLER = Installer()

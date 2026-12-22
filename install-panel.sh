@@ -26,6 +26,12 @@ gagal() { echo "[GAGAL] $*" >&2; exit 1; }
 info()  { echo "[INFO] $*"; }
 
 [ "$(id -u)" -eq 0 ] || gagal "Jalankan sebagai root."
+# Arsitektur dicek paling awal: binary bahan (Xray/SlowDNS) x86-64,
+# di ARM panel jangan terpasang dulu baru bahan menolak belakangan.
+case "$(uname -m)" in
+    x86_64|amd64) info "Arsitektur $(uname -m) didukung." ;;
+    *) gagal "Arsitektur $(uname -m) belum didukung. Butuh VPS x86_64." ;;
+esac
 [ -f /etc/os-release ] || gagal "OS tidak dikenali."
 # shellcheck disable=SC1091
 . /etc/os-release
