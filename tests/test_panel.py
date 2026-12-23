@@ -150,7 +150,7 @@ def test_state():
     check("online hitung IP unik publik (2 IP)",
           on.get("trojan:aku") == {"203.0.113.7", "203.0.113.8"})
     check("online via SlowDNS/DNSTT terhitung 1 sesi/device",
-          on.get("vmess:ikhsan") == {"sesi-4444"}
+          on.get("vmess:ikhsan") == {"sesi-slowdns"}
           and on.get("xray:ssh01") == set())
     det = st.online_detail()
     check("online_detail count sesi+IP",
@@ -233,7 +233,18 @@ def test_state():
                 f.write("%s.1 from tcp:127.0.0.1:%d accepted "
                         "tcp:1.1.1.1:443 [vless-dnstt >> direct] "
                         "email: reconnect3\n" % (ts_ago(sec), port))
-        # 3 sesi benar-benar bersamaan lama = 3 device.
+        # Pola noob 23 Des 2026 11:29 WIB: 1 HP aplikasi membuka
+        # 4 sesi SlowDNS paralel (mulai beda detik, tumpang tindih
+        # >60 detik) = tetap 1 device, bukan 4. Port sumber sesi
+        # internal tidak bisa membedakan sesi paralel 1 HP dari
+        # HP lain, jadi semua sesi digabung 1 identitas.
+        for port, start in ((53042, 80), (53046, 79), (57850, 76),
+                            (37762, 66)):
+            for sec in (start, 5):
+                f.write("%s.1 from tcp:127.0.0.1:%d accepted "
+                        "tcp:1.1.1.1:443 email: paralel4\n"
+                        % (ts_ago(sec), port))
+        # 3 sesi bersamaan lama pun 1 identitas sesi = 1 device.
         for port in (61001, 61002, 61003):
             for sec in (300, 5):
                 f.write("%s.1 from tcp:127.0.0.1:%d accepted "
@@ -250,8 +261,10 @@ def test_state():
           det2["xray:bersama"]["count"] == 2)
     check("3 sesi DNSTT berurutan 5 detik = 1 device (bukan block)",
           det2["vless:reconnect3"]["count"] == 1)
-    check("3 sesi bersamaan lama = 3 device",
-          det2["vless:bersama3"]["count"] == 3)
+    check("3 sesi bersamaan lama = 1 identitas sesi",
+          det2["vless:bersama3"]["count"] == 1)
+    check("1 HP 4 sesi SlowDNS paralel = 1 device (bukan 4)",
+          det2["xray:paralel4"]["count"] == 1)
     open(log, "w").write(log_asli)
     # XHTTP terbaru (type=xhttp mode=auto host) + HTTPUpgrade/gRPC
     # output VLESS/VMess/Trojan sama terminal, sinkron inbound xhttp.

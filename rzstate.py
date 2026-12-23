@@ -1043,10 +1043,14 @@ class RzState:
                 tracks.append([it])
         return len(tracks)
     def online_detail(self, minutes=None):
-        """{"proto:user":{ips,sessions,count}}; sesi SlowDNS/DNSTT dihitung dari
-        port sumber internal yang persisten per tunnel (IP asli tidak
-        terlihat), IP publik unik untuk WS/gRPC langsung. count =
-        device bersamaan (mode pesawat ganti IP bukan device baru)."""
+        """{"proto:user":{ips,sessions,count}}; sesi SlowDNS/DNSTT
+        digabung jadi SATU identitas (IP asli tidak terlihat dan
+        1 HP membuka banyak sesi/stream paralel berport sumber
+        beda — noob 23 Des 2026: 1 HP terbaca 4 device), IP publik
+        unik untuk WS/gRPC langsung. count = device bersamaan
+        (mode pesawat ganti IP bukan device baru). Konsekuensi:
+        berbagi akun sesama jalur SlowDNS tidak terdeteksi dari
+        log; lebih baik daripada mengunci palsu 1 HP."""
         raw=self.online_ips(minutes,detail=True)
         out={}
         for u,d in raw.items():
@@ -1125,7 +1129,7 @@ class RzState:
                         if self._ip_publik(src):
                             d["ips"].add(src); ident="ip:"+src
                         elif re.match(r"(127\.|10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)",src) and ("dnstt" in ln or "slowdns" in ln or "[" not in ln) and port.isdigit():
-                            d["sessions"].add(port); ident="sesi:"+port
+                            d["sessions"].add(port); ident="sesi:slowdns"
                         if ident:
                             a,b=d["times"].get(ident,(ts,ts))
                             d["times"][ident]=(min(a,ts),max(b,ts))
@@ -1133,7 +1137,7 @@ class RzState:
                         ips = out.setdefault(key, set())
                         if self._ip_publik(src): ips.add(src)
                         elif re.match(r"(127\.|10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)",src) and ("dnstt" in ln or "slowdns" in ln or "[" not in ln) and port.isdigit():
-                            ips.add("sesi-"+port)
+                            ips.add("sesi-slowdns")
         except OSError:
             pass
         who_out = os.environ.get("RZ_WHO_OUTPUT")
