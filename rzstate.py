@@ -16,6 +16,7 @@ import json
 import os
 import re
 import secrets
+import signal
 import string
 import subprocess
 import tempfile
@@ -47,6 +48,48 @@ DOMAIN_RE = re.compile(
     r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$")
 
 
+def valid_domain(domain):
+    """Domain sah dan BUKAN IP literal (1.2.3.4 lolos DOMAIN_RE
+    padahal sertifikat/NS untuk IP pasti gagal — audit panel)."""
+    domain = (domain or "").strip().lower()
+    if not DOMAIN_RE.match(domain):
+        return False
+    labels = domain.split(".")
+    if all(x.isdigit() for x in labels):
+        return False
+    if labels[-1].isdigit():
+        return False
+    return True
+
+
+def run_pg(args, timeout=30, input_text=None):
+    """subprocess utf-8/errors=replace; timeout membunuh SELURUH
+    process group (anak-cucu tidak tertinggal jalan sendiri)."""
+    proc = subprocess.Popen(
+        args, stdin=subprocess.PIPE if input_text is not None
+        else subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8", errors="replace",
+        start_new_session=True)
+    try:
+        out, err = proc.communicate(input=input_text, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+        try:
+            proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            proc.communicate()
+        raise
+    return subprocess.CompletedProcess(args, proc.returncode, out, err)
+
+
 class StateError(Exception):
     pass
 
@@ -72,8 +115,9 @@ class RzState:
 
     def set_domain(self, domain):
         domain = domain.strip().lower()
-        if not DOMAIN_RE.match(domain):
-            raise StateError("Format domain tidak valid.")
+        if not valid_domain(domain):
+            raise StateError("Format domain tidak valid "
+                             "(IP literal tidak boleh).")
         os.makedirs(self.dir, exist_ok=True)
         self._atomic_write(os.path.join(self.dir, "domain"), domain + "\n")
 
@@ -196,16 +240,53 @@ class RzState:
         except ValueError as e:
             raise StateError("Hasil edit config bukan JSON valid: %s" % e)
 
-    def _add_one(self, text, tag, client_json):
+    def _inbound_bounds(self, text, tag):
+        """(awal, akhir) wilayah inbound `tag`: dari tag-nya sampai
+        tag inbound berikutnya. Marker/client di luar wilayah ini
+        milik inbound lain — tidak boleh ikut terbaca/teredit
+        (dulu marker dicari sampai akhir file: inbound tanpa marker
+        menyisipkan client ke inbound sesudahnya)."""
         m = re.search(r'"tag"\s*:\s*"%s"' % re.escape(tag), text)
         if not m:
-            raise StateError("Inbound '%s' tidak ditemukan." % tag)
-        mi = text.find(MARKER, m.start())
+            return None
+        nxt = re.search(r'"tag"\s*:', text[m.end():])
+        end = m.end() + nxt.start() if nxt else len(text)
+        return m.start(), end
+
+    def _clients_span(self, text, tag):
+        """(lb, mi, rb) posisi [ clients, marker, ] di inbound `tag`
+        saja, atau None bila tag/marker/array tidak ada di inbound
+        itu sendiri."""
+        b = self._inbound_bounds(text, tag)
+        if not b:
+            return None
+        start, end = b
+        mi = text.find(MARKER, start, end)
         if mi < 0:
-            raise StateError("Marker tidak ditemukan setelah tag '%s'." % tag)
-        lb = text.rfind("[", 0, mi)
-        if lb < 0:
-            raise StateError("Array clients tidak ditemukan untuk '%s'." % tag)
+            return None
+        lb = text.rfind("[", start, mi)
+        rb = text.find("]", mi, end)
+        if lb < 0 or rb < 0:
+            return None
+        return lb, mi, rb
+
+    def client_in_inbound(self, text, tag, cid):
+        """Client ada di clients inbound `tag` ini (bukan substring
+        global: id yang cuma ada di inbound lain tidak dihitung)."""
+        span = self._clients_span(text, tag)
+        if not span:
+            return False
+        lb, mi, rb = span
+        return cid in text[lb + 1:rb]
+
+    def _add_one(self, text, tag, client_json):
+        if not self.has_tag(text, tag):
+            raise StateError("Inbound '%s' tidak ditemukan." % tag)
+        span = self._clients_span(text, tag)
+        if not span:
+            raise StateError("Marker tidak ditemukan di inbound '%s'."
+                             % tag)
+        lb, mi, rb = span
         head, tail = text[:mi], text[mi:]
         if head[lb + 1:].strip() == "":
             new_head = head + client_json + "\n  "
@@ -217,16 +298,10 @@ class RzState:
         return new_head + tail
 
     def _del_one(self, text, tag, cid):
-        m = re.search(r'"tag"\s*:\s*"%s"' % re.escape(tag), text)
-        if not m:
+        span = self._clients_span(text, tag)
+        if not span:
             return text, 0
-        mi = text.find(MARKER, m.start())
-        if mi < 0:
-            return text, 0
-        lb = text.rfind("[", 0, mi)
-        rb = text.find("]", mi)
-        if lb < 0 or rb < 0:
-            return text, 0
+        lb, mi, rb = span
         seg = text[lb + 1:rb]
         pat = re.compile(r'\{[^{}]*"(?:id|password)"\s*:\s*"%s"[^{}]*\},?\s*'
                          % re.escape(cid))
@@ -263,43 +338,85 @@ class RzState:
                     % (SS_METHOD, cid, user))
         return '{"password":"%s","email":"%s"}' % (cid, user)
 
-    def xray_add_account(self, proto, user, cid):
-        """Sisip client ke semua inbound protokol yang ada (+mirror WS).
-        Satu edit atomik: gagal di tengah = config tidak berubah."""
+    def proto_tags(self, text, proto):
+        """Semua tag inbound protokol (+mirror WS) yang ada di config."""
+        tags = []
+        for t in PROTO_INBOUNDS[proto]:
+            if self.has_tag(text, t):
+                tags.append(t)
+                for mirror in WS_MIRROR.get(t, ()):
+                    if mirror not in tags and self.has_tag(text, mirror):
+                        tags.append(mirror)
+        return tags
+
+    def xray_add_account(self, proto, user, cid, only_tags=None):
+        """Sisip client ke inbound protokol yang ada (+mirror WS),
+        atau hanya `only_tags` (sinkron sebagian). Satu edit atomik:
+        gagal di tengah = config tidak berubah."""
         client = self.client_json(proto, user, cid)
 
         def fn(text):
-            tags = [t for t in PROTO_INBOUNDS[proto] if self.has_tag(text, t)]
+            tags = self.proto_tags(text, proto)
+            if only_tags is not None:
+                tags = [t for t in tags if t in only_tags]
             if not tags:
                 raise StateError(
                     "Tidak ada inbound %s di config — bahan belum terinstall?"
                     % proto)
             for tag in tags:
-                text = self._add_one(text, tag, client)
-                for mirror in WS_MIRROR.get(tag, ()):
-                    if mirror not in tags and self.has_tag(text, mirror):
-                        text = self._add_one(text, mirror, client)
+                if not self.client_in_inbound(text, tag, cid):
+                    text = self._add_one(text, tag, client)
             return text
         self._locked_config_edit(fn)
 
     def sync_accounts_to_config(self):
         """Sisip ulang akun DB yang hilang dari config (config tertimpa
-        template saat Start Installation ulang, DB akun tetap ada —
-        kejadian noob 23 Des 2026: SlowDNS handshake lolos tapi Xray
-        menolak UUID akun). Return jumlah akun yang disinkron."""
+        template saat Start Installation ulang, DB akun tetap ada).
+
+        Cek PER INBOUND (id di inbound lain tidak menutupi inbound
+        yang kosong), satu akun gagal tidak menghentikan sisanya,
+        dan xray diverifikasi active sesudah restart. Return laporan
+        {synced, ok, failed:[...], xray_active, complete} — complete
+        False = BELUM LENGKAP, jangan diklaim sukses penuh."""
+        report = {"synced": 0, "ok": 0, "failed": [],
+                  "xray_active": False, "complete": False}
         try:
             cfg = self._config_text()
-        except OSError:
-            return 0
-        n = 0
+        except Exception as e:
+            report["failed"].append("config: %s" % e)
+            return report
         for a in self.accounts():
-            if a["proto"] in XRAY_PROTOS and a["id"] not in cfg:
-                self.xray_add_account(a["proto"], a["user"], a["id"])
+            if a["proto"] not in XRAY_PROTOS:
+                continue
+            try:
                 cfg = self._config_text()
-                n += 1
-        if n:
-            self.xray_restart()
-        return n
+                tags = self.proto_tags(cfg, a["proto"])
+                if not tags:
+                    raise StateError("tidak ada inbound %s" % a["proto"])
+                missing = [t for t in tags
+                           if not self.client_in_inbound(cfg, t, a["id"])]
+                if missing:
+                    self.xray_add_account(a["proto"], a["user"],
+                                          a["id"], only_tags=missing)
+                    cfg = self._config_text()
+                    still = [t for t in tags
+                             if not self.client_in_inbound(
+                                 cfg, t, a["id"])]
+                    if still:
+                        raise StateError(
+                            "masih hilang di inbound %s"
+                            % ", ".join(still))
+                    report["synced"] += 1
+                else:
+                    report["ok"] += 1
+            except Exception as e:
+                report["failed"].append("%s/%s: %s"
+                                        % (a["proto"], a["user"], e))
+        report["xray_active"] = self.xray_restart()
+        if not report["xray_active"]:
+            report["failed"].append("xray tidak active sesudah restart")
+        report["complete"] = not report["failed"]
+        return report
 
     def xray_del_account(self, proto, cid):
         def fn(text):
@@ -314,13 +431,23 @@ class RzState:
                 raise
 
     def xray_restart(self):
+        """Restart xray + verifikasi active. Return True bila active
+        (mock selalu True), False bila gagal/tidak active."""
         if self.mock:
-            return
+            return True
         try:
-            subprocess.run(["systemctl", "restart", "xray"],
-                           timeout=30, capture_output=True)
+            r = run_pg(["systemctl", "restart", "xray"], timeout=30)
+            if r.returncode != 0:
+                return False
+            for _ in range(5):
+                r = run_pg(["systemctl", "is-active", "xray"], timeout=5)
+                if r.stdout.strip() == "active":
+                    return True
+                import time as _t
+                _t.sleep(1)
         except (OSError, subprocess.TimeoutExpired):
-            pass
+            return False
+        return False
 
     # ---------- buat / hapus / renew ----------
     def create_account(self, proto, user, days, limit_ip=None, password=""):
@@ -411,8 +538,7 @@ class RzState:
         exp = (base + timedelta(days=int(days))).isoformat()
         self._db_set_exp(proto, user, exp)
         if proto == "ssh" and not self.mock:
-            subprocess.run(["chage", "-E", exp, user],
-                           timeout=15, capture_output=True)
+            run_pg(["chage", "-E", exp, user], timeout=15)
         return self.get_account(proto, user)
 
 
@@ -453,8 +579,7 @@ class RzState:
         if self.mock:
             return
         try:
-            subprocess.run(["systemctl", "restart", "hysteria2"],
-                           timeout=30, capture_output=True)
+            run_pg(["systemctl", "restart", "hysteria2"], timeout=30)
         except (OSError, subprocess.TimeoutExpired):
             pass
 
@@ -506,23 +631,21 @@ class RzState:
     def _ssh_create_system(self, user, password, exp):
         if self.mock:
             return
-        r = subprocess.run(
+        r = run_pg(
             ["useradd", "-M", "-s", "/usr/sbin/nologin", "-e", exp, user],
-            timeout=15, capture_output=True, text=True)
+            timeout=15)
         if r.returncode != 0:
             raise StateError("Gagal membuat user sistem '%s'." % user)
-        r = subprocess.run(["chpasswd"], input="%s:%s\n" % (user, password),
-                           timeout=15, capture_output=True, text=True)
+        r = run_pg(["chpasswd"], timeout=15,
+                   input_text="%s:%s\n" % (user, password))
         if r.returncode != 0:
-            subprocess.run(["userdel", "-f", user],
-                           timeout=15, capture_output=True)
+            run_pg(["userdel", "-f", user], timeout=15)
             raise StateError("Gagal mengatur password SSH.")
 
     def _ssh_delete_system(self, user):
         if self.mock:
             return
-        subprocess.run(["userdel", "-f", user],
-                       timeout=15, capture_output=True)
+        run_pg(["userdel", "-f", user], timeout=15)
 
     # ---------- SlowDNS / output ----------
     def slowdns_info(self):
@@ -897,7 +1020,7 @@ class RzState:
                 "ns1ft": (ns1ft or sd["ns1ft_domain"]).strip().lower(),
                 "dnstt": (dnstt or sd["dnstt_domain"]).strip().lower()}
         for k, v in vals.items():
-            if v and not DOMAIN_RE.match(v):
+            if v and not valid_domain(v):
                 raise StateError("Format nameserver %s tidak valid." % k)
         if len({v for v in vals.values() if v}) != \
                 len([v for v in vals.values() if v]):
@@ -945,21 +1068,21 @@ class RzState:
         # Domain inbound vless-dnstt di config Xray ikut berubah.
         if vals["dnstt"] and os.path.isfile(self.config):
             def fn(text):
-                m = re.search(r'"tag"\s*:\s*"vless-dnstt"', text)
-                if not m:
+                b = self._inbound_bounds(text, "vless-dnstt")
+                if not b:
                     return text
-                seg = text[m.start():m.start() + 2000]
+                seg = text[b[0]:b[1]]
                 seg2 = re.sub(r'("domain"\s*:\s*")[^"]*(")',
                               r"\g<1>" + vals["dnstt"] + r"\g<2>",
                               seg, count=1)
-                return text[:m.start()] + seg2 + text[m.start() + 2000:]
+                return text[:b[0]] + seg2 + text[b[1]:]
             self._locked_config_edit(fn)
         if not self.mock:
             for args in (["systemctl", "daemon-reload"],
                          ["systemctl", "restart", "slowdns-1ftunnel"],
                          ["systemctl", "restart", "xray"]):
                 try:
-                    subprocess.run(args, timeout=60, capture_output=True)
+                    run_pg(args, timeout=60)
                 except (OSError, subprocess.TimeoutExpired):
                     pass
         return vals
@@ -1021,14 +1144,14 @@ class RzState:
             try: os.remove(f)
             except OSError: pass
             return
-        r=subprocess.run([os.environ.get("RZ_LIMITIP_BIN","limitip"),"unlock",user],capture_output=True,text=True,timeout=60)
+        r=run_pg([os.environ.get("RZ_LIMITIP_BIN","limitip"),"unlock",user],timeout=60)
         if r.returncode!=0: raise StateError("Unblock gagal: "+(r.stdout+r.stderr)[-300:])
     def block_user(self,user):
         if not USER_RE.match(user): raise StateError("User tidak valid.")
         if self.mock:
             d=os.path.join(self.dir,"limitip-state","locked"); os.makedirs(d,exist_ok=True)
             open(os.path.join(d,user),"w").write("# mock block\n"); return
-        r=subprocess.run([os.environ.get("RZ_LIMITIP_BIN","limitip"),"lock",user],capture_output=True,text=True,timeout=60)
+        r=run_pg([os.environ.get("RZ_LIMITIP_BIN","limitip"),"lock",user],timeout=60)
         if r.returncode!=0: raise StateError("Block gagal: "+(r.stdout+r.stderr)[-300:])
     @staticmethod
     def _device_count(times):
@@ -1162,8 +1285,7 @@ class RzState:
         who_out = os.environ.get("RZ_WHO_OUTPUT")
         if who_out is None and not self.mock:
             try:
-                r = subprocess.run(["who"], capture_output=True, text=True,
-                                   timeout=5)
+                r = run_pg(["who"], timeout=5)
                 who_out = r.stdout
             except (OSError, subprocess.TimeoutExpired):
                 who_out = ""
