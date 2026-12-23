@@ -28,16 +28,20 @@ XRAY_PROTOS = ("vless", "vmess", "trojan", "shadowsocks")
 SS_METHOD = "aes-128-gcm"
 # Semua inbound protokol (sinkron client ke semuanya yang ada di config).
 PROTO_INBOUNDS = {
-    "vless": ["vless-ws", "vless-grpc", "vless-slowdns", "vless-dnstt",
+    "vless": ["vless-ws", "vless-grpc", "vless-slowdns", "vless-ws-slowdns", "vless-dnstt",
               "vless-httpupgrade", "vless-xhttp"],
-    "vmess": ["vmess-ws", "vmess-grpc", "vmess-slowdns",
+    "vmess": ["vmess-ws", "vmess-grpc", "vmess-slowdns", "vmess-ws-slowdns",
               "vmess-httpupgrade", "vmess-xhttp"],
-    "trojan": ["trojan-ws", "trojan-grpc", "trojan-slowdns",
+    "trojan": ["trojan-ws", "trojan-grpc", "trojan-slowdns", "trojan-ws-slowdns",
                "trojan-httpupgrade", "trojan-xhttp"],
     "shadowsocks": ["ss-ws", "ss-grpc"],
 }
-WS_MIRROR = {"vless-ws": "vless-ws-proxy", "vmess-ws": "vmess-ws-proxy",
-             "trojan-ws": "trojan-ws-proxy", "ss-ws": "ss-ws-proxy"}
+# Mirror WS: ws-proxy (PROXY protocol dari nginx) + ws-slowdns (khusus
+# SlowDNS 1FTunnel, TANPA PROXY protocol — stream SlowDNS masuk polos).
+WS_MIRROR = {"vless-ws": ("vless-ws-proxy", "vless-ws-slowdns"),
+             "vmess-ws": ("vmess-ws-proxy", "vmess-ws-slowdns"),
+             "trojan-ws": ("trojan-ws-proxy", "trojan-ws-slowdns"),
+             "ss-ws": ("ss-ws-proxy",)}
 USER_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
 DOMAIN_RE = re.compile(
     r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$")
@@ -272,15 +276,15 @@ class RzState:
                     % proto)
             for tag in tags:
                 text = self._add_one(text, tag, client)
-                mirror = WS_MIRROR.get(tag)
-                if mirror and self.has_tag(text, mirror):
-                    text = self._add_one(text, mirror, client)
+                for mirror in WS_MIRROR.get(tag, ()):
+                    if mirror not in tags and self.has_tag(text, mirror):
+                        text = self._add_one(text, mirror, client)
             return text
         self._locked_config_edit(fn)
 
     def xray_del_account(self, proto, cid):
         def fn(text):
-            for tag in PROTO_INBOUNDS[proto] + list(WS_MIRROR.values()):
+            for tag in PROTO_INBOUNDS[proto] + [m for v in WS_MIRROR.values() for m in v]:
                 if self.has_tag(text, tag):
                     text, _ = self._del_one(text, tag, cid)
             return text

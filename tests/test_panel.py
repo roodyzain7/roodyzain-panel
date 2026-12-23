@@ -29,10 +29,10 @@ def make_state(tmp):
     os.makedirs(tmp, exist_ok=True)
     inbounds = []
     for proto in ("vless", "vmess", "trojan", "ss"):
-        for suffix in (("ws", "ws-proxy", "grpc", "slowdns", "dnstt",
+        for suffix in (("ws", "ws-proxy", "ws-slowdns", "grpc", "slowdns", "dnstt",
                         "httpupgrade", "xhttp") if proto == "vless" else
                        ("ws", "ws-proxy", "grpc") if proto == "ss" else
-                       ("ws", "ws-proxy", "grpc", "slowdns",
+                       ("ws", "ws-proxy", "ws-slowdns", "grpc", "slowdns",
                         "httpupgrade", "xhttp")):
             inbounds.append(
                 '{"tag":"%s-%s","port":10000,"protocol":"%s",'
@@ -59,9 +59,9 @@ def test_state():
     st = make_state(tmp)
     acc = st.create_account("vless", "pembeli01", 30, 2)
     cfg = open(os.path.join(tmp, "config.json")).read()
-    check("vless sinkron semua inbound+mirror (7x)",
-          cfg.count(acc["id"]) == 7)
-    check("marker config tetap ada", cfg.count("// __RZ_CLIENTS__") == 22)
+    check("vless sinkron semua inbound+mirror (8x)",
+          cfg.count(acc["id"]) == 8)
+    check("marker config tetap ada", cfg.count("// __RZ_CLIENTS__") == 25)
     check("limitip.db tertulis", st.limit_ip_get("pembeli01") == 2)
     secs = dict(st.output_sections(acc))
     check("output WS tampil", "◇ VLESS WS TLS" in secs)

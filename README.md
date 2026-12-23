@@ -111,3 +111,5 @@ python3 tests/test_panel.py
 - v1.3.4: status online per protokol — akun SSH tidak ikut online saat akun VLESS bernama sama dipakai (SSH hanya dari sesi login).
 
 - v1.3.5: badge Block hanya tampil di akun Xray (SSH/Hysteria2 bernama sama tidak ikut Block); hitungan limitip jadi device bersamaan sama panel — reconnect DNSTT/mode pesawat berurutan tidak lagi mengunci palsu 1 HP.
+
+- v1.3.6: inbound WS khusus SlowDNS (`*-ws-slowdns` 10090–10092, tanpa PROXY protocol) permanen di bahan + sinkron akun panel/terminal; route SlowDNS 1FTunnel ke inbound itu (aplikasi 0.7.26 connect binary kita).
