@@ -1,131 +1,326 @@
 #!/usr/bin/env python3
-"""Pasang routing HAProxy /panel/ -> panel 127.0.0.1:3000 (idempoten).
+"""Pasang routing HAProxy+Nginx /panel/ -> panel 127.0.0.1:<port>.
 
-Dipanggil sesudah Start Installation berhasil (dan boleh dijalankan
-ulang manual). Backup config dulu, validasi `haproxy -c` bila ada,
-rollback bila tidak valid, reload HAProxy, lalu kembalikan bind panel
-ke 127.0.0.1 (mode bootstrap 0.0.0.0:3000 ditutup) + restart panel
-terpisah supaya respons installer tidak putus di tengah.
+Idempoten dan jujur (audit panel):
+- Config divalidasi (haproxy -c / nginx -t), rollback bila tidak valid.
+- Reload SELALU dijalankan (walau config tidak berubah) dan rc-nya
+  dicek; reload gagal = gagal, bukan sukses diam-diam.
+- Healthz panel diverifikasi SEBELUM bind bootstrap ditutup; healthz
+  gagal = bind tidak disentuh (panel tetap bisa diakses IP:port).
+- Env panel dibaca/ditulis per baris (bind/port efektif dari
+  panel.env, bukan substring), duplikat baris bind dibersihkan.
+
+Mode:
+  (tanpa argumen)   routing + tutup bootstrap + restart panel terjadwal
+  --keep-bootstrap  routing saja, bind TIDAK ditutup, panel tidak
+                    direstart (installer bahan gagal: log tetap
+                    bisa dibuka, bootstrap tetap terbuka)
+  --no-restart      routing + tutup bootstrap, restart panel diserahkan
+                    ke pemanggil (installer: restart paling akhir
+                    sesudah result/banner persisten)
 """
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
+import urllib.request
 
 CFG = os.environ.get("RZ_HAPROXY_CFG", "/etc/haproxy/haproxy.cfg")
 NGINX_CFG = os.environ.get("RZ_NGINX_CFG", "/etc/nginx/conf.d/xray.conf")
 ENV_FILE = os.environ.get("RZ_PANEL_ENV", "/etc/roodyzain-panel/panel.env")
-PORT = os.environ.get("RZ_PANEL_PORT", "3000")
-
-ACL = "    acl is_panel path_beg /panel\n"
-USE = "    use_backend panel_backend if is_panel\n"
-BACKEND = ("\nbackend panel_backend\n"
-           "    mode http\n"
-           "    server rz_panel 127.0.0.1:%s check\n" % PORT)
 
 
-def apply_nginx_panel():
+def run_pg(args, timeout=30):
+    """subprocess utf-8/errors=replace; timeout bunuh process group."""
+    proc = subprocess.Popen(
+        args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True, encoding="utf-8",
+        errors="replace", start_new_session=True)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+        try:
+            proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            proc.communicate()
+        raise
+    return subprocess.CompletedProcess(args, proc.returncode, out, err)
+
+
+def parse_env_file(path):
+    """Baca file env per baris: KEY=VALUE, kutip/spasi dibersihkan,
+    baris komentar/kosong dilewati, nilai terakhir yang menang
+    (sama perilaku systemd EnvironmentFile)."""
+    env = {}
+    try:
+        lines = open(path, encoding="utf-8", errors="replace").readlines()
+    except OSError:
+        return env
+    for ln in lines:
+        ln = ln.strip()
+        if not ln or ln.startswith("#") or "=" not in ln:
+            continue
+        key, val = ln.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
+            val = val[1:-1]
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", key):
+            env[key] = val
+    return env
+
+
+def effective_port():
+    raw = os.environ.get("RZ_PANEL_PORT") or \
+        parse_env_file(ENV_FILE).get("RZ_PANEL_PORT") or "3000"
+    try:
+        port = int(str(raw).strip())
+    except ValueError:
+        return 3000
+    return port if 1 <= port <= 65535 else 3000
+
+
+def set_env_bind(path, value):
+    """Tulis RZ_PANEL_BIND=<value> per baris: baris bind pertama
+    diganti, duplikat sesudahnya dibuang, baris lain utuh.
+    Return True bila file berubah."""
+    try:
+        lines = open(path, encoding="utf-8",
+                     errors="replace").read().splitlines(True)
+    except OSError:
+        return False
+    out, seen = [], False
+    for ln in lines:
+        m = re.match(r"\s*RZ_PANEL_BIND\s*=", ln)
+        if m:
+            if seen:
+                continue  # duplikat: buang, satu nilai efektif saja
+            seen = True
+            out.append("RZ_PANEL_BIND=%s\n" % value)
+        else:
+            out.append(ln)
+    if not seen:
+        out.append("RZ_PANEL_BIND=%s\n" % value)
+    new = "".join(out)
+    old = "".join(lines)
+    if new == old:
+        return False
+    tmp = path + ".tmp-panel"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(new)
+    try:
+        os.chmod(tmp, os.stat(path).st_mode & 0o7777)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+    return True
+
+
+def healthz_ok(port):
+    """Panel menjawab healthz di 127.0.0.1:<port> (isi 'ok v...')."""
+    url = os.environ.get("RZ_PANEL_HEALTHZ_URL") or \
+        "http://127.0.0.1:%d/panel/healthz" % port
+    try:
+        req = urllib.request.Request(url,
+                                     headers={"User-Agent": "rz-routing"})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            body = r.read(200).decode("utf-8", "replace").strip()
+        return body == "ok" or body.startswith("ok ")
+    except Exception:
+        return False
+
+
+def reload_service(name):
+    """Reload service, rc dicek. Reload gagal (mis. service belum
+    jalan) dicoba restart sekali; tetap gagal = False."""
+    try:
+        r = run_pg(["systemctl", "reload", name], timeout=30)
+        if r.returncode == 0:
+            return True
+        print("Reload %s gagal (rc=%d): %s — coba restart..."
+              % (name, r.returncode, (r.stdout + r.stderr).strip()[:200]))
+        r = run_pg(["systemctl", "restart", name], timeout=60)
+        if r.returncode == 0:
+            return True
+        print("Restart %s juga gagal (rc=%d): %s"
+              % (name, r.returncode, (r.stdout + r.stderr).strip()[:200]))
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print("Reload %s gagal: %s" % (name, e))
+    return False
+
+
+def _backup(path):
+    backup = path + ".bak-panel-" + time.strftime("%Y%m%d-%H%M%S")
+    shutil.copy2(path, backup)
+    return backup
+
+
+def _write(path, text):
+    tmp = path + ".tmp-panel"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    try:
+        os.chmod(tmp, os.stat(path).st_mode & 0o7777)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+
+
+def apply_nginx_panel(port):
     """HTTPS: HAProxy mode tcp menerima ssl_hello sebelum path HTTP
     terbaca, jadi acl path /panel tidak kena dan trafik jatuh ke
-    nginx 18080 (404). Pasang location /panel/ di server 18080."""
+    nginx 18080 (404). Pasang location /panel/ di semua server nginx
+    (penanda location / 404), validasi, reload selalu + cek rc."""
     if not os.path.isfile(NGINX_CFG):
         print("Config nginx tidak ditemukan: %s — routing panel "
               "tidak terpasang, panel bisa 404." % NGINX_CFG)
         return 1
-    text = open(NGINX_CFG).read()
+    text = open(NGINX_CFG, encoding="utf-8", errors="replace").read()
     marker = "    location / {\n        return 404;\n    }"
-    grpc_marker = "    location /vmess-grpc {"
-    if marker not in text and grpc_marker not in text:
-        print("Penanda nginx tidak ditemukan — routing panel tidak "
-              "terpasang, panel bisa 404.")
-        return 1
     loc = ("    location /panel/ {\n"
            "        proxy_http_version 1.1;\n"
-           "        proxy_pass http://127.0.0.1:%s;\n"
+           "        proxy_pass http://127.0.0.1:%d;\n"
            "        proxy_set_header Host $host;\n"
            "        proxy_set_header X-Real-IP $remote_addr;\n"
            "        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n"
            "        proxy_set_header X-Forwarded-Proto https;\n"
            "        client_max_body_size 16m;\n"
-           "    }\n\n" % PORT)
-    # Browser negosiasi ALPN h2 -> HAProxy melempar ke nginx gRPC 1013,
-    # HTTP/1.1 -> nginx 18080. Panel harus ada di semua server nginx:
-    # buang blok lama lalu pasang ulang di tiap penanda (idempoten).
+           "    }\n\n" % port)
     stripped = re.sub(r"(?ms)^    location /panel/ \{.*?^    \}\n\n?",
                       "", text)
-    # Tiap server nginx (18080/1010/1013) punya penanda 404 sendiri.
+    if marker not in stripped:
+        print("Penanda nginx tidak ditemukan — routing panel tidak "
+              "terpasang, panel bisa 404.")
+        return 1
     new = stripped.replace(marker, loc + marker)
-    if new == text:
-        print("Routing nginx /panel/ sudah ada.")
-        return 0
-    backup = NGINX_CFG + ".bak-panel-" + time.strftime("%Y%m%d-%H%M%S")
-    shutil.copy2(NGINX_CFG, backup)
-    with open(NGINX_CFG, "w") as f:
-        f.write(new)
+    backup = None
+    if new != text:
+        backup = _backup(NGINX_CFG)
+        _write(NGINX_CFG, new)
     if shutil.which("nginx"):
-        r = subprocess.run(["nginx", "-t"], timeout=30,
-                           capture_output=True, text=True)
-        if r.returncode != 0:
-            shutil.copy2(backup, NGINX_CFG)
+        try:
+            r = run_pg(["nginx", "-t"], timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            r = None
+            print("nginx -t gagal dijalankan: %s" % e)
+        if r is None or r.returncode != 0:
+            if backup:
+                shutil.copy2(backup, NGINX_CFG)
             print("Config nginx tidak valid, rollback:\n"
-                  + (r.stdout + r.stderr))
+                  + ((r.stdout + r.stderr) if r else ""))
             return 1
-        subprocess.run(["systemctl", "reload", "nginx"],
-                       timeout=30, capture_output=True)
-    print("Routing nginx /panel/ terpasang (backup: %s)." % backup)
+    if not reload_service("nginx"):
+        if backup:
+            shutil.copy2(backup, NGINX_CFG)
+            reload_service("nginx")
+            print("Reload nginx gagal, config dikembalikan (rollback).")
+        return 1
+    print("Routing nginx /panel/ terpasang%s."
+          % ((" (backup: %s)" % backup) if backup else " (sudah ada)"))
     return 0
 
 
-def main():
+def apply_haproxy_panel(port):
     if not os.path.isfile(CFG):
         print("haproxy.cfg tidak ditemukan: %s — routing panel "
               "tidak terpasang, panel bisa 404." % CFG)
         return 1
-    text = open(CFG).read()
-    if "panel_backend" in text:
-        print("Routing /panel/ sudah ada.")
-    else:
-        if "default_backend" not in text:
-            print("default_backend tidak ditemukan — routing panel "
-                  "tidak terpasang, panel bisa 404.")
-            return 1
-        backup = CFG + ".bak-panel-" + time.strftime("%Y%m%d-%H%M%S")
-        shutil.copy2(CFG, backup)
-        # acl + use_backend tepat sebelum default_backend (di frontend).
-        new = re.sub(r"(?m)^(\s*default_backend\b.*)$",
-                     ACL + USE + r"\1", text, count=1)
-        new = new.rstrip("\n") + "\n" + BACKEND
-        with open(CFG, "w") as f:
-            f.write(new)
-        if shutil.which("haproxy"):
-            r = subprocess.run(["haproxy", "-c", "-f", CFG],
-                               timeout=30, capture_output=True, text=True)
-            if r.returncode != 0:
+    text = open(CFG, encoding="utf-8", errors="replace").read()
+    # Normalisasi: buang acl/use/backend panel lama (port bisa basi),
+    # lalu pasang ulang yang benar. Idempoten.
+    stripped = re.sub(r"(?m)^\s*acl\s+is_panel\b.*\n", "", text)
+    stripped = re.sub(r"(?m)^\s*use_backend\s+panel_backend\b.*\n", "",
+                      stripped)
+    stripped = re.sub(
+        r"(?ms)^backend\s+panel_backend\b.*?(?=^(?:backend|frontend|"
+        r"listen|defaults|global)\b|\Z)", "", stripped)
+    if "default_backend" not in stripped:
+        print("default_backend tidak ditemukan — routing panel "
+              "tidak terpasang, panel bisa 404.")
+        return 1
+    acl = "    acl is_panel path_beg /panel\n"
+    use = "    use_backend panel_backend if is_panel\n"
+    backend = ("\nbackend panel_backend\n"
+               "    mode http\n"
+               "    server rz_panel 127.0.0.1:%d check\n" % port)
+    new = re.sub(r"(?m)^(\s*default_backend\b.*)$",
+                 acl + use + r"\1", stripped, count=1)
+    new = new.rstrip("\n") + "\n" + backend
+    backup = None
+    if new != text:
+        backup = _backup(CFG)
+        _write(CFG, new)
+    if shutil.which("haproxy"):
+        try:
+            r = run_pg(["haproxy", "-c", "-f", CFG], timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            r = None
+            print("haproxy -c gagal dijalankan: %s" % e)
+        if r is None or r.returncode != 0:
+            if backup:
                 shutil.copy2(backup, CFG)
-                print("Config HAProxy tidak valid, rollback:\n"
-                      + (r.stdout + r.stderr))
-                return 1
-        subprocess.run(["systemctl", "reload", "haproxy"],
-                       timeout=30, capture_output=True)
-        print("Routing /panel/ terpasang (backup: %s)." % backup)
-    rc = apply_nginx_panel()
+            print("Config HAProxy tidak valid, rollback:\n"
+                  + ((r.stdout + r.stderr) if r else ""))
+            return 1
+    if not reload_service("haproxy"):
+        if backup:
+            shutil.copy2(backup, CFG)
+            reload_service("haproxy")
+            print("Reload HAProxy gagal, config dikembalikan (rollback).")
+        return 1
+    print("Routing HAProxy /panel/ terpasang%s."
+          % ((" (backup: %s)" % backup) if backup else " (sudah ada)"))
+    return 0
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    keep_bootstrap = "--keep-bootstrap" in argv
+    no_restart = "--no-restart" in argv
+    port = effective_port()
+    rc = 0
+    if apply_haproxy_panel(port):
+        rc = 1
+    if apply_nginx_panel(port):
+        rc = 1
     if rc:
-        return rc
-    # Tutup bootstrap: panel hanya di 127.0.0.1 di belakang HAProxy.
+        print("Routing panel BELUM LENGKAP — bind bootstrap tidak "
+              "ditutup.")
+        return 1
+    if keep_bootstrap:
+        print("Routing terpasang, bootstrap tetap terbuka "
+              "(--keep-bootstrap).")
+        return 0
+    # Verifikasi panel hidup sebelum menutup akses langsungnya:
+    # healthz gagal = jangan tutup bind, admin masih bisa masuk
+    # lewat IP:port untuk memperbaiki.
+    if not healthz_ok(port):
+        print("Healthz panel 127.0.0.1:%d tidak menjawab — bind "
+              "bootstrap TIDAK ditutup." % port)
+        return 1
     if os.path.isfile(ENV_FILE):
-        env = open(ENV_FILE).read()
-        if "RZ_PANEL_BIND=0.0.0.0" in env:
-            with open(ENV_FILE, "w") as f:
-                f.write(env.replace("RZ_PANEL_BIND=0.0.0.0",
-                                    "RZ_PANEL_BIND=127.0.0.1"))
-            print("Bind panel dikembalikan ke 127.0.0.1, restart panel...")
-            subprocess.Popen(
-                ["bash", "-c",
-                 "sleep 2; systemctl restart roodyzain-panel"],
-                start_new_session=True,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if set_env_bind(ENV_FILE, "127.0.0.1"):
+            print("Bind panel dikembalikan ke 127.0.0.1.")
+            if not no_restart:
+                print("Restart panel terjadwal...")
+                subprocess.Popen(
+                    ["bash", "-c",
+                     "sleep 2; systemctl restart roodyzain-panel"],
+                    start_new_session=True,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            print("Bind panel sudah 127.0.0.1.")
     return 0
 
 

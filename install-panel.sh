@@ -8,40 +8,72 @@
 # tombol Start Installation — tidak perlu install lewat terminal semua.
 # Password panel: SELALU ditanyakan saat install, walau panel lama
 # sudah ada. Tulis sendiri = mengganti; kosong = password lama
-# dipertahankan (fresh: dibuatkan zain+6hex). Argumen pertama juga
+# dipertahankan (fresh: dibuatkan zain+16hex). Argumen pertama juga
 # mengganti, untuk install otomatis.
 # Mode bootstrap: panel membuka 0.0.0.0:3000 supaya bisa diakses
 # http://IP:3000/panel/ sebelum bahan terinstall. Sesudah Start
 # Installation berhasil, routing HAProxy /panel/ dipasang dan bind
-# panel dikembalikan ke 127.0.0.1 (port 3000 tertutup dari luar).
-# OS didukung: Ubuntu 20.04, Ubuntu 22.04, Debian 12 saja.
+# panel dikembalikan ke 127.0.0.1 (port tertutup dari luar).
+# Bind/port efektif dibaca per baris dari panel.env lama dan
+# dipertahankan (banner/healthz memakai nilai efektif itu).
+# File baru disiapkan di staging lalu ditukar atomik; healthz versi
+# gagal = rollback ke panel/env/unit lama. Port dicek SEBELUM ada
+# yang diubah. Update/restart panel ditolak selama instalasi bahan
+# sedang berjalan. OS: Ubuntu 20.04, Ubuntu 22.04, Debian 12 saja.
 set -e
 export DEBIAN_FRONTEND=noninteractive
 
 REPO_RAW="https://raw.githubusercontent.com/roodyzain7/roodyzain-panel/main"
-APP_DIR="/opt/roodyzain-panel"
-ENV_DIR="/etc/roodyzain-panel"
+APP_DIR="${RZ_PANEL_APP_DIR:-/opt/roodyzain-panel}"
+ENV_DIR="${RZ_PANEL_ENV_DIR:-/etc/roodyzain-panel}"
 ENV_FILE="${ENV_DIR}/panel.env"
-DATA_DIR="/var/lib/roodyzain-panel"
+DATA_DIR="${RZ_PANEL_DATA_DIR:-/var/lib/roodyzain-panel}"
+UNIT_FILE="${RZ_PANEL_UNIT_FILE:-/etc/systemd/system/roodyzain-panel.service}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || echo /tmp)"
+STAGE=""
+OLD_DIR=""
+ENV_CANDIDATE=""
+ENV_BACKUP=""
+UNIT_BACKUP=""
+ADA_APP_LAMA=0
+ADA_ENV_LAMA=0
+ADA_UNIT_LAMA=0
 
 gagal() { echo "[GAGAL] $*" >&2; exit 1; }
 info()  { echo "[INFO] $*"; }
+cleanup() {
+    [ -n "$STAGE" ] && rm -rf "$STAGE"
+    [ -n "$ENV_CANDIDATE" ] && rm -f "$ENV_CANDIDATE"
+    [ -n "$ENV_BACKUP" ] && rm -f "$ENV_BACKUP"
+    [ -n "$UNIT_BACKUP" ] && rm -f "$UNIT_BACKUP"
+    return 0
+}
+trap cleanup EXIT
+
+# Baca env per baris: nilai terakhir menang, kutip/spasi dibersihkan
+# (sama perilaku systemd EnvironmentFile).
+env_get() {
+    local key="$1" file="$2" line val="" k v
+    [ -f "$file" ] || return 0
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in ''|'#'*) continue ;; esac
+        case "$line" in *=*) ;; *) continue ;; esac
+        k="${line%%=*}"; v="${line#*=}"
+        k="$(printf '%s' "$k" | tr -d ' \t')"
+        v="$(printf '%s' "$v" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+        case "$v" in
+            \"*\") v="${v#\"}"; v="${v%\"}" ;;
+            \'*\') v="${v#\'}"; v="${v%\'}" ;;
+        esac
+        [ "$k" = "$key" ] && val="$v"
+    done < "$file"
+    printf '%s' "$val"
+}
 
 [ "$(id -u)" -eq 0 ] || gagal "Jalankan sebagai root."
-# Panel + bahan jalan sebagai service systemd. Di VPS container tanpa
-# systemd (OpenVZ/LXC lama) instalasi dulu jalan jauh lalu gagal di
-# systemctl — tolak jelas di awal.
 if [ ! -d /run/systemd/system ] || ! command -v systemctl >/dev/null 2>&1; then
     gagal "systemd tidak jalan di VPS ini (container tanpa systemd?). ROODYZAIN butuh VPS KVM dengan systemd."
 fi
-# Disk penuh baru ketahuan gagal di tengah apt — cek di awal.
-BEBAS_KB="$(df -Pk / 2>/dev/null | awk 'NR==2 {print $4}')"
-if [ -n "${BEBAS_KB:-}" ] && [ "$BEBAS_KB" -lt 1572864 ]; then
-    gagal "Disk bebas tinggal $((BEBAS_KB / 1024)) MB — butuh minimal ±1,5 GB. Kosongkan disk dulu."
-fi
-# Arsitektur dicek paling awal: binary bahan (Xray/SlowDNS) x86-64,
-# di ARM panel jangan terpasang dulu baru bahan menolak belakangan.
 case "$(uname -m)" in
     x86_64|amd64) info "Arsitektur $(uname -m) didukung." ;;
     *) gagal "Arsitektur $(uname -m) belum didukung. Butuh VPS x86_64." ;;
@@ -54,11 +86,80 @@ case "${ID:-}-${VERSION_ID:-}" in
     *) gagal "OS ${ID:-?} ${VERSION_ID:-?} belum didukung. Pakai Ubuntu 20.04/22.04 atau Debian 12." ;;
 esac
 
+# Disk: minimal 2 GB bebas di /, /tmp, /var (filesystem sama sekali
+# hitung), dicek sebelum apa pun diubah.
+SEEN_DEV=""
+for p in / /tmp /var; do
+    dev="$(stat -c %d "$p" 2>/dev/null || echo "$p")"
+    case " $SEEN_DEV " in *" $dev "*) continue ;; esac
+    SEEN_DEV="$SEEN_DEV $dev"
+    bebas_kb="$(df -Pk "$p" 2>/dev/null | awk 'NR==2 {print $4}')"
+    if [ -n "${bebas_kb:-}" ] && [ "$bebas_kb" -lt 2097152 ]; then
+        gagal "Disk bebas $p tinggal $((bebas_kb / 1024)) MB — butuh minimal 2 GB di /, /tmp, dan /var. Kosongkan disk dulu."
+    fi
+done
+
+# Bind/port/data efektif dari env lama (per baris), default bootstrap.
+BIND="$(env_get RZ_PANEL_BIND "$ENV_FILE")"; BIND="${BIND:-0.0.0.0}"
+PORT="$(env_get RZ_PANEL_PORT "$ENV_FILE")"; PORT="${PORT:-3000}"
+case "$PORT" in ''|*[!0-9]*) gagal "RZ_PANEL_PORT di panel.env tidak valid: $PORT" ;; esac
+if [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+    gagal "RZ_PANEL_PORT di panel.env di luar jangkauan: $PORT"
+fi
+DATA_EFEKTIF="$(env_get RZ_PANEL_DATA "$ENV_FILE")"
+DATA_EFEKTIF="${DATA_EFEKTIF:-$DATA_DIR}"
+case "$BIND" in
+    0.0.0.0|'::'|'') HEALTH_HOST="127.0.0.1" ;;
+    *) HEALTH_HOST="$BIND" ;;
+esac
+
+# Tolak update/restart panel selama instalasi bahan berjalan.
+STATE_FILE="${DATA_EFEKTIF}/installer-state.json"
+if [ -f "$STATE_FILE" ] && grep -q '"running"[[:space:]]*:[[:space:]]*true' "$STATE_FILE"; then
+    PID_INSTALL="$(grep -o '"pid"[[:space:]]*:[[:space:]]*[0-9]*' "$STATE_FILE" | grep -o '[0-9]*$' || true)"
+    if [ -z "${PID_INSTALL:-}" ] || kill -0 "$PID_INSTALL" 2>/dev/null; then
+        gagal "Instalasi bahan sedang berjalan — update/restart panel ditolak sampai instalasi selesai."
+    fi
+    info "State instalasi lama basi (pid mati), dilanjutkan."
+fi
+
+healthz_body() {
+    curl -fsS --max-time 3 "http://${HEALTH_HOST}:${PORT}/panel/healthz" 2>/dev/null || true
+}
+
+# Cek port SEBELUM mutasi: healthz panel kita menjawab = port memang
+# milik panel; service panel aktif = milik kita walau healthz macet;
+# selain itu port harus bisa di-bind.
+cek_port() {
+    local body
+    body="$(healthz_body)"
+    case "$body" in
+        ok|ok\ *) info "Panel lama menjawab healthz di port ${PORT} (${body})."; return 0 ;;
+    esac
+    if systemctl is-active --quiet roodyzain-panel 2>/dev/null; then
+        info "Service panel aktif di port ${PORT}, akan direstart."
+        return 0
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+        if ! RZ_BIND="$BIND" RZ_PORT="$PORT" python3 -c '
+import os, socket, sys
+s = socket.socket()
+try:
+    s.bind((os.environ["RZ_BIND"], int(os.environ["RZ_PORT"])))
+except OSError:
+    sys.exit(1)
+s.close()' 2>/dev/null; then
+            gagal "Port ${PORT} sudah dipakai aplikasi lain di VPS ini. Matikan aplikasi itu dulu (cek: ss -tlnp | grep ${PORT}), lalu ulangi. Belum ada yang diubah."
+        fi
+    elif (exec 3<>"/dev/tcp/${HEALTH_HOST}/${PORT}") 2>/dev/null; then
+        exec 3>&- 3<&-
+        gagal "Port ${PORT} sudah dipakai aplikasi lain di VPS ini. Matikan aplikasi itu dulu (cek: ss -tlnp | grep ${PORT}), lalu ulangi. Belum ada yang diubah."
+    fi
+    info "Port ${PORT} bebas."
+}
+cek_port
+
 # Paket wajib panel saja (timeout anti-macet, non-interaktif).
-# DPkg::Lock::Timeout: VPS fresh sering apt-nya sedang dipegang
-# cloud-init/unattended-upgrades — tunggu lock lepas (maks 300 dtk)
-# daripada langsung gagal "Could not get lock". Update dicoba 2x
-# (mirror hiccup sesaat).
 if ! command -v python3 >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
     info "Memasang python3 + curl..."
     timeout 600 apt-get -o DPkg::Lock::Timeout=300 update -qq \
@@ -69,28 +170,11 @@ if ! command -v python3 >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; th
         || gagal "apt-get install python3/curl gagal. Periksa jaringan/mirror, lalu ulangi."
 fi
 command -v python3 >/dev/null 2>&1 || gagal "python3 tidak tersedia."
-
-mkdir -p "$APP_DIR" "$ENV_DIR" "$DATA_DIR"
-chmod 700 "$ENV_DIR"
-
-# Ambil file panel: dari folder script ini bila lengkap (install lokal),
-# selain itu unduh dari repo GitHub dengan timeout.
-for f in panel.py rzstate.py apply-panel-routing.py roodyzain-panel.service VERSION; do
-    if [ -f "${SCRIPT_DIR}/${f}" ]; then
-        cp "${SCRIPT_DIR}/${f}" "${APP_DIR}/${f}"
-    else
-        curl -fsSL --retry 3 --retry-delay 2 --max-time 60 \
-            "${REPO_RAW}/${f}" -o "${APP_DIR}/${f}.tmp" \
-            || gagal "Gagal mengunduh ${f} dari repo. Periksa jaringan ke GitHub, lalu ulangi."
-        mv "${APP_DIR}/${f}.tmp" "${APP_DIR}/${f}"
-    fi
-done
-python3 -m py_compile "${APP_DIR}/panel.py" "${APP_DIR}/rzstate.py" \
-    "${APP_DIR}/apply-panel-routing.py" || gagal "File panel tidak valid."
+command -v curl >/dev/null 2>&1 || gagal "curl tidak tersedia."
+# Ulangi cek port dengan bind-test python sebelum mutasi aplikasi.
+cek_port
 
 # Password panel: selalu ditanyakan, walau panel lama sudah ada.
-# Tulis sendiri = mengganti; kosong = lama dipertahankan, fresh =
-# dibuatkan otomatis. Argumen pertama = mengganti tanpa ditanya.
 PASSWORD_BARU="${1:-}"
 ADA_LAMA=0
 if [ -f "$ENV_FILE" ] && grep -q '^RZ_PANEL_PASSWORD_HASH=' "$ENV_FILE"; then
@@ -104,90 +188,216 @@ if [ -z "$PASSWORD_BARU" ] && [ -t 0 ]; then
         read -r -p "Password panel (tulis sendiri, kosong = dibuatkan otomatis): " PASSWORD_BARU || PASSWORD_BARU=""
     fi
 fi
+HASH_BARU=""
 if [ -z "$PASSWORD_BARU" ] && [ "$ADA_LAMA" = "1" ]; then
     info "Password panel lama dipertahankan."
 else
     if [ -z "$PASSWORD_BARU" ]; then
-        PASSWORD_BARU="zain$(head -c 3 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+        # 16 hex (64 bit) — dulu 6 hex terlalu pendek ditebak.
+        PASSWORD_BARU="zain$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')"
     fi
-    HASH="$(RZ_PW="$PASSWORD_BARU" python3 -c '
+    HASH_BARU="$(RZ_PW="$PASSWORD_BARU" python3 -c '
 import hashlib, os, secrets
 salt = secrets.token_bytes(16)
 h = hashlib.pbkdf2_hmac("sha256", os.environ["RZ_PW"].encode(), salt, 200000)
 print("pbkdf2$200000$%s$%s" % (salt.hex(), h.hex()))
 ')"
-    umask 077
-    if [ "$ADA_LAMA" = "1" ]; then
-        # Ganti hash saja; secret/bind/port/data lama dipertahankan
-        # supaya sesi & setting panel tidak ikut kereset.
-        ENV_TMP="$(mktemp "${ENV_DIR}/.panel.env.XXXXXX")"
-        grep -v '^RZ_PANEL_PASSWORD_HASH=' "$ENV_FILE" > "$ENV_TMP" || true
-        echo "RZ_PANEL_PASSWORD_HASH=${HASH}" >> "$ENV_TMP"
-        chmod 600 "$ENV_TMP"
-        mv "$ENV_TMP" "$ENV_FILE"
-        info "Password panel diganti sesuai tulisan ketua."
+fi
+
+# Kandidat env disiapkan di file sementara (belum menyentuh env
+# lama): hash diganti per baris bila ada, bind/port/data efektif
+# dipertahankan/dilengkapi.
+ENV_CANDIDATE="$(mktemp /tmp/.panel.env.candidate.XXXXXX)"
+chmod 600 "$ENV_CANDIDATE"
+RZ_ENV_LAMA="$ENV_FILE" RZ_ENV_BARU="$ENV_CANDIDATE" \
+RZ_HASH="$HASH_BARU" RZ_BIND="$BIND" RZ_PORT="$PORT" \
+RZ_DATA="$DATA_EFEKTIF" python3 - <<'PYEOF'
+import os, secrets
+lama, baru = os.environ["RZ_ENV_LAMA"], os.environ["RZ_ENV_BARU"]
+lines = []
+if os.path.isfile(lama):
+    lines = open(lama, encoding="utf-8", errors="replace").read().splitlines()
+out, seen = [], set()
+for ln in lines:
+    key = ln.split("=", 1)[0].strip() if "=" in ln else ""
+    if key == "RZ_PANEL_PASSWORD_HASH" and os.environ["RZ_HASH"]:
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append("RZ_PANEL_PASSWORD_HASH=" + os.environ["RZ_HASH"])
+    elif key in ("RZ_PANEL_BIND", "RZ_PANEL_PORT", "RZ_PANEL_DATA",
+                 "RZ_PANEL_PASSWORD_HASH", "RZ_PANEL_SECRET"):
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(ln)
+    else:
+        out.append(ln)
+if "RZ_PANEL_PASSWORD_HASH" not in seen and os.environ["RZ_HASH"]:
+    out.append("RZ_PANEL_PASSWORD_HASH=" + os.environ["RZ_HASH"])
+if "RZ_PANEL_SECRET" not in seen:
+    out.append("RZ_PANEL_SECRET=" + secrets.token_hex(32))
+for key, val in (("RZ_PANEL_BIND", os.environ["RZ_BIND"]),
+                 ("RZ_PANEL_PORT", os.environ["RZ_PORT"]),
+                 ("RZ_PANEL_DATA", os.environ["RZ_DATA"])):
+    if key not in seen:
+        out.append("%s=%s" % (key, val))
+with open(baru, "w", encoding="utf-8") as f:
+    f.write("\n".join(out) + "\n")
+PYEOF
+
+# Staging di filesystem yang sama dengan APP_DIR supaya tukar
+# direktori atomik (rename), bukan salin file satu-satu ke live.
+APP_PARENT="$(dirname "$APP_DIR")"
+mkdir -p "$APP_PARENT"
+STAGE="$(mktemp -d "${APP_PARENT}/.roodyzain-panel-stage.XXXXXX")"
+for f in panel.py rzstate.py apply-panel-routing.py install-panel.sh roodyzain-panel.service VERSION; do
+    if [ -f "${SCRIPT_DIR}/${f}" ]; then
+        cp "${SCRIPT_DIR}/${f}" "${STAGE}/${f}"
     else
-        SECRET="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-        cat > "$ENV_FILE" <<EOF
-RZ_PANEL_PASSWORD_HASH=${HASH}
-RZ_PANEL_SECRET=${SECRET}
-RZ_PANEL_BIND=0.0.0.0
-RZ_PANEL_PORT=3000
-RZ_PANEL_DATA=${DATA_DIR}
-EOF
-        chmod 600 "$ENV_FILE"
+        curl -fsSL --retry 3 --retry-delay 2 --max-time 60 \
+            "${REPO_RAW}/${f}" -o "${STAGE}/${f}.tmp" \
+            || gagal "Gagal mengunduh ${f} dari repo. Panel lama tidak disentuh. Periksa jaringan ke GitHub, lalu ulangi."
+        mv "${STAGE}/${f}.tmp" "${STAGE}/${f}"
     fi
-fi
-# Pastikan bind/port/data ada di env lama juga.
-grep -q '^RZ_PANEL_BIND=' "$ENV_FILE" || echo "RZ_PANEL_BIND=0.0.0.0" >> "$ENV_FILE"
-grep -q '^RZ_PANEL_PORT=' "$ENV_FILE" || echo "RZ_PANEL_PORT=3000" >> "$ENV_FILE"
-grep -q '^RZ_PANEL_DATA=' "$ENV_FILE" || echo "RZ_PANEL_DATA=${DATA_DIR}" >> "$ENV_FILE"
+done
+python3 -m py_compile "${STAGE}/panel.py" "${STAGE}/rzstate.py" \
+    "${STAGE}/apply-panel-routing.py" \
+    || gagal "File panel baru tidak valid. Panel lama tidak disentuh."
+bash -n "${STAGE}/install-panel.sh" \
+    || gagal "install-panel.sh baru tidak valid. Panel lama tidak disentuh."
+VERSI_BARU="$(tr -d ' \n' < "${STAGE}/VERSION")"
+VERSI_PANEL="$(sed -n 's/^VERSION = "\([^"]*\)".*/\1/p' "${STAGE}/panel.py" | head -1)"
+[ -n "$VERSI_BARU" ] && [ "$VERSI_BARU" = "$VERSI_PANEL" ] \
+    || gagal "Versi panel baru tidak konsisten (VERSION=${VERSI_BARU} panel.py=${VERSI_PANEL}). Panel lama tidak disentuh."
 
-# Port 3000 dipakai aplikasi lain (bukan panel kita yang sedang
-# jalan) = panel tidak akan bangun. Cek di awal dengan pesan jelas,
-# bukan gagal healthz membingungkan di akhir.
-if ! curl -fsS --max-time 3 http://127.0.0.1:3000/panel/healthz >/dev/null 2>&1; then
-    if ! python3 -c 'import socket,sys
-s=socket.socket()
-try:
-    s.bind(("0.0.0.0",3000))
-except OSError:
-    sys.exit(1)
-s.close()' 2>/dev/null; then
-        gagal "Port 3000 sudah dipakai aplikasi lain di VPS ini. Matikan aplikasi itu dulu (cek: ss -tlnp | grep 3000), lalu ulangi."
-    fi
+# Cadangan untuk rollback.
+[ -d "$APP_DIR" ] && ADA_APP_LAMA=1
+[ -f "$ENV_FILE" ] && ADA_ENV_LAMA=1
+[ -f "$UNIT_FILE" ] && ADA_UNIT_LAMA=1
+if [ "$ADA_ENV_LAMA" = "1" ]; then
+    ENV_BACKUP="$(mktemp /tmp/.panel.env.backup.XXXXXX)"
+    cp "$ENV_FILE" "$ENV_BACKUP"; chmod 600 "$ENV_BACKUP"
+fi
+if [ "$ADA_UNIT_LAMA" = "1" ]; then
+    UNIT_BACKUP="$(mktemp /tmp/.roodyzain-panel.service.backup.XXXXXX)"
+    cp "$UNIT_FILE" "$UNIT_BACKUP"
 fi
 
-cp "${APP_DIR}/roodyzain-panel.service" /etc/systemd/system/roodyzain-panel.service
-systemctl daemon-reload
-systemctl enable roodyzain-panel >/dev/null 2>&1 || true
+rollback() {
+    local alasan="$1"
+    echo "[GAGAL] ${alasan} — rollback ke panel lama..." >&2
+    systemctl stop roodyzain-panel >/dev/null 2>&1 || true
+    rm -rf "${APP_DIR}.gagal.$$"
+    if [ -d "$APP_DIR" ]; then mv "$APP_DIR" "${APP_DIR}.gagal.$$"; fi
+    if [ "$ADA_APP_LAMA" = "1" ] && [ -n "$OLD_DIR" ] && [ -d "$OLD_DIR" ]; then
+        mv "$OLD_DIR" "$APP_DIR"
+    fi
+    rm -rf "${APP_DIR}.gagal.$$"
+    if [ "$ADA_ENV_LAMA" = "1" ] && [ -n "$ENV_BACKUP" ]; then
+        mkdir -p "$ENV_DIR"
+        cp "$ENV_BACKUP" "${ENV_FILE}.tmp.$$"; chmod 600 "${ENV_FILE}.tmp.$$"
+        mv "${ENV_FILE}.tmp.$$" "$ENV_FILE"
+    elif [ "$ADA_ENV_LAMA" = "0" ]; then
+        rm -f "$ENV_FILE"
+    fi
+    if [ "$ADA_UNIT_LAMA" = "1" ] && [ -n "$UNIT_BACKUP" ]; then
+        cp "$UNIT_BACKUP" "${UNIT_FILE}.tmp.$$"
+        mv "${UNIT_FILE}.tmp.$$" "$UNIT_FILE"
+    elif [ "$ADA_UNIT_LAMA" = "0" ]; then
+        rm -f "$UNIT_FILE"
+    fi
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    if [ "$ADA_APP_LAMA" = "1" ]; then
+        systemctl enable roodyzain-panel >/dev/null 2>&1 || true
+        systemctl restart roodyzain-panel >/dev/null 2>&1 || true
+        local i body=""
+        for i in $(seq 1 10); do
+            body="$(healthz_body)"
+            case "$body" in ok|ok\ *) break ;; esac
+            sleep 2
+        done
+        case "$body" in
+            ok|ok\ *) echo "[INFO] Rollback berhasil, panel lama jalan lagi (${body})." >&2 ;;
+            *) echo "[GAGAL] Rollback terpasang tapi panel lama belum menjawab healthz. Cek: journalctl -u roodyzain-panel -n 50" >&2 ;;
+        esac
+    else
+        echo "[INFO] Instalasi baru dibatalkan bersih (belum ada panel lama)." >&2
+    fi
+    exit 1
+}
+
+# Tukar atomik: app lama -> .old, staging -> app.
+mkdir -p "$ENV_DIR" "$DATA_EFEKTIF"
+chmod 700 "$ENV_DIR"
+if [ "$ADA_APP_LAMA" = "1" ]; then
+    OLD_DIR="${APP_DIR}.old.$$"
+    rm -rf "$OLD_DIR"
+    mv "$APP_DIR" "$OLD_DIR" || gagal "Gagal memindahkan panel lama."
+fi
+if ! mv "$STAGE" "$APP_DIR"; then
+    [ "$ADA_APP_LAMA" = "1" ] && mv "$OLD_DIR" "$APP_DIR"
+    gagal "Gagal memasang panel baru dari staging."
+fi
+STAGE=""
+# Env + unit dipasang atomik (tmp + rename).
+cp "$ENV_CANDIDATE" "${ENV_FILE}.tmp.$$"; chmod 600 "${ENV_FILE}.tmp.$$"
+mv "${ENV_FILE}.tmp.$$" "$ENV_FILE"
+mkdir -p "$(dirname "$UNIT_FILE")"
+cp "${APP_DIR}/roodyzain-panel.service" "${UNIT_FILE}.tmp.$$"
+mv "${UNIT_FILE}.tmp.$$" "$UNIT_FILE"
+
+systemctl daemon-reload || rollback "daemon-reload gagal"
+# enable gagal = gagal (dulu diabaikan, panel tidak jalan sesudah reboot).
+systemctl enable roodyzain-panel >/dev/null \
+    || rollback "systemctl enable roodyzain-panel gagal"
 systemctl restart roodyzain-panel \
-    || gagal "Service panel gagal restart. Cek: journalctl -u roodyzain-panel -n 50"
+    || rollback "Service panel gagal restart. Cek: journalctl -u roodyzain-panel -n 50"
 
-# Verifikasi panel benar-benar bangun (HTTP 200), bukan asal selesai.
+# Verifikasi healthz + versi yang benar-benar terpasang.
 OK=0
 for _ in $(seq 1 15); do
-    if curl -fsS --max-time 3 http://127.0.0.1:3000/panel/healthz >/dev/null 2>&1; then
+    if [ "$(healthz_body)" = "ok v${VERSI_BARU}" ]; then
         OK=1; break
     fi
     sleep 2
 done
-[ "$OK" = "1" ] || gagal "Panel tidak bangun. Cek: journalctl -u roodyzain-panel -n 50"
+[ "$OK" = "1" ] || rollback "Panel baru tidak menjawab healthz ok v${VERSI_BARU}. Cek: journalctl -u roodyzain-panel -n 50"
+[ -n "$OLD_DIR" ] && rm -rf "$OLD_DIR"
+info "Panel v${VERSI_BARU} terpasang, healthz ok."
 
-IP_VPS="$(curl -fsS --max-time 10 https://ipinfo.io/ip 2>/dev/null || hostname -I | awk '{print $1}')"
+# Banner URL sesuai bind/port efektif.
+DOMAIN_LAMA=""
+[ -f /etc/xray/domain ] && DOMAIN_LAMA="$(tr -d ' \n' < /etc/xray/domain)"
 echo ""
 echo "════════════════════════════════════════════════════════════"
-echo "  ROODYZAIN Mode Panel terpasang"
-echo "  Buka   : http://${IP_VPS}:3000/panel/"
-if [ -n "$PASSWORD_BARU" ]; then
+echo "  ROODYZAIN Mode Panel v${VERSI_BARU} terpasang"
+case "$BIND" in
+    127.0.0.1|localhost)
+        if [ -n "$DOMAIN_LAMA" ]; then
+            echo "  Buka   : https://${DOMAIN_LAMA}/panel/"
+        else
+            echo "  Buka   : http://127.0.0.1:${PORT}/panel/ (bind lokal saja)"
+        fi
+        echo "  Bootstrap sudah tertutup (bind ${BIND}:${PORT})."
+        ;;
+    0.0.0.0|'::')
+        IP_VPS="$(curl -fsS --max-time 10 https://ipinfo.io/ip 2>/dev/null || hostname -I | awk '{print $1}')"
+        echo "  Buka   : http://${IP_VPS}:${PORT}/panel/"
+        echo ""
+        echo "  PERINGATAN port ${PORT}: bila halaman tidak terbuka, port"
+        echo "  ketutup firewall cloud. Buka TCP ${PORT} di security group"
+        echo "  provider (dan 'ufw allow ${PORT}/tcp' bila ufw aktif)."
+        echo "  Sesudah instalasi bahan selesai panel pindah ke"
+        echo "  https://<domain>/panel/ dan port ${PORT} ditutup otomatis."
+        ;;
+    *)
+        echo "  Buka   : http://${BIND}:${PORT}/panel/"
+        ;;
+esac
+if [ -n "$PASSWORD_BARU" ] && [ "$ADA_LAMA" = "0" -o -n "$HASH_BARU" ]; then
     echo "  Password panel: ${PASSWORD_BARU}"
 fi
 echo "  Lalu tekan Start Installation di panel untuk memasang"
 echo "  HAProxy + Nginx + Xray + SlowDNS (fokus panel, tanpa menu terminal)."
-echo ""
-echo "  PERINGATAN port 3000: bila halaman tidak terbuka, port 3000"
-echo "  ketutup firewall cloud. Buka TCP 3000 di security group"
-echo "  provider (dan 'ufw allow 3000/tcp' bila ufw aktif)."
-echo "  Sesudah instalasi bahan selesai panel pindah ke"
-echo "  https://<domain>/panel/ dan port 3000 ditutup otomatis."
 echo "════════════════════════════════════════════════════════════"
