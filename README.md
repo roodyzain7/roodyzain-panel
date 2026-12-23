@@ -114,5 +114,6 @@ python3 tests/test_panel.py
 
 - v1.3.6: inbound WS khusus SlowDNS (`*-ws-slowdns` 10090–10092, tanpa PROXY protocol) permanen di bahan + sinkron akun panel/terminal; route SlowDNS 1FTunnel ke inbound itu (aplikasi 0.7.26 connect binary kita).
 
+- v1.3.9: sesudah Start Installation, akun lama di DB panel disinkron ulang ke config Xray (config tertimpa template tidak lagi membuat akun lama ditolak Xray / SlowDNS tidak connect).
 - v1.3.8: hitungan device — sesi SlowDNS/DNSTT paralel dari 1 HP (port sumber beda-beda) digabung 1 identitas, tidak lagi terbaca 4 IP/device; IP publik tetap dihitung per device bersamaan.
 - v1.3.7: audit instalasi fresh — cek awal domain (record A kosong = berhenti sebelum apt) + disk, unduh bahan retry 3x, routing panel gagal jujur (tidak lagi bilang sukses padahal dilewati), install-panel cek systemd/disk/port 3000 + apt lock-timeout + curl retry. Bahan: apt lock-timeout, Xray/acme.sh retry + cadangan tarball, apache2/lighttpd/caddy bawaan provider dimatikan, sertifikat lama wajib cocok domain, OpenVPN + iptables best-effort (tidak menggagalkan total).

@@ -62,6 +62,14 @@ def test_state():
     check("vless sinkron semua inbound+mirror (8x)",
           cfg.count(acc["id"]) == 8)
     check("marker config tetap ada", cfg.count("// __RZ_CLIENTS__") == 25)
+    # Config tertimpa template (Start Installation ulang): akun DB
+    # hilang dari config, sync harus menyisipkan ulang.
+    cfg_path = os.path.join(tmp, "config.json")
+    open(cfg_path, "w").write(cfg.replace(acc["id"], "0" * 36))
+    check("sync akun hilang dari config",
+          st.sync_accounts_to_config() == 1
+          and open(cfg_path).read().count(acc["id"]) == 8
+          and st.sync_accounts_to_config() == 0)
     check("limitip.db tertulis", st.limit_ip_get("pembeli01") == 2)
     secs = dict(st.output_sections(acc))
     check("output WS tampil", "◇ VLESS WS TLS" in secs)

@@ -30,7 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from rzstate import RzState, StateError, DOMAIN_RE, PROTOS
 
-VERSION = "1.3.8"
+VERSION = "1.3.9"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("RZ_PANEL_DATA", "/var/lib/roodyzain-panel")
 STATE = RzState()
@@ -680,6 +680,15 @@ class Installer:
         else:
             self.log("Routing panel gagal: apply-panel-routing.py "
                      "tidak ditemukan.")
+        # Config bisa tertimpa template bahan padahal DB akun lama
+        # tetap ada: sinkron ulang akun ke config (noob 23 Des 2026).
+        try:
+            n_sync = STATE.sync_accounts_to_config()
+            if n_sync:
+                self.log("Akun lama disinkron ulang ke config: %d akun."
+                         % n_sync)
+        except Exception as e:
+            self.log("Sinkron akun lama gagal: %s" % e)
         if rc != 0:
             raise StateError("Installer bahan berhenti dengan error — "
                              "lihat log di atas.")

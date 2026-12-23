@@ -282,6 +282,25 @@ class RzState:
             return text
         self._locked_config_edit(fn)
 
+    def sync_accounts_to_config(self):
+        """Sisip ulang akun DB yang hilang dari config (config tertimpa
+        template saat Start Installation ulang, DB akun tetap ada —
+        kejadian noob 23 Des 2026: SlowDNS handshake lolos tapi Xray
+        menolak UUID akun). Return jumlah akun yang disinkron."""
+        try:
+            cfg = self._config_text()
+        except OSError:
+            return 0
+        n = 0
+        for a in self.accounts():
+            if a["proto"] in XRAY_PROTOS and a["id"] not in cfg:
+                self.xray_add_account(a["proto"], a["user"], a["id"])
+                cfg = self._config_text()
+                n += 1
+        if n:
+            self.xray_restart()
+        return n
+
     def xray_del_account(self, proto, cid):
         def fn(text):
             for tag in PROTO_INBOUNDS[proto] + [m for v in WS_MIRROR.values() for m in v]:
