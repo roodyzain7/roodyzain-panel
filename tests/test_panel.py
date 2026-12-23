@@ -981,11 +981,254 @@ def test_audit_panel():
           < src.index("Memasang routing panel /panel/..."))
 
 
+
+def test_audit_fresh2():
+    """Audit fresh install lanjutan: flock yatim, snapshot akun,
+    sinkron SSH/Hysteria2/expired, routing HTTPS, install-panel."""
+    import fcntl as _fcntl
+    import io as _io
+    import tarfile as _tf
+    os.environ["RZ_PANEL_MOCK"] = "1"
+    import panel as panel_mod
+    src = open(os.path.join(ROOT, "panel.py")).read()
+    sh = open(os.path.join(ROOT, "install-panel.sh")).read()
+
+    # Banner JS: hasil "gagal (...)" tidak boleh tampil hijau sukses.
+    check("banner gagal routing/restart tampil gagal, bukan sukses",
+          "d.result.indexOf('gagal')===0" in src
+          and "d.result==='gagal'" not in src)
+    # Marker bahan hanya disentuh sesudah snapshot, tepat sebelum
+    # setup jalan (password/domain salah tidak menghapus sukses lama).
+    check("marker berjalan sesudah snapshot, sebelum setup",
+          src.index("_snapshot_akun()")
+          < src.index('tulis_marker_bahan("berjalan", domain)')
+          < src.index('"flock", "-n"'))
+    check("setup EOF menggantung dibatasi deadline",
+          "proc.wait(timeout=max(1, deadline - time.time()))" in src)
+    check("unduhan bahan ada deadline keseluruhan",
+          "deadline = time.time() + 600" in src)
+
+    # Flock bahan yatim (panel restart, setup masih jalan).
+    lock_path = os.path.join(tempfile.mkdtemp(), "install.lock")
+    old_lock, old_dry = panel_mod.INSTALL_LOCK, panel_mod.DRY_RUN
+    panel_mod.INSTALL_LOCK, panel_mod.DRY_RUN = lock_path, False
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+    _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+    try:
+        yatim = panel_mod.bahan_masih_berjalan()
+        try:
+            panel_mod.tolak_saat_instalasi("Buat akun")
+            tolak = False
+        except StateError:
+            tolak = True
+        try:
+            panel_mod.JOB.start("Uji yatim", lambda: "x")
+            job_tolak = False
+        except StateError:
+            job_tolak = True
+    finally:
+        _fcntl.flock(fd, _fcntl.LOCK_UN)
+        os.close(fd)
+        panel_mod.INSTALL_LOCK, panel_mod.DRY_RUN = old_lock, old_dry
+    check("flock bahan yatim: mutasi + JOB ditolak",
+          yatim and tolak and job_tolak)
+
+    # Snapshot + pulihkan DB/limitip yang hilang ditimpa setup.
+    tmp = tempfile.mkdtemp(prefix="rz-snap-")
+    st = make_state(tmp)
+    acc = st.create_account("vless", "snap01", 30, 3)
+    st.quota_set("snap01", 10)
+    old_state, old_data = panel_mod.STATE, panel_mod.DATA_DIR
+    old_backup_dir = os.environ.get("RZ_BACKUP_DIR")
+    panel_mod.STATE, panel_mod.DATA_DIR = st, tmp
+    os.environ["RZ_BACKUP_DIR"] = tmp
+    try:
+        inst = panel_mod.Installer()
+        akun, limitip, kuota = inst._snapshot_akun()
+        snap_file = [f for f in os.listdir(tmp)
+                     if "sebelum-install" in f]
+        # Simulasi setup menimpa DB + limitip + kuota.
+        os.remove(st.db_file("vless"))
+        os.remove(os.path.join(tmp, "limitip.db"))
+        os.remove(os.path.join(tmp, "quota.db"))
+        masalah = inst._pulihkan_db_hilang(akun, limitip, kuota)
+        pulih = (st.get_account("vless", "snap01") is not None
+                 and st.get_account("vless", "snap01")["id"] == acc["id"]
+                 and st.limit_ip_get("snap01") == 3
+                 and st.quota_list().get("snap01") == 10)
+    finally:
+        panel_mod.STATE, panel_mod.DATA_DIR = old_state, old_data
+        if old_backup_dir is None:
+            os.environ.pop("RZ_BACKUP_DIR", None)
+        else:
+            os.environ["RZ_BACKUP_DIR"] = old_backup_dir
+    check("snapshot sebelum install + DB hilang dipulihkan",
+          bool(snap_file) and not masalah and pulih)
+
+    # Sinkron: expired tidak dihidupkan, Hysteria2 disisipkan ulang.
+    tmp2 = tempfile.mkdtemp(prefix="rz-sync2-")
+    st2 = make_state(tmp2)
+    st2._db_add("vless", "expired01", "2020-01-01", "uuid-expired-01")
+    st2._db_add("hysteria2", "hy02", "2999-01-01", "passhy02")
+    hy_cfg = os.path.join(tmp2, "hy2.yaml")
+    open(hy_cfg, "w").write("listen: :443\nauth:\n  type: userpass\n"
+                            "  userpass: {}\n")
+    old_hy = os.environ.get("RZ_HYSTERIA_CONFIG")
+    os.environ["RZ_HYSTERIA_CONFIG"] = hy_cfg
+    try:
+        rep = st2.sync_accounts_to_config()
+        hy_ok = "hy02" in open(hy_cfg).read()
+        # Config hy2 hilang + ada akun hy2 = belum lengkap jujur.
+        os.remove(hy_cfg)
+        rep2 = st2.sync_accounts_to_config()
+    finally:
+        if old_hy is None:
+            os.environ.pop("RZ_HYSTERIA_CONFIG", None)
+        else:
+            os.environ["RZ_HYSTERIA_CONFIG"] = old_hy
+    cfg2 = open(os.path.join(tmp2, "config.json")).read()
+    check("sync expired dilewati, hysteria2 disinkron",
+          rep["skipped_expired"] == 1 and rep["complete"] and hy_ok
+          and "uuid-expired-01" not in cfg2)
+    check("sync config hysteria2 hilang = belum lengkap",
+          not rep2["complete"]
+          and any("hysteria2/hy02" in f for f in rep2["failed"]))
+    # SSH nama user sistem tidak disentuh sinkron.
+    _mock_env = os.environ.pop("RZ_PANEL_MOCK", None)
+    try:
+        st3 = RzState(tempfile.mkdtemp(), mock=False)
+    finally:
+        if _mock_env is not None:
+            os.environ["RZ_PANEL_MOCK"] = _mock_env
+    try:
+        st3._sync_ssh_account({"user": "root", "exp": "2999-01-01",
+                               "id": "x"})
+        root_ditolak = False
+    except StateError:
+        root_ditolak = True
+    check("sync SSH root ditolak, user sistem tidak disentuh",
+          root_ditolak)
+
+    # Restore tar tanpa state akun ditolak sebelum mutasi.
+    tar_path = os.path.join(tempfile.mkdtemp(), "acak.tar.gz")
+    with _tf.open(tar_path, "w:gz") as tf:
+        data = b"halo"
+        info = _tf.TarInfo("etc/passwd")
+        info.size = len(data)
+        tf.addfile(info, _io.BytesIO(data))
+    try:
+        panel_mod.restore_backup_file(
+            tar_path, root=tempfile.mkdtemp(), routing=False,
+            sync_fn=lambda: {"synced": 0, "complete": True,
+                             "failed": [], "xray_active": True})
+        restore_ditolak = False
+    except StateError as e:
+        restore_ditolak = "tidak berisi state akun" in str(e)
+    check("restore tar tanpa state akun ditolak + snapshot restore ada",
+          restore_ditolak and "sebelum-restore" in src)
+
+    # Form Content-Length negatif/rusak tidak menggantung.
+    h = object.__new__(panel_mod.Handler)
+    h.headers = {"Content-Length": "-1"}
+    h.rfile = _io.BytesIO(b"")
+    form_neg = h.form()
+    h.headers = {"Content-Length": "abc"}
+    check("form content-length negatif/rusak aman",
+          form_neg == {} and h.form() == {})
+
+    # Preflight: penanda di file binary tidak dihitung.
+    repo = tempfile.mkdtemp()
+    inbounds = ",".join(
+        '{"tag":"%s","settings":{"clients":[\n// __RZ_CLIENTS__\n]}}'
+        % t for t in ("vless-ws", "vmess-ws", "trojan-ws", "ss-ws"))
+    open(os.path.join(repo, "xray.json"), "w").write(
+        '{"inbounds":[%s]}' % inbounds)
+    open(os.path.join(repo, "nginx.conf"), "w").write(
+        "location / {\n return 404;\n}\n")
+    open(os.path.join(repo, "bahan.bin"), "wb").write(
+        b"\x00default_backend\x00")
+    masalah_bin = panel_mod.preflight_bahan(repo)
+    open(os.path.join(repo, "haproxy.cfg"), "w").write(
+        "default_backend xray_backend\n")
+    check("preflight penanda binary tidak dihitung, teks lolos",
+          any("HAProxy" in m for m in masalah_bin)
+          and panel_mod.preflight_bahan(repo) == [])
+
+    # Routing HTTPS gagal = bootstrap tidak ditutup; lolos = ditutup.
+    import http.server
+    import threading as _th
+
+    class _H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = b"ok v" + open(os.path.join(
+                ROOT, "VERSION"), "rb").read().strip()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), _H)
+    _th.Thread(target=srv.serve_forever, daemon=True).start()
+    rdir = tempfile.mkdtemp()
+    fakebin = os.path.join(rdir, "bin")
+    os.makedirs(fakebin)
+    for nama in ("systemctl", "nginx", "haproxy"):
+        open(os.path.join(fakebin, nama), "w").write("#!/bin/sh\nexit 0\n")
+        os.chmod(os.path.join(fakebin, nama), 0o755)
+    hap = os.path.join(rdir, "haproxy.cfg")
+    open(hap, "w").write("frontend https\n    bind *:443\n"
+                         "    default_backend xray_backend\n\n"
+                         "backend xray_backend\n"
+                         "    server x 127.0.0.1:18080\n")
+    ng = os.path.join(rdir, "xray.conf")
+    open(ng, "w").write("server {\n    listen 18080;\n"
+                        "    location / {\n        return 404;\n"
+                        "    }\n}\n")
+    envf = os.path.join(rdir, "panel.env")
+    open(envf, "w").write("RZ_PANEL_BIND=0.0.0.0\nRZ_PANEL_PORT=39198\n")
+    healthz = "http://127.0.0.1:%d/panel/healthz" % srv.server_port
+    renv = dict(os.environ, PATH=fakebin + ":" + os.environ["PATH"],
+                RZ_HAPROXY_CFG=hap, RZ_NGINX_CFG=ng, RZ_PANEL_ENV=envf,
+                RZ_PANEL_HEALTHZ_URL=healthz,
+                RZ_PANEL_HTTPS_HEALTHZ_URL="http://127.0.0.1:1/panel/healthz",
+                RZ_XRAY_DOMAIN_FILE=os.path.join(rdir, "tidak-ada"))
+    renv.pop("RZ_PANEL_PORT", None)
+    renv.pop("RZ_PANEL_SKIP_HTTPS_CHECK", None)
+    r1 = subprocess.run([sys.executable, os.path.join(
+        ROOT, "apply-panel-routing.py"), "--no-restart"],
+        env=renv, capture_output=True, text=True)
+    bind_tetap = "RZ_PANEL_BIND=0.0.0.0" in open(envf).read()
+    renv["RZ_PANEL_HTTPS_HEALTHZ_URL"] = healthz
+    r2 = subprocess.run([sys.executable, os.path.join(
+        ROOT, "apply-panel-routing.py"), "--no-restart"],
+        env=renv, capture_output=True, text=True)
+    srv.shutdown()
+    check("routing HTTPS gagal bootstrap terbuka, lolos ditutup",
+          r1.returncode == 1 and bind_tetap and r2.returncode == 0
+          and "RZ_PANEL_BIND=127.0.0.1" in open(envf).read())
+
+    # install-panel.sh: flock, env kanonik, hash valid, file lokal.
+    check("install-panel flock anti dobel + bahan flock",
+          "ambil_lock" in sh and "install-panel lain sedang berjalan" in sh
+          and "roodyzain-panel-install.lock" in sh)
+    check("install-panel env kanonik + dry-run dibuang + hash valid",
+          "KANONIK" in sh and "RZ_PANEL_DRY_RUN" in sh
+          and "HASH_LAMA" in sh and "pbkdf2" in sh)
+    check("install-panel file lokal lengkap + /tmp diabaikan",
+          "PAKAI_LOKAL" in sh and 'SCRIPT_DIR" != "/tmp"' in sh)
+    check("install-panel bind IPv6/IP asing ditolak jelas",
+          "EADDRNOTAVAIL" in sh and "IPv6" in sh)
+
+
 if __name__ == "__main__":
     state_dir = test_state()
     test_http(state_dir)
     test_hapus_menu()
     test_audit_fresh()
     test_audit_panel()
+    test_audit_fresh2()
     print("\n%d gagal" % len(FAILS))
     sys.exit(1 if FAILS else 0)

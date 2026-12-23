@@ -19,7 +19,12 @@
 # File baru disiapkan di staging lalu ditukar atomik; healthz versi
 # gagal = rollback ke panel/env/unit lama. Port dicek SEBELUM ada
 # yang diubah. Update/restart panel ditolak selama instalasi bahan
-# sedang berjalan. OS: Ubuntu 20.04, Ubuntu 22.04, Debian 12 saja.
+# sedang berjalan. Dua install-panel bersamaan ditolak (flock).
+# File lokal di samping script hanya dipakai bila lengkap semua dan
+# script tidak di /tmp (perintah satu baris mengunduh script ke
+# /tmp: file panel basi tertinggal di /tmp tidak boleh ikut
+# terpasang diam-diam); RZ_PANEL_LOCAL=1 memaksa file lokal.
+# OS: Ubuntu 20.04, Ubuntu 22.04, Debian 12 saja.
 set -e
 export DEBIAN_FRONTEND=noninteractive
 
@@ -39,6 +44,7 @@ ADA_APP_LAMA=0
 ADA_ENV_LAMA=0
 ADA_UNIT_LAMA=0
 
+ARG_PASSWORD="${1:-}"
 gagal() { echo "[GAGAL] $*" >&2; exit 1; }
 info()  { echo "[INFO] $*"; }
 cleanup() {
@@ -86,6 +92,26 @@ case "${ID:-}-${VERSION_ID:-}" in
     *) gagal "OS ${ID:-?} ${VERSION_ID:-?} belum didukung. Pakai Ubuntu 20.04/22.04 atau Debian 12." ;;
 esac
 
+# Anti dobel: dua install-panel bersamaan saling menimpa staging/
+# swap/env/password (sukses palsu, panel hilang). Lock dipegang
+# sampai script selesai. Sekalian tolak bila installer BAHAN masih
+# jalan (flock dipegang setup.sh walau panel/state sudah restart).
+LOCK_DIAMBIL=0
+ambil_lock() {
+    [ "$LOCK_DIAMBIL" = "1" ] && return 0
+    command -v flock >/dev/null 2>&1 || return 0
+    LOCK_FILE="${RZ_PANEL_INSTALL_LOCK:-/var/lock/roodyzain-panel-install-panel.lock}"
+    mkdir -p "$(dirname "$LOCK_FILE")" 2>/dev/null || true
+    exec 9>"$LOCK_FILE" || gagal "Tidak bisa membuka lock $LOCK_FILE."
+    flock -n 9 || gagal "install-panel lain sedang berjalan. Tunggu selesai dulu, jangan jalankan dobel."
+    LOCK_DIAMBIL=1
+    BAHAN_LOCK="${RZ_INSTALL_LOCK:-/var/lock/roodyzain-panel-install.lock}"
+    if [ -e "$BAHAN_LOCK" ] && ! flock -n "$BAHAN_LOCK" true; then
+        gagal "Instalasi bahan sedang berjalan — update/restart panel ditolak sampai instalasi selesai."
+    fi
+}
+ambil_lock
+
 # Disk: minimal 2 GB bebas di /, /tmp, /var (filesystem sama sekali
 # hitung), dicek sebelum apa pun diubah.
 SEEN_DEV=""
@@ -103,15 +129,46 @@ done
 BIND="$(env_get RZ_PANEL_BIND "$ENV_FILE")"; BIND="${BIND:-0.0.0.0}"
 PORT="$(env_get RZ_PANEL_PORT "$ENV_FILE")"; PORT="${PORT:-3000}"
 case "$PORT" in ''|*[!0-9]*) gagal "RZ_PANEL_PORT di panel.env tidak valid: $PORT" ;; esac
+PORT=$((10#$PORT))
 if [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
     gagal "RZ_PANEL_PORT di panel.env di luar jangkauan: $PORT"
 fi
+case "$BIND" in
+    '::') gagal "RZ_PANEL_BIND=:: (IPv6) belum didukung panel. Ubah panel.env jadi RZ_PANEL_BIND=0.0.0.0 atau 127.0.0.1, lalu ulangi. Belum ada yang diubah." ;;
+    0.0.0.0|127.0.0.1|localhost) ;;
+    *[!0-9.]*) gagal "RZ_PANEL_BIND di panel.env tidak valid: $BIND (pakai 0.0.0.0, 127.0.0.1, atau IP VPS ini). Belum ada yang diubah." ;;
+    *)
+        # IPv4 literal: 4 oktet 0-255.
+        _ifs="$IFS"; IFS=.; set -- $BIND; IFS="$_ifs"
+        if [ "$#" -ne 4 ]; then
+            gagal "RZ_PANEL_BIND di panel.env tidak valid: $BIND. Belum ada yang diubah."
+        fi
+        for _o in "$@"; do
+            case "$_o" in ''|*[!0-9]*) gagal "RZ_PANEL_BIND di panel.env tidak valid: $BIND. Belum ada yang diubah." ;; esac
+            [ "$((10#$_o))" -le 255 ] || gagal "RZ_PANEL_BIND di panel.env tidak valid: $BIND. Belum ada yang diubah."
+        done
+        ;;
+esac
 DATA_EFEKTIF="$(env_get RZ_PANEL_DATA "$ENV_FILE")"
 DATA_EFEKTIF="${DATA_EFEKTIF:-$DATA_DIR}"
 case "$BIND" in
-    0.0.0.0|'::'|'') HEALTH_HOST="127.0.0.1" ;;
+    0.0.0.0|'') HEALTH_HOST="127.0.0.1" ;;
     *) HEALTH_HOST="$BIND" ;;
 esac
+
+# Tipe path dicek sebelum mutasi: APP_DIR berupa file / ENV_FILE
+# berupa direktori membuat mv/cp berperilaku aneh (file masuk ke
+# dalam direktori) dan panel gagal dengan pesan membingungkan.
+[ ! -e "$APP_DIR" ] || [ -d "$APP_DIR" ] \
+    || gagal "$APP_DIR ada tapi bukan direktori. Pindahkan dulu, lalu ulangi. Belum ada yang diubah."
+[ ! -e "$ENV_DIR" ] || [ -d "$ENV_DIR" ] \
+    || gagal "$ENV_DIR ada tapi bukan direktori. Pindahkan dulu, lalu ulangi. Belum ada yang diubah."
+[ ! -e "$ENV_FILE" ] || [ -f "$ENV_FILE" ] \
+    || gagal "$ENV_FILE ada tapi bukan file. Pindahkan dulu, lalu ulangi. Belum ada yang diubah."
+[ ! -e "$DATA_EFEKTIF" ] || [ -d "$DATA_EFEKTIF" ] \
+    || gagal "$DATA_EFEKTIF (RZ_PANEL_DATA) ada tapi bukan direktori. Perbaiki panel.env, lalu ulangi. Belum ada yang diubah."
+[ ! -e "$UNIT_FILE" ] || [ -f "$UNIT_FILE" ] \
+    || gagal "$UNIT_FILE ada tapi bukan file. Pindahkan dulu, lalu ulangi. Belum ada yang diubah."
 
 # Tolak update/restart panel selama instalasi bahan berjalan.
 STATE_FILE="${DATA_EFEKTIF}/installer-state.json"
@@ -141,14 +198,19 @@ cek_port() {
         return 0
     fi
     if command -v python3 >/dev/null 2>&1; then
-        if ! RZ_BIND="$BIND" RZ_PORT="$PORT" python3 -c '
-import os, socket, sys
+        _bind_rc=0
+        RZ_BIND="$BIND" RZ_PORT="$PORT" python3 -c '
+import errno, os, socket, sys
 s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 try:
     s.bind((os.environ["RZ_BIND"], int(os.environ["RZ_PORT"])))
-except OSError:
-    sys.exit(1)
-s.close()' 2>/dev/null; then
+except OSError as e:
+    sys.exit(2 if e.errno == errno.EADDRNOTAVAIL else 1)
+s.close()' 2>/dev/null || _bind_rc=$?
+        if [ "$_bind_rc" = "2" ]; then
+            gagal "RZ_PANEL_BIND=${BIND} bukan IP di VPS ini (panel.env lama dari VPS lain?). Ubah jadi 0.0.0.0 atau 127.0.0.1, lalu ulangi. Belum ada yang diubah."
+        elif [ "$_bind_rc" != "0" ]; then
             gagal "Port ${PORT} sudah dipakai aplikasi lain di VPS ini. Matikan aplikasi itu dulu (cek: ss -tlnp | grep ${PORT}), lalu ulangi. Belum ada yang diubah."
         fi
     elif (exec 3<>"/dev/tcp/${HEALTH_HOST}/${PORT}") 2>/dev/null; then
@@ -160,26 +222,33 @@ s.close()' 2>/dev/null; then
 cek_port
 
 # Paket wajib panel saja (timeout anti-macet, non-interaktif).
-if ! command -v python3 >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
-    info "Memasang python3 + curl..."
+if ! command -v python3 >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1 \
+    || ! command -v flock >/dev/null 2>&1 \
+    || [ ! -f /etc/ssl/certs/ca-certificates.crt ]; then
+    info "Memasang python3 + curl + ca-certificates..."
     timeout 600 apt-get -o DPkg::Lock::Timeout=300 update -qq \
         || timeout 600 apt-get -o DPkg::Lock::Timeout=300 update -qq \
         || gagal "apt-get update gagal. Periksa jaringan/mirror, lalu ulangi."
     timeout 600 apt-get -o DPkg::Lock::Timeout=300 install -y -qq \
-        python3 curl ca-certificates \
+        python3 curl ca-certificates util-linux \
         || gagal "apt-get install python3/curl gagal. Periksa jaringan/mirror, lalu ulangi."
 fi
 command -v python3 >/dev/null 2>&1 || gagal "python3 tidak tersedia."
 command -v curl >/dev/null 2>&1 || gagal "curl tidak tersedia."
+ambil_lock
 # Ulangi cek port dengan bind-test python sebelum mutasi aplikasi.
 cek_port
 
 # Password panel: selalu ditanyakan, walau panel lama sudah ada.
-PASSWORD_BARU="${1:-}"
+PASSWORD_BARU="$ARG_PASSWORD"
+# Password lama hanya dianggap ada bila hash efektif (baris
+# terakhir, sama systemd) formatnya pbkdf2 valid. Hash kosong/
+# rusak dipertahankan = healthz ok tapi login mustahil (terkunci).
+HASH_LAMA="$(env_get RZ_PANEL_PASSWORD_HASH "$ENV_FILE")"
 ADA_LAMA=0
-if [ -f "$ENV_FILE" ] && grep -q '^RZ_PANEL_PASSWORD_HASH=' "$ENV_FILE"; then
-    ADA_LAMA=1
-fi
+case "$HASH_LAMA" in
+    pbkdf2\$[0-9]*\$[0-9a-fA-F]*\$[0-9a-fA-F]*) ADA_LAMA=1 ;;
+esac
 if [ -z "$PASSWORD_BARU" ] && [ -t 0 ]; then
     echo ""
     if [ "$ADA_LAMA" = "1" ]; then
@@ -195,6 +264,8 @@ else
     if [ -z "$PASSWORD_BARU" ]; then
         # 16 hex (64 bit) — dulu 6 hex terlalu pendek ditebak.
         PASSWORD_BARU="zain$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+        [ "${#PASSWORD_BARU}" -eq 20 ] \
+            || gagal "Gagal membuat password otomatis. Ulangi install."
     fi
     HASH_BARU="$(RZ_PW="$PASSWORD_BARU" python3 -c '
 import hashlib, os, secrets
@@ -205,43 +276,45 @@ print("pbkdf2$200000$%s$%s" % (salt.hex(), h.hex()))
 fi
 
 # Kandidat env disiapkan di file sementara (belum menyentuh env
-# lama): hash diganti per baris bila ada, bind/port/data efektif
-# dipertahankan/dilengkapi.
+# lama). Baris kunci panel ditulis ulang KANONIK satu baris dengan
+# nilai efektif (terakhir menang, sama systemd): dulu duplikat
+# bind/port/data/hash yang dipertahankan baris PERTAMA padahal yang
+# efektif baris terakhir — banner/healthz memakai nilai lain dari
+# yang benar-benar dipakai panel (bootstrap terbuka diam-diam,
+# password lama berubah, healthz gagal rollback). Baris asing
+# dipertahankan; RZ_PANEL_DRY_RUN/MOCK/PASSWORD polos dibuang
+# (dry-run tertinggal = Start Installation sukses palsu).
 ENV_CANDIDATE="$(mktemp /tmp/.panel.env.candidate.XXXXXX)"
 chmod 600 "$ENV_CANDIDATE"
 RZ_ENV_LAMA="$ENV_FILE" RZ_ENV_BARU="$ENV_CANDIDATE" \
-RZ_HASH="$HASH_BARU" RZ_BIND="$BIND" RZ_PORT="$PORT" \
+RZ_HASH="$HASH_BARU" RZ_HASH_LAMA="$HASH_LAMA" \
+RZ_BIND="$BIND" RZ_PORT="$PORT" \
 RZ_DATA="$DATA_EFEKTIF" python3 - <<'PYEOF'
 import os, secrets
 lama, baru = os.environ["RZ_ENV_LAMA"], os.environ["RZ_ENV_BARU"]
 lines = []
 if os.path.isfile(lama):
     lines = open(lama, encoding="utf-8", errors="replace").read().splitlines()
-out, seen = [], set()
+KANONIK = {"RZ_PANEL_BIND", "RZ_PANEL_PORT", "RZ_PANEL_DATA",
+           "RZ_PANEL_PASSWORD_HASH", "RZ_PANEL_SECRET"}
+BUANG = {"RZ_PANEL_DRY_RUN", "RZ_PANEL_MOCK", "RZ_PANEL_PASSWORD"}
+out, secret_lama = [], ""
 for ln in lines:
     key = ln.split("=", 1)[0].strip() if "=" in ln else ""
-    if key == "RZ_PANEL_PASSWORD_HASH" and os.environ["RZ_HASH"]:
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append("RZ_PANEL_PASSWORD_HASH=" + os.environ["RZ_HASH"])
-    elif key in ("RZ_PANEL_BIND", "RZ_PANEL_PORT", "RZ_PANEL_DATA",
-                 "RZ_PANEL_PASSWORD_HASH", "RZ_PANEL_SECRET"):
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append(ln)
-    else:
-        out.append(ln)
-if "RZ_PANEL_PASSWORD_HASH" not in seen and os.environ["RZ_HASH"]:
-    out.append("RZ_PANEL_PASSWORD_HASH=" + os.environ["RZ_HASH"])
-if "RZ_PANEL_SECRET" not in seen:
-    out.append("RZ_PANEL_SECRET=" + secrets.token_hex(32))
-for key, val in (("RZ_PANEL_BIND", os.environ["RZ_BIND"]),
-                 ("RZ_PANEL_PORT", os.environ["RZ_PORT"]),
-                 ("RZ_PANEL_DATA", os.environ["RZ_DATA"])):
-    if key not in seen:
-        out.append("%s=%s" % (key, val))
+    if key == "RZ_PANEL_SECRET":
+        v = ln.split("=", 1)[1].strip().strip("\"'")
+        if v:
+            secret_lama = v  # terakhir menang
+        continue
+    if key in KANONIK or key in BUANG:
+        continue
+    out.append(ln)
+hash_final = os.environ["RZ_HASH"] or os.environ["RZ_HASH_LAMA"]
+out.append("RZ_PANEL_PASSWORD_HASH=" + hash_final)
+out.append("RZ_PANEL_SECRET=" + (secret_lama or secrets.token_hex(32)))
+out.append("RZ_PANEL_BIND=" + os.environ["RZ_BIND"])
+out.append("RZ_PANEL_PORT=" + os.environ["RZ_PORT"])
+out.append("RZ_PANEL_DATA=" + os.environ["RZ_DATA"])
 with open(baru, "w", encoding="utf-8") as f:
     f.write("\n".join(out) + "\n")
 PYEOF
@@ -251,8 +324,22 @@ PYEOF
 APP_PARENT="$(dirname "$APP_DIR")"
 mkdir -p "$APP_PARENT"
 STAGE="$(mktemp -d "${APP_PARENT}/.roodyzain-panel-stage.XXXXXX")"
+# File lokal hanya bila LENGKAP semua (campuran lokal basi + unduhan
+# baru = versi campur) dan script tidak langsung di /tmp (jalur
+# perintah satu baris: file panel basi tertinggal di /tmp tidak
+# boleh terpasang diam-diam menggantikan unduhan segar).
+PAKAI_LOKAL=0
+if [ "${RZ_PANEL_LOCAL:-}" = "1" ] || [ "$SCRIPT_DIR" != "/tmp" ]; then
+    PAKAI_LOKAL=1
+    for f in panel.py rzstate.py apply-panel-routing.py install-panel.sh roodyzain-panel.service VERSION; do
+        [ -f "${SCRIPT_DIR}/${f}" ] || PAKAI_LOKAL=0
+    done
+fi
+if [ "$PAKAI_LOKAL" = "1" ]; then
+    info "Memakai file panel lokal dari ${SCRIPT_DIR}."
+fi
 for f in panel.py rzstate.py apply-panel-routing.py install-panel.sh roodyzain-panel.service VERSION; do
-    if [ -f "${SCRIPT_DIR}/${f}" ]; then
+    if [ "$PAKAI_LOKAL" = "1" ]; then
         cp "${SCRIPT_DIR}/${f}" "${STAGE}/${f}"
     else
         curl -fsSL --retry 3 --retry-delay 2 --max-time 60 \
@@ -261,6 +348,20 @@ for f in panel.py rzstate.py apply-panel-routing.py install-panel.sh roodyzain-p
         mv "${STAGE}/${f}.tmp" "${STAGE}/${f}"
     fi
 done
+# Unit mengikuti APP_DIR/ENV_DIR efektif (unit bawaan menunjuk path
+# default; override tanpa penyesuaian = service menunjuk folder
+# yang tidak ada, healthz gagal).
+if [ "$APP_DIR" != "/opt/roodyzain-panel" ] || [ "$ENV_DIR" != "/etc/roodyzain-panel" ]; then
+    RZ_APP_DIR="$APP_DIR" RZ_ENV_DIR="$ENV_DIR" \
+    RZ_UNIT="${STAGE}/roodyzain-panel.service" python3 - <<'PYEOF'
+import os
+path = os.environ["RZ_UNIT"]
+teks = open(path, encoding="utf-8").read()
+teks = teks.replace("/opt/roodyzain-panel", os.environ["RZ_APP_DIR"])
+teks = teks.replace("/etc/roodyzain-panel", os.environ["RZ_ENV_DIR"])
+open(path, "w", encoding="utf-8").write(teks)
+PYEOF
+fi
 python3 -m py_compile "${STAGE}/panel.py" "${STAGE}/rzstate.py" \
     "${STAGE}/apply-panel-routing.py" \
     || gagal "File panel baru tidak valid. Panel lama tidak disentuh."
@@ -363,7 +464,10 @@ for _ in $(seq 1 15); do
     sleep 2
 done
 [ "$OK" = "1" ] || rollback "Panel baru tidak menjawab healthz ok v${VERSI_BARU}. Cek: journalctl -u roodyzain-panel -n 50"
-[ -n "$OLD_DIR" ] && rm -rf "$OLD_DIR"
+if [ -n "$OLD_DIR" ]; then
+    rm -rf "$OLD_DIR" \
+        || info "Panel baru jalan, tapi folder panel lama ${OLD_DIR} gagal dihapus (hapus manual)."
+fi
 info "Panel v${VERSI_BARU} terpasang, healthz ok."
 
 # Banner URL sesuai bind/port efektif.
@@ -382,7 +486,8 @@ case "$BIND" in
         echo "  Bootstrap sudah tertutup (bind ${BIND}:${PORT})."
         ;;
     0.0.0.0|'::')
-        IP_VPS="$(curl -fsS --max-time 10 https://ipinfo.io/ip 2>/dev/null || hostname -I | awk '{print $1}')"
+        IP_VPS="$(curl -fsS --max-time 10 https://ipinfo.io/ip 2>/dev/null || hostname -I 2>/dev/null | awk '{print $1}')"
+        IP_VPS="${IP_VPS:-<IP-VPS>}"
         echo "  Buka   : http://${IP_VPS}:${PORT}/panel/"
         echo ""
         echo "  PERINGATAN port ${PORT}: bila halaman tidak terbuka, port"

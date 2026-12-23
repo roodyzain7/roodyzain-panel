@@ -7,6 +7,9 @@ Idempoten dan jujur (audit panel):
   dicek; reload gagal = gagal, bukan sukses diam-diam.
 - Healthz panel diverifikasi SEBELUM bind bootstrap ditutup; healthz
   gagal = bind tidak disentuh (panel tetap bisa diakses IP:port).
+- Jalur HTTPS domain (HAProxy->Nginx->/panel/healthz) juga
+  diverifikasi sebelum bootstrap ditutup: healthz lokal lolos tapi
+  https://domain/panel/ 404 = sukses palsu + admin terkunci di luar.
 - Env panel dibaca/ditulis per baris (bind/port efektif dari
   panel.env, bukan substring), duplikat baris bind dibersihkan.
 
@@ -139,6 +142,74 @@ def healthz_ok(port):
         return body == "ok" or body.startswith("ok ")
     except Exception:
         return False
+
+
+def https_healthz_ok():
+    """Panel menjawab lewat https://<domain>/panel/healthz (jalur
+    yang benar-benar dipakai admin sesudah bootstrap ditutup).
+
+    Domain dari /etc/xray/domain; dicoba resolve ke 127.0.0.1, IP
+    server (/etc/xray/server-ip), lalu DNS biasa — salah satu lolos
+    cukup (bind HAProxy bisa *:443 atau IP publik saja). Tanpa file
+    domain (panel lama/manual) cek dilewati. RZ_PANEL_HTTPS_HEALTHZ_URL
+    untuk tes mock; RZ_PANEL_SKIP_HTTPS_CHECK=1 jalan keluar manual
+    bila VPS NAT membuat cek dari dalam selalu gagal padahal dari
+    HP jalan."""
+    if os.environ.get("RZ_PANEL_SKIP_HTTPS_CHECK") == "1":
+        print("Cek HTTPS dilewati (RZ_PANEL_SKIP_HTTPS_CHECK=1).")
+        return True
+    url_env = os.environ.get("RZ_PANEL_HTTPS_HEALTHZ_URL")
+    if url_env:
+        try:
+            req = urllib.request.Request(
+                url_env, headers={"User-Agent": "rz-routing"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                body = r.read(200).decode("utf-8", "replace").strip()
+            return body == "ok" or body.startswith("ok ")
+        except Exception:
+            return False
+    domain_file = os.environ.get("RZ_XRAY_DOMAIN_FILE",
+                                 "/etc/xray/domain")
+    try:
+        domain = open(domain_file).read().strip().lower()
+    except OSError:
+        return True
+    if not re.match(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?"
+                    r"(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$", domain):
+        return True
+    if not shutil.which("curl"):
+        print("curl tidak ada, cek HTTPS domain dilewati.")
+        return True
+    target = ["127.0.0.1"]
+    try:
+        ip = open(os.environ.get("RZ_XRAY_SERVER_IP_FILE",
+                                 "/etc/xray/server-ip")).read().strip()
+        if re.match(r"^[0-9]+(\.[0-9]+){3}$", ip) and ip not in target:
+            target.append(ip)
+    except OSError:
+        pass
+    for ip in target + [None]:
+        # Tanpa -k: sertifikat domain ikut terverifikasi.
+        args = ["curl", "-fsS", "--max-time", "10"]
+        if ip:
+            args += ["--resolve", "%s:443:%s" % (domain, ip)]
+        args.append("https://%s/panel/healthz" % domain)
+        try:
+            r = run_pg(args, timeout=15)
+            body = r.stdout.strip()
+            if r.returncode == 0 and (body == "ok" or
+                                      body.startswith("ok ")):
+                print("HTTPS https://%s/panel/ menjawab healthz (%s)."
+                      % (domain, body))
+                return True
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    print("HTTPS https://%s/panel/healthz TIDAK menjawab lewat "
+          "HAProxy/Nginx — bind bootstrap TIDAK ditutup. Perbaiki "
+          "routing/sertifikat, atau bila dari HP sebenarnya jalan "
+          "(NAT) jalankan ulang dengan RZ_PANEL_SKIP_HTTPS_CHECK=1."
+          % domain)
+    return False
 
 
 def reload_service(name):
@@ -308,6 +379,8 @@ def main(argv=None):
     if not healthz_ok(port):
         print("Healthz panel 127.0.0.1:%d tidak menjawab — bind "
               "bootstrap TIDAK ditutup." % port)
+        return 1
+    if not https_healthz_ok():
         return 1
     if os.path.isfile(ENV_FILE):
         if set_env_bind(ENV_FILE, "127.0.0.1"):

@@ -369,26 +369,118 @@ class RzState:
             return text
         self._locked_config_edit(fn)
 
+    def _sync_ssh_account(self, a):
+        """Pastikan user sistem SSH akun DB ada. Return True bila
+        baru dibuat ulang. User sistem bawaan (uid<1000/root) tidak
+        pernah disentuh — DB restore berisi nama itu = gagal jujur,
+        bukan chage/password akun sistem."""
+        if self.mock:
+            return False
+        import pwd
+        try:
+            pw = pwd.getpwnam(a["user"])
+        except KeyError:
+            pw = None
+        if pw is not None:
+            if pw.pw_uid < 1000:
+                raise StateError(
+                    "nama bentrok user sistem (uid %d), tidak disentuh"
+                    % pw.pw_uid)
+            # Sudah ada: samakan tanggal expired saja, password yang
+            # mungkin sudah diganti pemilik tidak ditimpa DB lama.
+            r = run_pg(["chage", "-E", a["exp"], a["user"]], timeout=15)
+            if r.returncode != 0:
+                raise StateError("chage gagal (rc=%d)" % r.returncode)
+            return False
+        if not (1 <= len(a["id"]) <= 32):
+            raise StateError("password SSH di DB tidak valid")
+        self._ssh_create_system(a["user"], a["id"], a["exp"])
+        return True
+
+    def _sync_hy2_account(self, a):
+        """Pastikan akun Hysteria2 DB ada di auth.userpass config.
+        Return True bila baru disisipkan/diperbaiki. Config hilang
+        = gagal (dulu akun hy2 hilang diam-diam sesudah reinstall,
+        panel tetap bilang sukses)."""
+        cfg = self._hy2_config()
+        if not os.path.isfile(cfg):
+            raise StateError("config Hysteria2 tidak ditemukan: %s" % cfg)
+        try:
+            import yaml
+        except ImportError:
+            raise StateError("PyYAML tidak tersedia (python3-yaml).")
+        with open(cfg) as f:
+            data = yaml.safe_load(f) or {}
+        auth = data.get("auth") if isinstance(data, dict) else None
+        up = auth.get("userpass") if isinstance(auth, dict) else None
+        if isinstance(up, dict) and str(up.get(a["user"], "")) == a["id"]:
+            return False
+        self._hy2_cfg("add", a["user"], a["id"])
+        return True
+
+    def _hy2_restart_verified(self):
+        if self.mock:
+            return True
+        try:
+            r = run_pg(["systemctl", "restart", "hysteria2"], timeout=30)
+            if r.returncode != 0:
+                return False
+            for _ in range(5):
+                r = run_pg(["systemctl", "is-active", "hysteria2"],
+                           timeout=5)
+                if r.stdout.strip() == "active":
+                    return True
+                import time as _t
+                _t.sleep(1)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return False
+
     def sync_accounts_to_config(self):
-        """Sisip ulang akun DB yang hilang dari config (config tertimpa
-        template saat Start Installation ulang, DB akun tetap ada).
+        """Sisip ulang akun DB yang hilang sesudah Start Installation
+        ulang / restore (config Xray tertimpa template, user sistem
+        SSH terhapus, userpass Hysteria2 tertimpa).
 
         Cek PER INBOUND (id di inbound lain tidak menutupi inbound
         yang kosong), satu akun gagal tidak menghentikan sisanya,
-        dan xray diverifikasi active sesudah restart. Return laporan
-        {synced, ok, failed:[...], xray_active, complete} — complete
-        False = BELUM LENGKAP, jangan diklaim sukses penuh."""
-        report = {"synced": 0, "ok": 0, "failed": [],
-                  "xray_active": False, "complete": False}
+        xray (dan hysteria2 bila ada akunnya) diverifikasi active.
+        Akun expired TIDAK dihidupkan lagi. Return laporan
+        {synced, ok, skipped_expired, failed, xray_active, complete}
+        — complete False = BELUM LENGKAP, jangan diklaim sukses."""
+        report = {"synced": 0, "ok": 0, "skipped_expired": 0,
+                  "failed": [], "xray_active": False, "complete": False}
         try:
             cfg = self._config_text()
         except Exception as e:
             report["failed"].append("config: %s" % e)
             return report
+        today = date.today()
+        ada_hy2 = False
         for a in self.accounts():
-            if a["proto"] not in XRAY_PROTOS:
-                continue
             try:
+                try:
+                    exp = date.fromisoformat(a["exp"])
+                except ValueError:
+                    raise StateError("tanggal exp tidak valid: %s"
+                                     % a["exp"])
+                if exp < today:
+                    report["skipped_expired"] += 1
+                    continue
+                if a["proto"] == "ssh":
+                    if self._sync_ssh_account(a):
+                        report["synced"] += 1
+                    else:
+                        report["ok"] += 1
+                    continue
+                if a["proto"] == "hysteria2":
+                    ada_hy2 = True
+                    if self._sync_hy2_account(a):
+                        report["synced"] += 1
+                    else:
+                        report["ok"] += 1
+                    continue
+                if a["proto"] not in XRAY_PROTOS:
+                    continue
                 cfg = self._config_text()
                 tags = self.proto_tags(cfg, a["proto"])
                 if not tags:
@@ -415,6 +507,9 @@ class RzState:
         report["xray_active"] = self.xray_restart()
         if not report["xray_active"]:
             report["failed"].append("xray tidak active sesudah restart")
+        if ada_hy2 and not self._hy2_restart_verified():
+            report["failed"].append(
+                "hysteria2 tidak active sesudah restart")
         report["complete"] = not report["failed"]
         return report
 
