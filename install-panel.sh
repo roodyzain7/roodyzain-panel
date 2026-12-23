@@ -29,6 +29,17 @@ gagal() { echo "[GAGAL] $*" >&2; exit 1; }
 info()  { echo "[INFO] $*"; }
 
 [ "$(id -u)" -eq 0 ] || gagal "Jalankan sebagai root."
+# Panel + bahan jalan sebagai service systemd. Di VPS container tanpa
+# systemd (OpenVZ/LXC lama) instalasi dulu jalan jauh lalu gagal di
+# systemctl — tolak jelas di awal.
+if [ ! -d /run/systemd/system ] || ! command -v systemctl >/dev/null 2>&1; then
+    gagal "systemd tidak jalan di VPS ini (container tanpa systemd?). ROODYZAIN butuh VPS KVM dengan systemd."
+fi
+# Disk penuh baru ketahuan gagal di tengah apt — cek di awal.
+BEBAS_KB="$(df -Pk / 2>/dev/null | awk 'NR==2 {print $4}')"
+if [ -n "${BEBAS_KB:-}" ] && [ "$BEBAS_KB" -lt 1572864 ]; then
+    gagal "Disk bebas tinggal $((BEBAS_KB / 1024)) MB — butuh minimal ±1,5 GB. Kosongkan disk dulu."
+fi
 # Arsitektur dicek paling awal: binary bahan (Xray/SlowDNS) x86-64,
 # di ARM panel jangan terpasang dulu baru bahan menolak belakangan.
 case "$(uname -m)" in
@@ -44,11 +55,18 @@ case "${ID:-}-${VERSION_ID:-}" in
 esac
 
 # Paket wajib panel saja (timeout anti-macet, non-interaktif).
+# DPkg::Lock::Timeout: VPS fresh sering apt-nya sedang dipegang
+# cloud-init/unattended-upgrades — tunggu lock lepas (maks 300 dtk)
+# daripada langsung gagal "Could not get lock". Update dicoba 2x
+# (mirror hiccup sesaat).
 if ! command -v python3 >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
     info "Memasang python3 + curl..."
-    timeout 600 apt-get update -qq || gagal "apt-get update gagal."
-    timeout 600 apt-get install -y -qq python3 curl ca-certificates \
-        || gagal "apt-get install python3/curl gagal."
+    timeout 600 apt-get -o DPkg::Lock::Timeout=300 update -qq \
+        || timeout 600 apt-get -o DPkg::Lock::Timeout=300 update -qq \
+        || gagal "apt-get update gagal. Periksa jaringan/mirror, lalu ulangi."
+    timeout 600 apt-get -o DPkg::Lock::Timeout=300 install -y -qq \
+        python3 curl ca-certificates \
+        || gagal "apt-get install python3/curl gagal. Periksa jaringan/mirror, lalu ulangi."
 fi
 command -v python3 >/dev/null 2>&1 || gagal "python3 tidak tersedia."
 
@@ -61,8 +79,9 @@ for f in panel.py rzstate.py apply-panel-routing.py roodyzain-panel.service VERS
     if [ -f "${SCRIPT_DIR}/${f}" ]; then
         cp "${SCRIPT_DIR}/${f}" "${APP_DIR}/${f}"
     else
-        curl -fsSL --max-time 60 "${REPO_RAW}/${f}" -o "${APP_DIR}/${f}.tmp" \
-            || gagal "Gagal mengunduh ${f} dari repo."
+        curl -fsSL --retry 3 --retry-delay 2 --max-time 60 \
+            "${REPO_RAW}/${f}" -o "${APP_DIR}/${f}.tmp" \
+            || gagal "Gagal mengunduh ${f} dari repo. Periksa jaringan ke GitHub, lalu ulangi."
         mv "${APP_DIR}/${f}.tmp" "${APP_DIR}/${f}"
     fi
 done
@@ -124,10 +143,26 @@ grep -q '^RZ_PANEL_BIND=' "$ENV_FILE" || echo "RZ_PANEL_BIND=0.0.0.0" >> "$ENV_F
 grep -q '^RZ_PANEL_PORT=' "$ENV_FILE" || echo "RZ_PANEL_PORT=3000" >> "$ENV_FILE"
 grep -q '^RZ_PANEL_DATA=' "$ENV_FILE" || echo "RZ_PANEL_DATA=${DATA_DIR}" >> "$ENV_FILE"
 
+# Port 3000 dipakai aplikasi lain (bukan panel kita yang sedang
+# jalan) = panel tidak akan bangun. Cek di awal dengan pesan jelas,
+# bukan gagal healthz membingungkan di akhir.
+if ! curl -fsS --max-time 3 http://127.0.0.1:3000/panel/healthz >/dev/null 2>&1; then
+    if ! python3 -c 'import socket,sys
+s=socket.socket()
+try:
+    s.bind(("0.0.0.0",3000))
+except OSError:
+    sys.exit(1)
+s.close()' 2>/dev/null; then
+        gagal "Port 3000 sudah dipakai aplikasi lain di VPS ini. Matikan aplikasi itu dulu (cek: ss -tlnp | grep 3000), lalu ulangi."
+    fi
+fi
+
 cp "${APP_DIR}/roodyzain-panel.service" /etc/systemd/system/roodyzain-panel.service
 systemctl daemon-reload
 systemctl enable roodyzain-panel >/dev/null 2>&1 || true
-systemctl restart roodyzain-panel
+systemctl restart roodyzain-panel \
+    || gagal "Service panel gagal restart. Cek: journalctl -u roodyzain-panel -n 50"
 
 # Verifikasi panel benar-benar bangun (HTTP 200), bukan asal selesai.
 OK=0

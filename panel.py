@@ -18,6 +18,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import tarfile
 import threading
@@ -29,7 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from rzstate import RzState, StateError, DOMAIN_RE, PROTOS
 
-VERSION = "1.3.6"
+VERSION = "1.3.7"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("RZ_PANEL_DATA", "/var/lib/roodyzain-panel")
 STATE = RzState()
@@ -401,6 +402,123 @@ def pastikan_udpgw():
     return "UDPGW aktif port: %s" % (", ".join(aktif) or "tidak ada")
 
 
+def _ip_publik():
+    for url in ("https://ipinfo.io/ip", "https://ifconfig.me/ip",
+                "https://icanhazip.com"):
+        try:
+            req = urllib.request.Request(url,
+                                         headers={"User-Agent": "rz-panel"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                ip = r.read().decode().strip()
+            socket.inet_aton(ip)
+            return ip
+        except Exception:
+            continue
+    return ""
+
+
+def _record_domain(domain):
+    """(set IP A, ada AAAA) dari DNS publik (DoH) + resolver lokal.
+
+    Dua sumber: resolver VPS bisa basi/split, DoH melihat yang dilihat
+    Let's Encrypt. Salah satu menemukan record = record dianggap ada.
+    """
+    ips, ada_aaaa = set(), False
+    for tipe in ("A", "AAAA"):
+        try:
+            req = urllib.request.Request(
+                "https://cloudflare-dns.com/dns-query?name=%s&type=%s"
+                % (urllib.parse.quote(domain), tipe),
+                headers={"accept": "application/dns-json",
+                         "User-Agent": "rz-panel"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                data = json.loads(r.read().decode())
+            for ans in data.get("Answer") or []:
+                if tipe == "A" and ans.get("type") == 1:
+                    ips.add(str(ans.get("data", "")).strip())
+                if tipe == "AAAA" and ans.get("type") == 28:
+                    ada_aaaa = True
+        except Exception:
+            pass
+    try:
+        for info in socket.getaddrinfo(domain, 80, socket.AF_INET,
+                                       socket.SOCK_STREAM):
+            ips.add(info[4][0])
+    except OSError:
+        pass
+    return {i for i in ips if i}, ada_aaaa
+
+
+def cek_siap_install(domain, log, ip_publik=None, record=None,
+                     bebas_disk=None):
+    """Cek awal sebelum instalasi panjang (audit fresh 23 Des 2026).
+
+    Dulu domain belum ada record A-nya baru ketahuan gagal sertifikat
+    sesudah apt belasan menit. Sekarang: tidak ada record A sama
+    sekali / disk penuh = berhenti di awal, belum ada yang diubah.
+    Record A mengarah IP lain hanya diperingatkan (IP keluar VPS bisa
+    beda dari IP masuk, mis. NAT/multi-IP) — sertifikat yang membuktikan.
+    Parameter ip_publik/record/bebas_disk untuk tes mock.
+    """
+    if bebas_disk is None:
+        bebas_disk = shutil.disk_usage("/").free
+    log("Disk bebas: %.1f GB" % (bebas_disk / 1e9))
+    if bebas_disk < 1_500_000_000:
+        raise StateError(
+            "Disk bebas tinggal %.1f GB — instalasi butuh minimal "
+            "±1,5 GB (paket + Xray + build UDPGW). Kosongkan disk "
+            "dulu, lalu ulangi. Belum ada yang diubah."
+            % (bebas_disk / 1e9))
+    ip = _ip_publik() if ip_publik is None else ip_publik
+    ips, ada_aaaa = _record_domain(domain) if record is None else record
+    if not ips:
+        raise StateError(
+            "Domain %s belum punya record A yang terbaca (DNS publik "
+            "+ resolver VPS sama-sama kosong) — sertifikat pasti "
+            "gagal. Buat record A %s ke IP VPS ini, tunggu propagasi, "
+            "lalu ulangi. Belum ada yang diubah." % (domain, domain))
+    if ip and ip in ips:
+        log("Domain %s mengarah ke IP VPS ini (%s). ✅" % (domain, ip))
+    elif ip:
+        log("[PERHATIAN] Domain %s mengarah ke %s, IP publik VPS ini "
+            "terbaca %s. Bila IP masuk VPS memang beda (NAT/multi-IP) "
+            "instalasi bisa tetap jalan; bila tidak, perbaiki record A "
+            "dulu — sertifikat akan gagal di tengah instalasi."
+            % (domain, ", ".join(sorted(ips)), ip))
+    else:
+        log("[PERHATIAN] IP publik VPS tidak terbaca; domain %s "
+            "mengarah ke %s." % (domain, ", ".join(sorted(ips))))
+    if ada_aaaa:
+        log("[PERHATIAN] Domain %s punya record AAAA (IPv6). Pastikan "
+            "IPv6-nya benar-benar menunjuk VPS ini, atau hapus record "
+            "AAAA-nya — validasi sertifikat bisa nyasar ke IPv6."
+            % domain)
+
+
+def _unduh_dengan_retry(url, dest, log, percobaan=3):
+    """Unduh file, coba ulang bila jaringan/GitHub hiccup sesaat —
+    dulu sekali gagal = instalasi gagal sebelum apa pun terpasang."""
+    galat = None
+    for i in range(1, percobaan + 1):
+        try:
+            req = urllib.request.Request(
+                url, headers={"User-Agent": "rz-panel"})
+            with urllib.request.urlopen(req, timeout=120) as r, \
+                    open(dest, "wb") as f:
+                shutil.copyfileobj(r, f)
+            if os.path.getsize(dest) > 0:
+                return
+            galat = "file kosong"
+        except Exception as e:  # jaringan putus di tengah termasuk
+            galat = e
+        if i < percobaan:
+            log("Unduhan gagal (%s), coba lagi %d/%d..."
+                % (galat, i + 1, percobaan))
+            time.sleep(3 * i)
+    raise StateError("Gagal mengunduh bahan dari GitHub sesudah %d "
+                     "percobaan: %s" % (percobaan, galat))
+
+
 class Installer:
     """Start Installation: unduh repo roodyzain-vpn, verifikasi password
     instalasi terhadap hash di setup.sh, jalankan mode non-interaktif
@@ -482,6 +600,7 @@ class Installer:
             return
         if os.geteuid() != 0:
             raise StateError("Panel harus jalan sebagai root untuk install.")
+        cek_siap_install(domain, self.log)
         work = "/tmp/roodyzain-panel-install"
         shutil.rmtree(work, ignore_errors=True)
         os.makedirs(work)
@@ -489,10 +608,7 @@ class Installer:
         url = ("https://github.com/roodyzain7/roodyzain-vpn/archive/"
                "refs/heads/main.tar.gz")
         self.log("Mengunduh bahan ROODYZAIN dari GitHub...")
-        req = urllib.request.Request(url, headers={"User-Agent": "rz-panel"})
-        with urllib.request.urlopen(req, timeout=120) as r, \
-                open(tarball, "wb") as f:
-            shutil.copyfileobj(r, f)
+        _unduh_dengan_retry(url, tarball, self.log)
         # Verifikasi tarball sebisanya: SHA-256 dicatat di log (bahan
         # dari branch main bergerak, tidak ada SHA patokan), isi tar
         # wajib aman (tanpa path absolut / .. keluar folder kerja)

@@ -514,9 +514,58 @@ def test_hapus_menu():
 
 
 
+def test_audit_fresh():
+    """Audit instalasi fresh 23 Des 2026: cek awal + routing jujur."""
+    os.environ["RZ_PANEL_MOCK"] = "1"
+    import panel as panel_mod
+    logs = []
+    # Domain cocok IP VPS: lolos.
+    panel_mod.cek_siap_install(
+        "id.contoh.web.id", logs.append, ip_publik="203.0.113.10",
+        record=({"203.0.113.10"}, False), bebas_disk=5_000_000_000)
+    check("cek awal domain cocok lolos",
+          any("mengarah ke IP VPS ini" in x for x in logs))
+    # Record A kosong: berhenti di awal.
+    try:
+        panel_mod.cek_siap_install(
+            "id.contoh.web.id", logs.append, ip_publik="203.0.113.10",
+            record=(set(), False), bebas_disk=5_000_000_000)
+        kosong_gagal = False
+    except StateError:
+        kosong_gagal = True
+    check("cek awal record A kosong berhenti", kosong_gagal)
+    # Disk penuh: berhenti di awal.
+    try:
+        panel_mod.cek_siap_install(
+            "id.contoh.web.id", logs.append, ip_publik="203.0.113.10",
+            record=({"203.0.113.10"}, False), bebas_disk=500_000_000)
+        disk_gagal = False
+    except StateError:
+        disk_gagal = True
+    check("cek awal disk penuh berhenti", disk_gagal)
+    # IP beda: peringatan saja, tidak memblokir (NAT/multi-IP).
+    logs.clear()
+    panel_mod.cek_siap_install(
+        "id.contoh.web.id", logs.append, ip_publik="203.0.113.10",
+        record=({"198.51.100.7"}, True), bebas_disk=5_000_000_000)
+    check("cek awal IP beda + AAAA hanya peringatan",
+          any("PERHATIAN" in x and "198.51.100.7" in x for x in logs)
+          and any("AAAA" in x for x in logs))
+    # Routing: config tidak ada = gagal jujur (rc 1), bukan sukses.
+    env = dict(os.environ,
+               RZ_HAPROXY_CFG="/tmp/rz-tidak-ada-haproxy.cfg",
+               RZ_NGINX_CFG="/tmp/rz-tidak-ada-nginx.conf",
+               RZ_PANEL_ENV="/tmp/rz-tidak-ada-panel.env")
+    r = subprocess.run(
+        [sys.executable, os.path.join(ROOT, "apply-panel-routing.py")],
+        env=env, capture_output=True, text=True)
+    check("routing config hilang gagal jujur rc=1", r.returncode == 1)
+
+
 if __name__ == "__main__":
     state_dir = test_state()
     test_http(state_dir)
     test_hapus_menu()
+    test_audit_fresh()
     print("\n%d gagal" % len(FAILS))
     sys.exit(1 if FAILS else 0)

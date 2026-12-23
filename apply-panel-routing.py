@@ -31,13 +31,16 @@ def apply_nginx_panel():
     terbaca, jadi acl path /panel tidak kena dan trafik jatuh ke
     nginx 18080 (404). Pasang location /panel/ di server 18080."""
     if not os.path.isfile(NGINX_CFG):
-        return 0
+        print("Config nginx tidak ditemukan: %s — routing panel "
+              "tidak terpasang, panel bisa 404." % NGINX_CFG)
+        return 1
     text = open(NGINX_CFG).read()
     marker = "    location / {\n        return 404;\n    }"
     grpc_marker = "    location /vmess-grpc {"
     if marker not in text and grpc_marker not in text:
-        print("Penanda nginx tidak ditemukan — routing nginx dilewati.")
-        return 0
+        print("Penanda nginx tidak ditemukan — routing panel tidak "
+              "terpasang, panel bisa 404.")
+        return 1
     loc = ("    location /panel/ {\n"
            "        proxy_http_version 1.1;\n"
            "        proxy_pass http://127.0.0.1:%s;\n"
@@ -77,15 +80,17 @@ def apply_nginx_panel():
 
 def main():
     if not os.path.isfile(CFG):
-        print("haproxy.cfg tidak ditemukan: %s — routing dilewati." % CFG)
-        return 0
+        print("haproxy.cfg tidak ditemukan: %s — routing panel "
+              "tidak terpasang, panel bisa 404." % CFG)
+        return 1
     text = open(CFG).read()
     if "panel_backend" in text:
         print("Routing /panel/ sudah ada.")
     else:
         if "default_backend" not in text:
-            print("default_backend tidak ditemukan — routing dilewati.")
-            return 0
+            print("default_backend tidak ditemukan — routing panel "
+                  "tidak terpasang, panel bisa 404.")
+            return 1
         backup = CFG + ".bak-panel-" + time.strftime("%Y%m%d-%H%M%S")
         shutil.copy2(CFG, backup)
         # acl + use_backend tepat sebelum default_backend (di frontend).
