@@ -938,7 +938,7 @@ class RzState:
             if proto == "vless":
                 body += ("\nLink       : vless://%s@%s:80?encryption=none"
                          "&security=none&type=ws&host=%s&path=%%2Fvless"
-                         "#%s-slowdns" % (cid, dom, dom, user))
+                         "#ROODYZAIN%%20%%E2%%80%%A2%%20GUNAKAN%%20DENGAN%%20BIJAK%%20%%E2%%80%%A2%%20%s-slowdns" % (cid, dom, dom, user))
             else:
                 body += "\nConfig     : %s:53@%s:%s" % (dom, user, cid)
             secs.append(("◇ SlowDNS HC", body))
@@ -951,10 +951,10 @@ class RzState:
             if proto == "vless":
                 body += ("\nLink       : vless://%s@%s:80?encryption=none"
                          "&security=none&type=ws&host=%s&path=%%2Fvless"
-                         "#%s-1ftunnel" % (cid, dom, dom, user))
+                         "#ROODYZAIN%%20%%E2%%80%%A2%%20GUNAKAN%%20DENGAN%%20BIJAK%%20%%E2%%80%%A2%%20%s-1ftunnel" % (cid, dom, dom, user))
             elif proto == "vmess":
                 j = json.dumps(
-                    {"v": "2", "ps": user + "-1ftunnel", "add": dom,
+                    {"v": "2", "ps": "ROODYZAIN • GUNAKAN DENGAN BIJAK \u2022 " + user + "-1ftunnel", "add": dom,
                      "port": "80", "id": cid, "aid": "0", "net": "ws",
                      "type": "none", "host": dom, "path": "/vmess",
                      "tls": ""}, separators=(",", ":"))
@@ -962,7 +962,7 @@ class RzState:
                     base64.b64encode(j.encode()).decode()
             elif proto == "trojan":
                 body += ("\nLink       : trojan://%s@%s:80?security=none"
-                         "&type=ws&host=%s&path=%%2Ftrojan#%s-1ftunnel"
+                         "&type=ws&host=%s&path=%%2Ftrojan#ROODYZAIN%%20%%E2%%80%%A2%%20GUNAKAN%%20DENGAN%%20BIJAK%%20%%E2%%80%%A2%%20%s-1ftunnel"
                          % (cid, dom, dom, user))
             secs.append(("◇ SlowDNS 1FTunnel", body))
         # DNSTT DeemXray hanya VLESS, type CAA.
