@@ -931,7 +931,8 @@ class RzState:
         # SlowDNS HC (Type NULL) hanya VLESS + SSH — VMess/Trojan lewat
         # HC pasti gagal (mux tidak bisa membedakan protokol).
         if proto in ("vless", "ssh") and sd["hc_domain"] and sd["hc_pubkey"]:
-            body = ("Nameserver : %s\nDNS Server : %s\nPublic Key : %s\n"
+            body = ("Banner     : ROODYZAIN \u2022 GUNAKAN DENGAN BIJAK\n"
+                    "Nameserver : %s\nDNS Server : %s\nPublic Key : %s\n"
                     "Type       : NULL"
                     % (sd["hc_domain"], sd["ip"] or dom, sd["hc_pubkey"]))
             if proto == "vless":
@@ -944,7 +945,8 @@ class RzState:
         # SlowDNS 1FTunnel (semua protokol Xray + SSH ns1ft)
         if sd["x1ft_domain"] and sd["pubkey"]:
             ns = sd["ns1ft_domain"] if proto == "ssh" else sd["x1ft_domain"]
-            body = ("Nameserver : %s\nDNS Server : %s\nPublic Key : %s\n"
+            body = ("Banner     : ROODYZAIN \u2022 GUNAKAN DENGAN BIJAK\n"
+                    "Nameserver : %s\nDNS Server : %s\nPublic Key : %s\n"
                     "Type       : 1F" % (ns, sd["ip"] or dom, sd["pubkey"]))
             if proto == "vless":
                 body += ("\nLink       : vless://%s@%s:80?encryption=none"
@@ -968,7 +970,7 @@ class RzState:
             secs.append(("◇ DNSTT DeemXray",
                          "dnstt://%s@%s:53?protocol=vless&domain=%s"
                          "&dns=1.1.1.1%%3A53&qtype=CAA&transport=udp"
-                         "&utls=none#%s-DNSTT\nType DNS : CAA\n"
+                         "&utls=none#%s-DNSTT\nBanner   : ROODYZAIN \u2022 GUNAKAN DENGAN BIJAK\nType DNS : CAA\n"
                          "MTU      : 1200 (turunkan 1000/800 bila bengong)"
                          % (cid, sd["ip"] or dom, sd["dnstt_domain"], user)))
         return secs
