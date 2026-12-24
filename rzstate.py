@@ -931,30 +931,28 @@ class RzState:
         # SlowDNS HC (Type NULL) hanya VLESS + SSH — VMess/Trojan lewat
         # HC pasti gagal (mux tidak bisa membedakan protokol).
         if proto in ("vless", "ssh") and sd["hc_domain"] and sd["hc_pubkey"]:
-            body = ("Banner     : ROODYZAIN \u2022 GUNAKAN DENGAN BIJAK\n"
-                    "Nameserver : %s\nDNS Server : %s\nPublic Key : %s\n"
+            body = ("Nameserver : %s\nDNS Server : %s\nPublic Key : %s\n"
                     "Type       : NULL"
                     % (sd["hc_domain"], sd["ip"] or dom, sd["hc_pubkey"]))
             if proto == "vless":
                 body += ("\nLink       : vless://%s@%s:80?encryption=none"
                          "&security=none&type=ws&host=%s&path=%%2Fvless"
-                         "#ROODYZAIN%%20%%E2%%80%%A2%%20GUNAKAN%%20DENGAN%%20BIJAK%%20%%E2%%80%%A2%%20%s-slowdns" % (cid, dom, dom, user))
+                         "#%s-slowdns" % (cid, dom, dom, user))
             else:
                 body += "\nConfig     : %s:53@%s:%s" % (dom, user, cid)
             secs.append(("◇ SlowDNS HC", body))
         # SlowDNS 1FTunnel (semua protokol Xray + SSH ns1ft)
         if sd["x1ft_domain"] and sd["pubkey"]:
             ns = sd["ns1ft_domain"] if proto == "ssh" else sd["x1ft_domain"]
-            body = ("Banner     : ROODYZAIN \u2022 GUNAKAN DENGAN BIJAK\n"
-                    "Nameserver : %s\nDNS Server : %s\nPublic Key : %s\n"
+            body = ("Nameserver : %s\nDNS Server : %s\nPublic Key : %s\n"
                     "Type       : 1F" % (ns, sd["ip"] or dom, sd["pubkey"]))
             if proto == "vless":
                 body += ("\nLink       : vless://%s@%s:80?encryption=none"
                          "&security=none&type=ws&host=%s&path=%%2Fvless"
-                         "#ROODYZAIN%%20%%E2%%80%%A2%%20GUNAKAN%%20DENGAN%%20BIJAK%%20%%E2%%80%%A2%%20%s-1ftunnel" % (cid, dom, dom, user))
+                         "#%s-1ftunnel" % (cid, dom, dom, user))
             elif proto == "vmess":
                 j = json.dumps(
-                    {"v": "2", "ps": "ROODYZAIN • GUNAKAN DENGAN BIJAK \u2022 " + user + "-1ftunnel", "add": dom,
+                    {"v": "2", "ps": user + "-1ftunnel", "add": dom,
                      "port": "80", "id": cid, "aid": "0", "net": "ws",
                      "type": "none", "host": dom, "path": "/vmess",
                      "tls": ""}, separators=(",", ":"))
@@ -962,7 +960,7 @@ class RzState:
                     base64.b64encode(j.encode()).decode()
             elif proto == "trojan":
                 body += ("\nLink       : trojan://%s@%s:80?security=none"
-                         "&type=ws&host=%s&path=%%2Ftrojan#ROODYZAIN%%20%%E2%%80%%A2%%20GUNAKAN%%20DENGAN%%20BIJAK%%20%%E2%%80%%A2%%20%s-1ftunnel"
+                         "&type=ws&host=%s&path=%%2Ftrojan#%s-1ftunnel"
                          % (cid, dom, dom, user))
             secs.append(("◇ SlowDNS 1FTunnel", body))
         # DNSTT DeemXray hanya VLESS, type CAA.
@@ -970,7 +968,7 @@ class RzState:
             secs.append(("◇ DNSTT DeemXray",
                          "dnstt://%s@%s:53?protocol=vless&domain=%s"
                          "&dns=1.1.1.1%%3A53&qtype=CAA&transport=udp"
-                         "&utls=none#%s-DNSTT\nBanner   : ROODYZAIN \u2022 GUNAKAN DENGAN BIJAK\nType DNS : CAA\n"
+                         "&utls=none#%s-DNSTT\nType DNS : CAA\n"
                          "MTU      : 1200 (turunkan 1000/800 bila bengong)"
                          % (cid, sd["ip"] or dom, sd["dnstt_domain"], user)))
         return secs
