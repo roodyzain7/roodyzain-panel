@@ -813,7 +813,7 @@ class RzState:
         }
 
     def output_sections(self, acc):
-        """[(judul, isi)] format ◇: WS + HC + Surya (VLESS/SSH) +
+        """[(judul, isi)] format ◇: WS + HC + Surya (VLESS/VMess/SSH) +
         1FTunnel + DNSTT DeemXray (VLESS saja). Tanpa QR."""
         proto, user, cid = acc["proto"], acc["user"], acc["id"]
         dom = self.domain()
@@ -964,10 +964,13 @@ class RzState:
             else:
                 body += "\nConfig     : %s:53@%s:%s" % (dom, user, cid)
             secs.append(("◇ SlowDNS HC", body))
-        # SlowDNS Surya (Surya Tunnel): binary resmi loopback 5302,
-        # upstream sslh -> mux raw TCP, sama HC: hanya VLESS + SSH.
+        # SlowDNS Surya (Surya Tunnel): binary resmi loopback 5302.
+        # VLESS TCP 443 lewat sslh -> mux raw TCP (terbukti connect);
+        # VMess WS non-TLS port 80 path /vmess lewat -sniff-http
+        # binary Surya -> HAProxy 80 -> inbound vmess-ws (mux raw
+        # tidak bisa membedakan VMess, jadi jangan link TCP).
         # Tampil hanya bila binary Surya terpasang (domain+pubkey ada).
-        if proto in ("vless", "ssh") and sd.get("surya_domain") and sd.get("surya_pubkey"):
+        if proto in ("vless", "vmess", "ssh") and sd.get("surya_domain") and sd.get("surya_pubkey"):
             body = ("Nameserver : %s\nDNS Server : %s\nPublic Key : %s\n"
                     "Type       : Automatic\nVerifikasi : Nyalakan (SuryaVPN)"
                     % (sd["surya_domain"], sd["ip"] or dom, sd["surya_pubkey"]))
@@ -975,6 +978,14 @@ class RzState:
                 body += ("\nLink       : vless://%s@%s:443?encryption=none"
                          "&security=none&type=tcp"
                          "#%s-surya" % (cid, dom, user))
+            elif proto == "vmess":
+                j = json.dumps(
+                    {"v": "2", "ps": user + "-surya", "add": dom,
+                     "port": "80", "id": cid, "aid": "0", "net": "ws",
+                     "type": "none", "host": dom, "path": "/vmess",
+                     "tls": ""}, separators=(",", ":"))
+                body += "\nLink       : vmess://" + \
+                    base64.b64encode(j.encode()).decode()
             else:
                 body += "\nConfig     : %s:53@%s:%s" % (dom, user, cid)
             secs.append(("◇ SlowDNS Surya", body))

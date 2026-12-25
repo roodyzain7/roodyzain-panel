@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tes mock panel ROODYZAIN: state contoh + HTTP lokal + installer dry-run.
 Jalankan: python3 tests/test_panel.py  (tidak menyentuh VPS/sistem)."""
+import base64
 import http.cookiejar
 import json
 import os
@@ -94,14 +95,25 @@ def test_state():
     check("vmess limit default 2", st.limit_ip_get("ikhsan") == 2)
     check("output vmess tanpa DNSTT",
           not any("DNSTT" in t for t, _ in st.output_sections(vm)))
-    check("output vmess tanpa Surya",
-          not any("Surya" in t for t, _ in st.output_sections(vm)))
+    vm_secs = dict(st.output_sections(vm))
+    _surya_link = vm_secs.get("◇ SlowDNS Surya", "").split("vmess://")[-1].strip()
+    _surya_cfg = json.loads(base64.b64decode(_surya_link)) if _surya_link else {}
+    check("output Surya tampil VMess WS 80 /vmess",
+          "◇ SlowDNS Surya" in vm_secs
+          and "surya.id.contoh.web.id" in vm_secs["◇ SlowDNS Surya"]
+          and _surya_cfg.get("ps") == "ikhsan-surya"
+          and _surya_cfg.get("port") == "80"
+          and _surya_cfg.get("net") == "ws"
+          and _surya_cfg.get("path") == "/vmess"
+          and _surya_cfg.get("tls") == "")
     check("output vmess/trojan tanpa HC",
           not any("HC" in t for t, _ in st.output_sections(vm)))
     tr = st.create_account("trojan", "aku", 7, 0)
     check("trojan password UUID",
           re.match(r"^[0-9a-f-]{36}$", tr["id"]) is not None)
     check("trojan limit bebas", st.limit_ip_get("aku") == 0)
+    check("output trojan tanpa Surya",
+          not any("Surya" in t for t, _ in st.output_sections(tr)))
     ssh = st.create_account("ssh", "ssh01", 30, 1, password="rahasia1")
     check("ssh tersimpan", ssh["id"] == "rahasia1")
     ssh_secs = dict(st.output_sections(ssh))
