@@ -813,8 +813,9 @@ class RzState:
         }
 
     def output_sections(self, acc):
-        """[(judul, isi)] format ◇: WS + HC + Surya (VLESS/VMess/SSH) +
-        1FTunnel + DNSTT DeemXray (VLESS saja). Tanpa QR."""
+        """[(judul, isi)] format ◇: WS + HC + Surya
+        (VLESS/VMess/Trojan/SSH) + 1FTunnel + DNSTT DeemXray
+        (VLESS saja). Tanpa QR."""
         proto, user, cid = acc["proto"], acc["user"], acc["id"]
         dom = self.domain()
         sd = self.slowdns_info()
@@ -949,28 +950,42 @@ class RzState:
                          + "#" + user + "-domain2")
             secs.append(("◇ Domain Kedua", "Domain : %s\nLink   : %s"
                          % (dom2, link2)))
-        # SlowDNS HC (Type NULL) hanya VLESS + SSH — VMess/Trojan lewat
-        # HC pasti gagal (mux tidak bisa membedakan protokol).
-        if proto in ("vless", "ssh") and sd["hc_domain"] and sd["hc_pubkey"]:
+        # SlowDNS HC (Type NULL) VLESS/VMess/Trojan/SSH. VLESS masuk
+        # mux raw TCP (10089->10086) type=tcp port 443; VMess/Trojan
+        # WS non-TLS port 80 path /vmess|/trojan lewat sslh --http
+        # 127.0.0.1:80 -> HAProxy 80 (WS upgrade balas 101, terbukti
+        # live noob 25 Des 2026; SSH tetap lewat sslh --ssh).
+        if proto in ("vless", "vmess", "trojan", "ssh") \
+                and sd["hc_domain"] and sd["hc_pubkey"]:
             body = ("Nameserver : %s\nDNS Server : %s\nPublic Key : %s\n"
                     "Type       : NULL"
                     % (sd["hc_domain"], sd["ip"] or dom, sd["hc_pubkey"]))
             if proto == "vless":
-                # HC masuk mux raw TCP (10089->10086), bukan WS:
-                # link harus type=tcp port 443 seperti terminal rzlib.
                 body += ("\nLink       : vless://%s@%s:443?encryption=none"
                          "&security=none&type=tcp"
                          "#%s-slowdns" % (cid, dom, user))
+            elif proto == "vmess":
+                j = json.dumps(
+                    {"v": "2", "ps": user + "-slowdns", "add": dom,
+                     "port": "80", "id": cid, "aid": "0", "net": "ws",
+                     "type": "none", "host": dom, "path": "/vmess",
+                     "tls": ""}, separators=(",", ":"))
+                body += "\nLink       : vmess://" + \
+                    base64.b64encode(j.encode()).decode()
+            elif proto == "trojan":
+                body += ("\nLink       : trojan://%s@%s:80?security=none"
+                         "&type=ws&host=%s&path=%%2Ftrojan#%s-slowdns"
+                         % (cid, dom, dom, user))
             else:
                 body += "\nConfig     : %s:53@%s:%s" % (dom, user, cid)
             secs.append(("◇ SlowDNS HC", body))
         # SlowDNS Surya (Surya Tunnel): binary resmi loopback 5302.
         # VLESS TCP 443 lewat sslh -> mux raw TCP (terbukti connect);
-        # VMess WS non-TLS port 80 path /vmess lewat -sniff-http
-        # binary Surya -> HAProxy 80 -> inbound vmess-ws (mux raw
-        # tidak bisa membedakan VMess, jadi jangan link TCP).
+        # VMess/Trojan WS non-TLS port 80 path /vmess|/trojan lewat
+        # -sniff-http binary Surya -> HAProxy 80 (mux raw tidak bisa
+        # membedakan VMess/Trojan, jadi jangan link TCP).
         # Tampil hanya bila binary Surya terpasang (domain+pubkey ada).
-        if proto in ("vless", "vmess", "ssh") and sd.get("surya_domain") and sd.get("surya_pubkey"):
+        if proto in ("vless", "vmess", "trojan", "ssh") and sd.get("surya_domain") and sd.get("surya_pubkey"):
             body = ("Nameserver : %s\nDNS Server : %s\nPublic Key : %s\n"
                     "Type       : Automatic\nVerifikasi : Nyalakan (SuryaVPN)"
                     % (sd["surya_domain"], sd["ip"] or dom, sd["surya_pubkey"]))
@@ -986,6 +1001,10 @@ class RzState:
                      "tls": ""}, separators=(",", ":"))
                 body += "\nLink       : vmess://" + \
                     base64.b64encode(j.encode()).decode()
+            elif proto == "trojan":
+                body += ("\nLink       : trojan://%s@%s:80?security=none"
+                         "&type=ws&host=%s&path=%%2Ftrojan#%s-surya"
+                         % (cid, dom, dom, user))
             else:
                 body += "\nConfig     : %s:53@%s:%s" % (dom, user, cid)
             secs.append(("◇ SlowDNS Surya", body))

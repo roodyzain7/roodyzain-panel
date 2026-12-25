@@ -106,14 +106,33 @@ def test_state():
           and _surya_cfg.get("net") == "ws"
           and _surya_cfg.get("path") == "/vmess"
           and _surya_cfg.get("tls") == "")
-    check("output vmess/trojan tanpa HC",
-          not any("HC" in t for t, _ in st.output_sections(vm)))
+    _hc_link = vm_secs.get("◇ SlowDNS HC", "").split("vmess://")[-1].strip()
+    _hc_cfg = json.loads(base64.b64decode(_hc_link)) if _hc_link else {}
+    check("output HC tampil VMess WS 80 /vmess",
+          "◇ SlowDNS HC" in vm_secs
+          and "slow.id.contoh.web.id" in vm_secs["◇ SlowDNS HC"]
+          and _hc_cfg.get("ps") == "ikhsan-slowdns"
+          and _hc_cfg.get("port") == "80"
+          and _hc_cfg.get("net") == "ws"
+          and _hc_cfg.get("path") == "/vmess"
+          and _hc_cfg.get("tls") == "")
     tr = st.create_account("trojan", "aku", 7, 0)
     check("trojan password UUID",
           re.match(r"^[0-9a-f-]{36}$", tr["id"]) is not None)
     check("trojan limit bebas", st.limit_ip_get("aku") == 0)
-    check("output trojan tanpa Surya",
-          not any("Surya" in t for t, _ in st.output_sections(tr)))
+    tr_secs = dict(st.output_sections(tr))
+    check("output HC tampil Trojan WS 80 /trojan",
+          "◇ SlowDNS HC" in tr_secs
+          and "slow.id.contoh.web.id" in tr_secs["◇ SlowDNS HC"]
+          and ("trojan://%s@id.contoh.web.id:80?security=none&type=ws"
+               "&host=id.contoh.web.id&path=%%2Ftrojan#aku-slowdns"
+               % tr["id"]) in tr_secs["◇ SlowDNS HC"])
+    check("output Surya tampil Trojan WS 80 /trojan",
+          "◇ SlowDNS Surya" in tr_secs
+          and "surya.id.contoh.web.id" in tr_secs["◇ SlowDNS Surya"]
+          and ("trojan://%s@id.contoh.web.id:80?security=none&type=ws"
+               "&host=id.contoh.web.id&path=%%2Ftrojan#aku-surya"
+               % tr["id"]) in tr_secs["◇ SlowDNS Surya"])
     ssh = st.create_account("ssh", "ssh01", 30, 1, password="rahasia1")
     check("ssh tersimpan", ssh["id"] == "rahasia1")
     ssh_secs = dict(st.output_sections(ssh))
