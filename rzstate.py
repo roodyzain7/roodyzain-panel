@@ -744,7 +744,7 @@ class RzState:
 
     # ---------- SlowDNS / output ----------
     def slowdns_info(self):
-        """Baca domain+pubkey SlowDNS (HC + 1FTunnel + DNSTT) dari service/file."""
+        """Baca domain+pubkey SlowDNS (HC + Surya + 1FTunnel + DNSTT)."""
         svc = ""
         for p in (os.environ.get("RZ_SLOWDNS_1FT_SERVICE",
                                  "/etc/systemd/system/slowdns-1ftunnel.service"),):
@@ -760,6 +760,25 @@ class RzState:
         dnstt = m.group(1) if m else self._read("dnstt-domain")
         m = re.search(r"-dnstt-forward\s+\S+\s+(\S+)\s+127\.0\.0\.1:2222", svc)
         ns1ft = m.group(1) if m else self._read("slowdns-ns1ft-domain")
+        # Surya: pasangan -dnstt-domain/-dnstt-forward kedua yang
+        # diteruskan ke loopback Surya 127.0.0.1:5302 (atau domain
+        # surya.*); fallback file state slowdns-surya-domain.
+        surya = ""
+        for dm, fw in re.findall(r"-dnstt-domain\s+(\S+)\s+-dnstt-forward\s+(\S+)", svc):
+            if fw.endswith(":5302") or dm.startswith("surya."):
+                surya = dm
+        if not surya:
+            surya = self._read("slowdns-surya-domain")
+        surya_pub = ""
+        for p in (os.environ.get("RZ_SLOWDNS_SURYA_PUBKEY_FILE",
+                                 "/root/slowdns-surya/server.pub"),
+                  os.path.join(self.dir, "slowdns-surya.pub")):
+            try:
+                surya_pub = open(p).read().strip()
+                if surya_pub:
+                    break
+            except OSError:
+                pass
         hc_pub = ""
         for p in (os.environ.get("RZ_SLOWDNS_HC_PUBKEY_FILE",
                                  "/root/slowdns/server.pub"),
@@ -788,12 +807,14 @@ class RzState:
             "hc_pubkey": hc_pub,
             # Domain DNSTT DeemXray bila bahan menyediakannya.
             "dnstt_domain": dnstt,
+            "surya_domain": surya,
+            "surya_pubkey": surya_pub,
             "ip": self._read("server-ip"),
         }
 
     def output_sections(self, acc):
-        """[(judul, isi)] format ◇: WS + HC (VLESS/SSH) + 1FTunnel +
-        DNSTT DeemXray (VLESS saja). Tanpa DNSTT VMess/Trojan, tanpa QR."""
+        """[(judul, isi)] format ◇: WS + HC + Surya (VLESS/SSH) +
+        1FTunnel + DNSTT DeemXray (VLESS saja). Tanpa QR."""
         proto, user, cid = acc["proto"], acc["user"], acc["id"]
         dom = self.domain()
         sd = self.slowdns_info()
@@ -943,6 +964,20 @@ class RzState:
             else:
                 body += "\nConfig     : %s:53@%s:%s" % (dom, user, cid)
             secs.append(("◇ SlowDNS HC", body))
+        # SlowDNS Surya (Surya Tunnel): binary resmi loopback 5302,
+        # upstream sslh -> mux raw TCP, sama HC: hanya VLESS + SSH.
+        # Tampil hanya bila binary Surya terpasang (domain+pubkey ada).
+        if proto in ("vless", "ssh") and sd.get("surya_domain") and sd.get("surya_pubkey"):
+            body = ("Nameserver : %s\nDNS Server : %s\nPublic Key : %s\n"
+                    "Type       : Automatic\nVerifikasi : Nyalakan (SuryaVPN)"
+                    % (sd["surya_domain"], sd["ip"] or dom, sd["surya_pubkey"]))
+            if proto == "vless":
+                body += ("\nLink       : vless://%s@%s:443?encryption=none"
+                         "&security=none&type=tcp"
+                         "#%s-surya" % (cid, dom, user))
+            else:
+                body += "\nConfig     : %s:53@%s:%s" % (dom, user, cid)
+            secs.append(("◇ SlowDNS Surya", body))
         # SlowDNS 1FTunnel (semua protokol Xray + SSH ns1ft)
         if sd["x1ft_domain"] and sd["pubkey"]:
             ns = sd["ns1ft_domain"] if proto == "ssh" else sd["x1ft_domain"]

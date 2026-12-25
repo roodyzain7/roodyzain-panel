@@ -50,6 +50,9 @@ def make_state(tmp):
     open(os.path.join(tmp, "slowdns-domain"), "w").write(
         "slow.id.contoh.web.id\n")
     open(os.path.join(tmp, "slowdns-hc.pub"), "w").write("b" * 64 + "\n")
+    open(os.path.join(tmp, "slowdns-surya-domain"), "w").write(
+        "surya.id.contoh.web.id\n")
+    open(os.path.join(tmp, "slowdns-surya.pub"), "w").write("c" * 64 + "\n")
     open(os.path.join(tmp, "server-ip"), "w").write("203.0.113.10\n")
     return RzState(tmp, mock=True)
 
@@ -81,10 +84,18 @@ def test_state():
     check("output HC tampil VLESS type NULL",
           "◇ SlowDNS HC" in secs and "Type       : NULL" in secs["◇ SlowDNS HC"]
           and "slow.id.contoh.web.id" in secs["◇ SlowDNS HC"])
+    check("output Surya tampil VLESS Automatic",
+          "◇ SlowDNS Surya" in secs
+          and "surya.id.contoh.web.id" in secs["◇ SlowDNS Surya"]
+          and "Automatic" in secs["◇ SlowDNS Surya"]
+          and "type=tcp" in secs["◇ SlowDNS Surya"]
+          and "-surya" in secs["◇ SlowDNS Surya"])
     vm = st.create_account("vmess", "ikhsan", 30, None)
     check("vmess limit default 2", st.limit_ip_get("ikhsan") == 2)
     check("output vmess tanpa DNSTT",
           not any("DNSTT" in t for t, _ in st.output_sections(vm)))
+    check("output vmess tanpa Surya",
+          not any("Surya" in t for t, _ in st.output_sections(vm)))
     check("output vmess/trojan tanpa HC",
           not any("HC" in t for t, _ in st.output_sections(vm)))
     tr = st.create_account("trojan", "aku", 7, 0)
@@ -97,6 +108,8 @@ def test_state():
     check("output SSH UDPGW tampil",
           "◇ SSH UDPGW" in ssh_secs
           and "7100-7600" in ssh_secs["◇ SSH UDPGW"])
+    check("output Surya tampil SSH",
+          any(t == "◇ SlowDNS Surya" for t, _ in st.output_sections(ssh)))
     check("output HC tampil SSH",
           any(t == "◇ SlowDNS HC" for t, _ in st.output_sections(ssh)))
     try:

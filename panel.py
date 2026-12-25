@@ -33,7 +33,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from rzstate import RzState, StateError, DOMAIN_RE, PROTOS, valid_domain
 
-VERSION = "1.3.15"
+VERSION = "1.3.16"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("RZ_PANEL_DATA", "/var/lib/roodyzain-panel")
 STATE = RzState()
@@ -2606,6 +2606,10 @@ document.querySelectorAll('[data-copy]').forEach(function(b){
             rows.append('<div class="row"><span>SlowDNS HC</span>'
                         '<span class="mut">%s • type NULL</span></div>'
                         % esc(sd["hc_domain"]))
+        if sd.get("surya_domain"):
+            rows.append(svc_row("slowdns-surya-loopback", "SlowDNS Surya"))
+            rows.append('<div class="row"><span>Nameserver Surya</span>'
+                        '<b>%s</b></div>' % esc(sd["surya_domain"]))
         if sd["dnstt_domain"]:
             rows.append('<div class="row"><span>DNSTT DeemXray</span>'
                         '<span class="mut">%s • type CAA</span></div>'
@@ -2633,7 +2637,8 @@ document.querySelectorAll('[data-copy]').forEach(function(b){
             '<div class="row"><span>NS %s</span><span class="mut">'
             '→ %s</span></div>' % (esc(n), esc(dom))
             for n in (sd["hc_domain"], sd["x1ft_domain"],
-                      sd["ns1ft_domain"], sd["dnstt_domain"]) if n)
+                      sd["ns1ft_domain"], sd["dnstt_domain"],
+                      sd.get("surya_domain", "")) if n)
         edit = ""
         if sid:
             edit = """
