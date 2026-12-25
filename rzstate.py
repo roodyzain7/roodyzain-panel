@@ -935,9 +935,11 @@ class RzState:
                     "Type       : NULL"
                     % (sd["hc_domain"], sd["ip"] or dom, sd["hc_pubkey"]))
             if proto == "vless":
-                body += ("\nLink       : vless://%s@%s:80?encryption=none"
-                         "&security=none&type=ws&host=%s&path=%%2Fvless"
-                         "#%s-slowdns" % (cid, dom, dom, user))
+                # HC masuk mux raw TCP (10089->10086), bukan WS:
+                # link harus type=tcp port 443 seperti terminal rzlib.
+                body += ("\nLink       : vless://%s@%s:443?encryption=none"
+                         "&security=none&type=tcp"
+                         "#%s-slowdns" % (cid, dom, user))
             else:
                 body += "\nConfig     : %s:53@%s:%s" % (dom, user, cid)
             secs.append(("◇ SlowDNS HC", body))
