@@ -717,13 +717,16 @@ def test_audit_panel():
           "auto-menu" not in bashrc and "menu" not in bashrc
           and "export A=1" in bashrc and "export B=2" in bashrc)
 
-    # UDPGW: unit lama hanya dimatikan sesudah unit baru aktif.
+    # UDPGW: skema unit sama bahan terminal badvpn-<port>; template
+    # lama badvpn-udpgw@<port> dimatikan dulu (berebut port), gagal
+    # = template dinyalakan lagi, sukses = template dibuang.
     import subprocess as _sp
     udir = tempfile.mkdtemp()
     binary = os.path.join(udir, "badvpn-udpgw")
     open(binary, "w").write("#!/bin/sh\n")
     os.chmod(binary, 0o755)
     unit = os.path.join(udir, "badvpn-udpgw@.service")
+    open(unit, "w").write("template lama")
     calls = []
 
     def runner(args, timeout=30):
@@ -734,18 +737,24 @@ def test_audit_panel():
         binary_candidates=("/tidak-ada/badvpn-udpgw", binary),
         unit_path=unit, runner=runner,
         status_fn=lambda: [(p, "active") for p in panel_mod.UDPGW_PORTS])
-    check("udpgw aktif semua (binary cadangan) lalu unit lama mati",
-          ok and binary in open(unit).read()
-          and calls.index("systemctl restart badvpn-udpgw@7600")
-          < calls.index("systemctl disable --now badvpn-7100"))
+    unit7100 = os.path.join(udir, "badvpn-7100.service")
+    check("udpgw skema bahan badvpn-<port>, template lama dibuang",
+          ok and binary in open(unit7100).read()
+          and "127.0.0.1:7100" in open(unit7100).read()
+          and not os.path.exists(unit)
+          and calls.index("systemctl disable --now badvpn-udpgw@7100")
+          < calls.index("systemctl restart badvpn-7100")
+          and not any("restart badvpn-udpgw@" in c for c in calls))
     calls.clear()
+    open(unit, "w").write("template lama")
     ok, msg = panel_mod.pastikan_udpgw(
         binary_candidates=(binary,), unit_path=unit, runner=runner,
         status_fn=lambda: [(7100, "active")] + [
             (p, "inactive") for p in panel_mod.UDPGW_PORTS[1:]])
-    check("udpgw sebagian = belum lengkap, unit lama tidak dimatikan",
+    check("udpgw sebagian = belum lengkap, template rollback nyala",
           not ok and "BELUM LENGKAP" in msg
-          and not any("disable" in c for c in calls))
+          and os.path.exists(unit)
+          and "systemctl enable --now badvpn-udpgw@7600" in calls)
 
     # Cek siap: disk /tmp <2GB berhenti, NS kosong jadi catatan.
     logs = []

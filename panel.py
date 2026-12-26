@@ -34,7 +34,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from rzstate import RzState, StateError, DOMAIN_RE, PROTOS, valid_domain
 
-VERSION = "1.3.19"
+VERSION = "1.3.20"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("RZ_PANEL_DATA", "/var/lib/roodyzain-panel")
 STATE = RzState()
@@ -249,9 +249,19 @@ UDPGW_PORTS = (7100, 7200, 7300, 7400, 7500, 7600)
 
 
 def udpgw_status():
-    """[(port, status)] badvpn-udpgw per port (unit badvpn-<port>)."""
-    return [(port, service_status("badvpn-udpgw@%d" % port))
-            for port in UDPGW_PORTS]
+    """[(port, status)] badvpn-udpgw per port. Skema bahan terminal
+    = unit badvpn-<port>; skema template lama badvpn-udpgw@<port>
+    hanya dibaca bila unit skema bahan tidak aktif (server lama yang
+    belum dimigrasi), supaya status tidak bohong OFF padahal jalan."""
+    out = []
+    for port in UDPGW_PORTS:
+        st = service_status("badvpn-%d" % port)
+        if st not in ("active", "mock"):
+            lama = service_status("badvpn-udpgw@%d" % port)
+            if lama in ("active", "mock"):
+                st = lama
+        out.append((port, st))
+    return out
 
 
 def udpgw_row():
@@ -621,10 +631,18 @@ def pastikan_udpgw(binary_candidates=("/usr/bin/badvpn-udpgw",
                    unit_path="/etc/systemd/system/badvpn-udpgw@.service",
                    runner=None, status_fn=None):
     """UDPGW nyala sesudah Start Installation. Return (ok, pesan):
-    ok False = BELUM LENGKAP (jangan diklaim sukses). Unit lama
-    badvpn-<port> hanya dimatikan SESUDAH unit baru terbukti aktif
-    semua — dulu dimatikan duluan, UDPGW bisa mati total bila unit
-    baru gagal. Binary dicari di /usr/bin dan /usr/sbin."""
+    ok False = BELUM LENGKAP (jangan diklaim sukses).
+
+    Skema unit DISAMAKAN bahan terminal: badvpn-<port>.service per
+    port, binary /usr/bin/badvpn-udpgw. Dulu panel membuat template
+    badvpn-udpgw@<port> (skema lama) lalu berebut port 7100-7600
+    dengan unit bahan badvpn-<port> yang sudah aktif — template
+    gagal bind semua, instalasi dinyatakan BELUM LENGKAP padahal
+    UDPGW bahan jalan (182, 26 Des 2026). Unit template lama
+    dimatikan dulu supaya tidak berebut port; bila unit bahan gagal
+    aktif semua, template dinyalakan lagi (rollback). unit_path =
+    path template lama, foldernya jadi folder unit per port.
+    Binary dicari di /usr/bin dan /usr/sbin."""
     runner = runner or run_pg
     binary = next((b for b in binary_candidates
                    if os.path.isfile(b) and os.access(b, os.X_OK)), "")
@@ -632,47 +650,67 @@ def pastikan_udpgw(binary_candidates=("/usr/bin/badvpn-udpgw",
         return False, ("binary badvpn-udpgw tidak ditemukan di %s, "
                        "UDPGW BELUM LENGKAP"
                        % " / ".join(binary_candidates))
-    unit_isi = ("[Unit]\nDescription=ROODYZAIN badvpn-udpgw UDP gateway "
-                "(port %%i)\nAfter=network.target\n\n[Service]\n"
-                "Type=simple\nExecStart=%s "
-                "--listen-addr 127.0.0.1:%%i --max-clients 1000\n"
-                "Restart=always\nRestartSec=3\n\n[Install]\n"
-                "WantedBy=multi-user.target\n" % binary)
+    unit_dir = os.path.dirname(unit_path) or "/etc/systemd/system"
     try:
-        lama = open(unit_path).read() if os.path.isfile(unit_path) else ""
-        if lama != unit_isi:
-            tmp = unit_path + ".tmp-panel"
-            with open(tmp, "w") as f:
-                f.write(unit_isi)
-            os.replace(tmp, unit_path)
+        for port in UDPGW_PORTS:
+            path = os.path.join(unit_dir, "badvpn-%d.service" % port)
+            isi = ("# ROODYZAIN - BadVPN UDP gateway %d "
+                   "(UDP Custom / SSH UDP)\n[Unit]\n"
+                   "Description=ROODYZAIN BadVPN UDP gateway %d\n"
+                   "After=network.target\n\n[Service]\n"
+                   "TimeoutStopSec=15\nType=simple\nUser=root\n"
+                   "ExecStart=%s --listen-addr 127.0.0.1:%d "
+                   "--max-clients 1000\nRestart=always\n"
+                   "RestartSec=3\nLimitNPROC=10000\n"
+                   "LimitNOFILE=1000000\n\n[Install]\n"
+                   "WantedBy=multi-user.target\n"
+                   % (port, port, binary, port))
+            lama = open(path).read() if os.path.isfile(path) else ""
+            if lama != isi:
+                tmp = path + ".tmp-panel"
+                with open(tmp, "w") as f:
+                    f.write(isi)
+                os.replace(tmp, path)
         r = runner(["systemctl", "daemon-reload"], timeout=30)
         if r.returncode != 0:
             return False, "UDPGW daemon-reload gagal (rc=%d)" % r.returncode
+        # Matikan template lama dulu: port yang sama tidak bisa
+        # dipegang dua unit. Rollback di bawah bila gagal.
+        for port in UDPGW_PORTS:
+            runner(["systemctl", "disable", "--now",
+                    "badvpn-udpgw@%d" % port], timeout=30)
         gagal = []
         for port in UDPGW_PORTS:
             # enable + restart eksplisit: enable --now saja
             # membiarkan proses lama (binary/unit lama) tetap jalan.
             r = runner(["systemctl", "enable",
-                        "badvpn-udpgw@%d" % port], timeout=30)
+                        "badvpn-%d" % port], timeout=30)
             if r.returncode == 0:
                 r = runner(["systemctl", "restart",
-                            "badvpn-udpgw@%d" % port], timeout=30)
+                            "badvpn-%d" % port], timeout=30)
             if r.returncode != 0:
                 gagal.append(str(port))
         sts = status_fn() if status_fn else udpgw_status()
         aktif = [str(port) for port, st in sts
                  if st in ("active", "mock")]
         if gagal or len(aktif) != len(UDPGW_PORTS):
+            # Rollback: nyalakan lagi template lama yang tadi mati,
+            # UDPGW jangan sampai mati total gara-gara migrasi.
+            for port in UDPGW_PORTS:
+                runner(["systemctl", "enable", "--now",
+                        "badvpn-udpgw@%d" % port], timeout=30)
             return False, ("UDPGW BELUM LENGKAP: aktif %s dari %d port"
-                           "%s; unit lama tidak dimatikan"
+                           "%s; unit template lama dinyalakan lagi"
                            % (", ".join(aktif) or "tidak ada",
                               len(UDPGW_PORTS),
                               ("; enable gagal port " + ", ".join(gagal))
                               if gagal else ""))
-        # Unit baru terbukti aktif semua: barulah unit lama dimatikan.
-        for port in (7100, 7200, 7300):
-            runner(["systemctl", "disable", "--now",
-                    "badvpn-%d" % port], timeout=30)
+        # Unit bahan terbukti aktif semua: template lama dibuang.
+        try:
+            os.remove(unit_path)
+        except OSError:
+            pass
+        runner(["systemctl", "daemon-reload"], timeout=30)
     except (OSError, subprocess.TimeoutExpired) as e:
         return False, "UDPGW gagal dinyalakan: %s" % e
     return True, "UDPGW aktif port: %s" % ", ".join(aktif)
@@ -736,8 +774,12 @@ def _record_ns(name):
                      "User-Agent": "rz-panel"})
         with urllib.request.urlopen(req, timeout=10) as r:
             data = json.loads(r.read().decode())
+        # Delegasi NS sering tampil di Authority, bukan Answer
+        # (query NS tepat di titik delegasi) — dua-duanya dibaca,
+        # kalau tidak record yang sudah ada dibilang belum ada.
         return {str(a.get("data", "")).rstrip(".")
-                for a in data.get("Answer") or [] if a.get("type") == 2}
+                for a in (data.get("Answer") or []) +
+                (data.get("Authority") or []) if a.get("type") == 2}
     except Exception:
         return None
 
@@ -3298,7 +3340,7 @@ port 7100-7600. Output akun SSH menampilkan UDPGW.</p>
                        "hysteria2", "dropbear", "ssh")
             if svc == "udpgw":
                 JOB.start("Restart UDPGW", lambda: restart_banyak(
-                    ["badvpn-udpgw@%d" % port for port in UDPGW_PORTS]))
+                    ["badvpn-%d" % port for port in UDPGW_PORTS]))
             elif svc == "semua":
                 JOB.start("Restart semua service",
                           lambda: restart_banyak(list(allowed)))
