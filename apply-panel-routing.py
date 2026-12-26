@@ -155,7 +155,8 @@ def https_healthz_ok():
     untuk tes mock; RZ_PANEL_SKIP_HTTPS_CHECK=1 jalan keluar manual
     bila VPS NAT membuat cek dari dalam selalu gagal padahal dari
     HP jalan."""
-    if os.environ.get("RZ_PANEL_SKIP_HTTPS_CHECK") == "1":
+    wajib = os.environ.get("RZ_PANEL_REQUIRE_HTTPS_CHECK") == "1"
+    if os.environ.get("RZ_PANEL_SKIP_HTTPS_CHECK") == "1" and not wajib:
         print("Cek HTTPS dilewati (RZ_PANEL_SKIP_HTTPS_CHECK=1).")
         return True
     url_env = os.environ.get("RZ_PANEL_HTTPS_HEALTHZ_URL")
@@ -173,11 +174,25 @@ def https_healthz_ok():
     try:
         domain = open(domain_file).read().strip().lower()
     except OSError:
+        if wajib:
+            print("File domain %s tidak ada — cek HTTPS wajib "
+                  "gagal, bind bootstrap TIDAK ditutup."
+                  % domain_file)
+            return False
         return True
     if not re.match(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?"
                     r"(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$", domain):
+        if wajib:
+            print("Domain di %s tidak valid (%s) — cek HTTPS "
+                  "wajib gagal, bind bootstrap TIDAK ditutup."
+                  % (domain_file, domain))
+            return False
         return True
     if not shutil.which("curl"):
+        if wajib:
+            print("curl tidak ada — cek HTTPS wajib gagal, bind "
+                  "bootstrap TIDAK ditutup.")
+            return False
         print("curl tidak ada, cek HTTPS domain dilewati.")
         return True
     target = ["127.0.0.1"]
@@ -234,6 +249,19 @@ def reload_service(name):
 def _backup(path):
     backup = path + ".bak-panel-" + time.strftime("%Y%m%d-%H%M%S")
     shutil.copy2(path, backup)
+    # Backup routing lama tidak menumpuk: simpan 3 terbaru.
+    try:
+        folder = os.path.dirname(path) or "."
+        awalan = os.path.basename(path) + ".bak-panel-"
+        lama = sorted(f for f in os.listdir(folder)
+                      if f.startswith(awalan))
+        for f in lama[:-3] if len(lama) > 3 else []:
+            try:
+                os.remove(os.path.join(folder, f))
+            except OSError:
+                pass
+    except OSError:
+        pass
     return backup
 
 
@@ -382,18 +410,57 @@ def main(argv=None):
         return 1
     if not https_healthz_ok():
         return 1
-    if os.path.isfile(ENV_FILE):
-        if set_env_bind(ENV_FILE, "127.0.0.1"):
-            print("Bind panel dikembalikan ke 127.0.0.1.")
-            if not no_restart:
-                print("Restart panel terjadwal...")
-                subprocess.Popen(
-                    ["bash", "-c",
-                     "sleep 2; systemctl restart roodyzain-panel"],
-                    start_new_session=True,
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        else:
-            print("Bind panel sudah 127.0.0.1.")
+    if not os.path.isfile(ENV_FILE):
+        # Env hilang = bind bootstrap tidak bisa ditutup; dulu
+        # diam-diam sukses padahal port panel tetap terbuka.
+        print("File env panel tidak ditemukan: %s — bind "
+              "bootstrap TIDAK ditutup." % ENV_FILE)
+        return 1
+    bind_lama = parse_env_file(ENV_FILE).get("RZ_PANEL_BIND",
+                                             "0.0.0.0")
+    try:
+        berubah = set_env_bind(ENV_FILE, "127.0.0.1")
+    except OSError as e:
+        print("Gagal menulis bind panel ke %s: %s — bootstrap "
+              "tidak ditutup." % (ENV_FILE, e))
+        return 1
+    print("Bind panel dikembalikan ke 127.0.0.1." if berubah
+          else "Bind panel sudah 127.0.0.1.")
+    if not no_restart:
+        # Restart selalu (env bisa sudah 127 tapi proses lama
+        # masih bind 0.0.0.0) + watchdog: healthz gagal sesudah
+        # restart = bind lama dibuka lagi, admin tidak terkunci.
+        print("Restart panel terjadwal (watchdog healthz)...")
+        skrip = (
+            "sleep 2; systemctl restart roodyzain-panel; "
+            "for i in $(seq 1 15); do "
+            "body=$(curl -fsS --max-time 3 "
+            "\"http://127.0.0.1:%d/panel/healthz\" 2>/dev/null "
+            "|| true); "
+            "case \"$body\" in ok|\"ok \"*) exit 0;; esac; "
+            "sleep 2; done; "
+            "python3 -c \"import re,sys; p=sys.argv[1]; "
+            "t=open(p).read(); "
+            "t=re.sub(r'(?m)^RZ_PANEL_BIND=.*$', "
+            "'RZ_PANEL_BIND=%s', t, count=1) "
+            "if 'RZ_PANEL_BIND=' in t else "
+            "t+'RZ_PANEL_BIND=%s\\n'; "
+            "open(p+'.tmp-watchdog','w').write(t); "
+            "import os; os.chmod(p+'.tmp-watchdog',0o600); "
+            "os.replace(p+'.tmp-watchdog',p)\" \"%s\"; "
+            "systemctl restart roodyzain-panel"
+            % (port,
+               bind_lama if re.match(r"^[0-9]+(\.[0-9]+){3}$",
+                                     bind_lama)
+               and bind_lama != "127.0.0.1" else "0.0.0.0",
+               bind_lama if re.match(r"^[0-9]+(\.[0-9]+){3}$",
+                                     bind_lama)
+               and bind_lama != "127.0.0.1" else "0.0.0.0",
+               ENV_FILE))
+        subprocess.Popen(["bash", "-c", skrip],
+                         start_new_session=True,
+                         stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
     return 0
 
 

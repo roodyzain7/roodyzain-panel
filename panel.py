@@ -24,6 +24,7 @@ import signal
 import socket
 import subprocess
 import tarfile
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -33,7 +34,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from rzstate import RzState, StateError, DOMAIN_RE, PROTOS, valid_domain
 
-VERSION = "1.3.18"
+VERSION = "1.3.19"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("RZ_PANEL_DATA", "/var/lib/roodyzain-panel")
 STATE = RzState()
@@ -70,9 +71,19 @@ def run_pg(args, timeout=30, env=None, input_text=None):
 
 
 # Satu lock pemeliharaan: instalasi bahan dan JOB Features tidak
-# boleh jalan bersamaan (saling menimpa config/service).
+# boleh jalan bersamaan (saling menimpa config/service). Lock juga
+# dipegang sebagai flock file selama pekerjaan jalan supaya
+# install-panel.sh dari terminal menolak update/restart panel di
+# tengah JOB/instalasi (race dua arah: panel menolak saat
+# install-panel jalan, install-panel menolak saat panel bekerja).
 _MAINT_LOCK = threading.Lock()
 _MAINT_OWNER = [""]
+_MAINT_FD = [None]
+MAINT_LOCK = os.environ.get(
+    "RZ_PANEL_MAINT_LOCK", "/var/lock/roodyzain-panel-maint.lock")
+INSTALL_PANEL_LOCK = os.environ.get(
+    "RZ_PANEL_INSTALL_LOCK",
+    "/var/lock/roodyzain-panel-install-panel.lock")
 
 
 def maint_acquire(owner):
@@ -81,10 +92,35 @@ def maint_acquire(owner):
             "Pekerjaan pemeliharaan lain sedang berjalan: %s. "
             "Tunggu selesai dulu." % (_MAINT_OWNER[0] or "lainnya"))
     _MAINT_OWNER[0] = owner
+    if not DRY_RUN:
+        fd = None
+        try:
+            fd = os.open(MAINT_LOCK, os.O_CREAT | os.O_RDWR, 0o644)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _MAINT_FD[0] = fd
+        except BlockingIOError:
+            if fd is not None:
+                os.close(fd)
+            _MAINT_OWNER[0] = ""
+            _MAINT_LOCK.release()
+            raise StateError(
+                "Pekerjaan pemeliharaan lain sedang berjalan "
+                "(proses panel lain). Tunggu selesai dulu.")
+        except OSError:
+            # Lock file tidak bisa dipegang (izin/fs): lock thread
+            # tetap berlaku, jangan gagalkan pekerjaan karenanya.
+            _MAINT_FD[0] = None
 
 
 def maint_release():
     _MAINT_OWNER[0] = ""
+    if _MAINT_FD[0] is not None:
+        try:
+            fcntl.flock(_MAINT_FD[0], fcntl.LOCK_UN)
+            os.close(_MAINT_FD[0])
+        except OSError:
+            pass
+        _MAINT_FD[0] = None
     try:
         _MAINT_LOCK.release()
     except RuntimeError:
@@ -95,19 +131,12 @@ INSTALL_LOCK = os.environ.get(
     "RZ_INSTALL_LOCK", "/var/lock/roodyzain-panel-install.lock")
 
 
-def bahan_masih_berjalan():
-    """True bila flock installer bahan masih dipegang proses lain.
-
-    Panel bisa restart di tengah instalasi (update panel, OOM):
-    thread Installer mati tapi setup.sh anaknya (session sendiri)
-    tetap jalan. Tanpa cek ini, panel baru mengira instalasi sudah
-    selesai dan Start Installation/mutasi akun berikutnya menimpa
-    pekerjaan setup yang masih berjalan (work dir dihapus, config
-    tertimpa di tengah)."""
+def _lock_di_pegang(path):
+    """True bila flock file dipegang proses lain."""
     if DRY_RUN:
         return False
     try:
-        fd = os.open(INSTALL_LOCK, os.O_CREAT | os.O_RDWR, 0o644)
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
     except OSError:
         return False
     try:
@@ -121,11 +150,34 @@ def bahan_masih_berjalan():
         os.close(fd)
 
 
+def bahan_masih_berjalan():
+    """True bila flock installer bahan masih dipegang proses lain.
+
+    Panel bisa restart di tengah instalasi (update panel, OOM):
+    thread Installer mati tapi setup.sh anaknya (session sendiri)
+    tetap jalan. Tanpa cek ini, panel baru mengira instalasi sudah
+    selesai dan Start Installation/mutasi akun berikutnya menimpa
+    pekerjaan setup yang masih berjalan (work dir dihapus, config
+    tertimpa di tengah)."""
+    return _lock_di_pegang(INSTALL_LOCK)
+
+
+def install_panel_masih_berjalan():
+    """True bila install-panel.sh terminal sedang jalan (swap app/
+    env/unit + restart panel): Start Installation/JOB/mutasi dari
+    panel lama ditolak sampai selesai, jangan saling menimpa."""
+    return _lock_di_pegang(INSTALL_PANEL_LOCK)
+
+
 def tolak_saat_instalasi(aksi="Aksi ini"):
     if INSTALLER.running or bahan_masih_berjalan():
         raise StateError(
             "%s ditolak: instalasi bahan sedang berjalan. "
             "Tunggu instalasi selesai dulu." % aksi)
+    if install_panel_masih_berjalan():
+        raise StateError(
+            "%s ditolak: install-panel.sh sedang berjalan di "
+            "terminal. Tunggu selesai, lalu muat ulang panel." % aksi)
 
 
 # ---------------------------------------------------------------- auth
@@ -141,8 +193,15 @@ def check_password(pw):
     if stored.startswith("pbkdf2$"):
         try:
             _, iters, salt, want = stored.split("$", 3)
+            iters = int(iters)
+            # Iterasi raksasa di env rusak = login menggantung
+            # berjam-jam; hash sah panel 200000 iterasi.
+            if not 1000 <= iters <= 2_000_000:
+                return False
+            if len(want) != 64 or len(salt) < 32 or len(salt) % 2:
+                return False
             got = hashlib.pbkdf2_hmac("sha256", pw.encode(),
-                                      bytes.fromhex(salt), int(iters)).hex()
+                                      bytes.fromhex(salt), iters).hex()
             return hmac.compare_digest(got, want)
         except ValueError:
             return False
@@ -591,8 +650,13 @@ def pastikan_udpgw(binary_candidates=("/usr/bin/badvpn-udpgw",
             return False, "UDPGW daemon-reload gagal (rc=%d)" % r.returncode
         gagal = []
         for port in UDPGW_PORTS:
-            r = runner(["systemctl", "enable", "--now",
+            # enable + restart eksplisit: enable --now saja
+            # membiarkan proses lama (binary/unit lama) tetap jalan.
+            r = runner(["systemctl", "enable",
                         "badvpn-udpgw@%d" % port], timeout=30)
+            if r.returncode == 0:
+                r = runner(["systemctl", "restart",
+                            "badvpn-udpgw@%d" % port], timeout=30)
             if r.returncode != 0:
                 gagal.append(str(port))
         sts = status_fn() if status_fn else udpgw_status()
@@ -763,9 +827,18 @@ def cek_siap_install(domain, log, ip_publik=None, record=None,
             hasil = ns_record
         else:
             hasil = _record_ns(nama)
-        if hasil:
+        if hasil and domain.lower() in \
+                {h.lower().rstrip(".") for h in hasil}:
             log("Record NS %s terbaca: %s ✅"
                 % (nama, ", ".join(sorted(hasil))))
+        elif hasil:
+            catatan.append("record NS %s menunjuk ke %s, bukan %s"
+                           % (nama, ", ".join(sorted(hasil)), domain))
+            log("[CATATAN] Record NS %s menunjuk ke %s, bukan ke %s "
+                "— SlowDNS/DNSTT tidak akan connect. Perbaiki "
+                "record NS %s -> %s di DNS."
+                % (nama, ", ".join(sorted(hasil)), domain, nama,
+                   domain))
         elif hasil is None:
             catatan.append("record NS %s tidak bisa dicek" % nama)
             log("[CATATAN] Record NS %s tidak bisa dicek (DNS publik "
@@ -781,6 +854,72 @@ def cek_siap_install(domain, log, ip_publik=None, record=None,
     return catatan
 
 
+def cek_ns_aktual(domain, log, sd=None, ns_record=None):
+    """Sesudah setup: cek record NS nameserver AKTUAL dari state
+    (HC/1FTunnel Xray/SSH/DNSTT/Surya), bukan tebakan nama sebelum
+    install. Return (catatan, belum_lengkap): NS belum ada/salah
+    target = catatan (user pasang di DNS); loopback HC/Surya tidak
+    ada = catatan output tidak tampil (binary tertutup tidak
+    dibundel bahan fresh); loopback ada tapi service mati =
+    belum lengkap."""
+    sd = STATE.slowdns_info() if sd is None else sd
+    catatan, belum = [], []
+    nama_ns = []
+    for nama in (sd.get("hc_domain"), sd.get("x1ft_domain"),
+                 sd.get("ns1ft_domain"), sd.get("dnstt_domain"),
+                 sd.get("surya_domain") if sd.get("surya_loopback")
+                 else ""):
+        if nama and nama not in nama_ns:
+            nama_ns.append(nama)
+    if nama_ns:
+        log("Mengecek record NS nameserver aktual...")
+    for nama in nama_ns:
+        if callable(ns_record):
+            hasil = ns_record(nama)
+        elif isinstance(ns_record, dict):
+            hasil = ns_record.get(nama)
+        elif ns_record is not None:
+            hasil = ns_record
+        else:
+            hasil = _record_ns(nama)
+        if hasil and domain.lower() in \
+                {h.lower().rstrip(".") for h in hasil}:
+            log("Record NS %s -> %s ✅" % (nama, domain))
+        elif hasil:
+            catatan.append("record NS %s menunjuk ke %s, bukan %s"
+                           % (nama, ", ".join(sorted(hasil)), domain))
+            log("[CATATAN] Record NS %s menunjuk ke %s, bukan %s."
+                % (nama, ", ".join(sorted(hasil)), domain))
+        elif hasil is None:
+            catatan.append("record NS %s tidak bisa dicek" % nama)
+            log("[CATATAN] Record NS %s tidak bisa dicek." % nama)
+        else:
+            catatan.append("record NS %s belum ada" % nama)
+            log("[CATATAN] Record NS %s belum ada — pasang NS %s "
+                "-> %s di DNS (abu-abu/DNS only) supaya SlowDNS "
+                "connect dari HP." % (nama, nama, domain))
+    for label, ada_state, loopback, svc in (
+            ("HC", bool(sd.get("hc_domain") and sd.get("hc_pubkey")),
+             sd.get("hc_loopback"), "slowdns-hc-loopback"),
+            ("Surya", bool(sd.get("surya_domain")
+                           and sd.get("surya_pubkey")),
+             sd.get("surya_loopback"), "slowdns-surya-loopback")):
+        if ada_state and not loopback:
+            catatan.append(
+                "loopback SlowDNS %s belum terpasang, output %s "
+                "tidak ditampilkan" % (label, label))
+            log("[CATATAN] Loopback SlowDNS %s belum terpasang "
+                "(binary tertutup tidak dibundel bahan) — output "
+                "%s tidak ditampilkan di akun." % (label, label))
+        elif loopback:
+            st = service_status(svc)
+            if st not in ("active", "mock"):
+                belum.append("SlowDNS %s (%s) tidak active: %s"
+                             % (label, svc, st))
+                log("[BELUM LENGKAP] %s: %s" % (svc, st))
+    return catatan, belum
+
+
 MAX_UNDUH_BYTES = 256 * 1024 * 1024
 MAX_TAR_TOTAL = 512 * 1024 * 1024
 MAX_TAR_FILE = 256 * 1024 * 1024
@@ -788,9 +927,11 @@ MAX_TAR_MEMBERS = 20000
 
 
 def _unduh_dengan_retry(url, dest, log, percobaan=3,
-                        max_bytes=MAX_UNDUH_BYTES):
+                        max_bytes=MAX_UNDUH_BYTES, deadline_abs=None):
     """Unduh file (batas ukuran), coba ulang bila jaringan/GitHub
-    hiccup sesaat — dulu sekali gagal = instalasi gagal."""
+    hiccup sesaat — dulu sekali gagal = instalasi gagal.
+    deadline_abs membatasi TOTAL semua percobaan+unduh ulang tar
+    korup, bukan per percobaan saja."""
     galat = None
     for i in range(1, percobaan + 1):
         try:
@@ -801,6 +942,12 @@ def _unduh_dengan_retry(url, dest, log, percobaan=3,
             # tidak menolong unduhan menetes 1 byte/menit (nyangkut
             # berjam-jam, lock pemeliharaan ikut terkunci).
             deadline = time.time() + 600
+            if deadline_abs is not None:
+                deadline = min(deadline, deadline_abs)
+            if time.time() > deadline:
+                raise StateError(
+                    "Unduhan bahan melewati batas waktu keseluruhan, "
+                    "dibatalkan.")
             with urllib.request.urlopen(req, timeout=120) as r, \
                     open(dest, "wb") as f:
                 while True:
@@ -825,6 +972,9 @@ def _unduh_dengan_retry(url, dest, log, percobaan=3,
         except Exception as e:  # jaringan putus di tengah termasuk
             galat = e
         if i < percobaan:
+            if deadline_abs is not None and \
+                    time.time() + 3 * i > deadline_abs:
+                break
             log("Unduhan gagal (%s), coba lagi %d/%d..."
                 % (galat, i + 1, percobaan))
             time.sleep(3 * i)
@@ -833,7 +983,8 @@ def _unduh_dengan_retry(url, dest, log, percobaan=3,
 
 
 def ekstrak_tar_aman(sumber, dest, max_total=MAX_TAR_TOTAL,
-                     max_file=MAX_TAR_FILE, prefix_map=None):
+                     max_file=MAX_TAR_FILE, prefix_map=None,
+                     mode_cap=0o755):
     """Ekstrak tar/tar.gz dengan aman: tolak path absolut, ..,
     symlink/hardlink, device/fifo, dan batas jumlah/ukuran member.
     prefix_map: {awalan_member: folder_tujuan} untuk format backup
@@ -910,7 +1061,7 @@ def ekstrak_tar_aman(sumber, dest, max_total=MAX_TAR_TOTAL,
                             % m.name)
                     f.write(chunk)
             try:
-                os.chmod(target, m.mode & 0o777)
+                os.chmod(target, m.mode & mode_cap)
             except OSError:
                 pass
             terpasang.append(target)
@@ -921,9 +1072,14 @@ def _unduh_dan_ekstrak(url, work, log, nama="bahan"):
     """Unduh tarball + ekstrak aman; tar korup (unduhan terpotong)
     diunduh ulang sampai 3x. Return folder hasil ekstrak."""
     galat = None
+    # Batas total unduh+unduh ulang tar korup 15 menit: dulu
+    # 3 percobaan x 3 unduh ulang x 10 menit bisa >1 jam lock
+    # pemeliharaan terkunci tanpa kemajuan.
+    deadline_abs = time.time() + 900
     for i in range(1, 4):
         tarball = os.path.join(work, "%s-%d.tar.gz" % (nama, i))
-        _unduh_dengan_retry(url, tarball, log)
+        _unduh_dengan_retry(url, tarball, log,
+                            deadline_abs=deadline_abs)
         h = hashlib.sha256()
         with open(tarball, "rb") as fh:
             for chunk in iter(lambda: fh.read(262144), b""):
@@ -1044,8 +1200,15 @@ class Installer:
         self.lock = threading.Lock()
         self.running = False
         self.result = ""
+        # Result final hanya sesudah routing diketahui hasilnya;
+        # result sebelum routing masih provisional (banner halaman
+        # tidak boleh hijau sebelum routing lolos).
+        self.final_result = ""
         self.domain = ""
         self._marker_disentuh = False
+        self._work = ""
+        self._log_bytes = 0
+        self._log_penuh = False
         os.makedirs(DATA_DIR, exist_ok=True)
         self.log_path = os.path.join(DATA_DIR, "installer.log")
         self._load_state()
@@ -1060,13 +1223,16 @@ class Installer:
         except (OSError, ValueError):
             return
         self.domain = st.get("domain", "")
-        if st.get("running") and st.get("pid") != os.getpid():
-            # Panel restart di tengah instalasi: jangan mengaku
-            # masih jalan/sukses.
+        if st.get("running"):
+            # Objek Installer baru dibuat saat panel start: state
+            # running selalu basi (thread lama sudah mati), walau
+            # pid kebetulan sama sesudah restart/reboot.
             self.result = "gagal (panel restart di tengah instalasi)"
+            self.final_result = self.result
             self._persist(self.result, False)
         else:
             self.result = st.get("result", "")
+            self.final_result = self.result
 
     def _persist(self, result, running):
         try:
@@ -1081,17 +1247,36 @@ class Installer:
         except OSError:
             pass
 
-    def log(self, text):
+    def log(self, text, force=False):
         text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", str(text))
         # Baris log dibatasi: output setup tanpa newline ber-MB
         # tidak boleh menghabiskan RAM/disk panel 1 GB.
         if len(text) > 8192:
             text = text[:8192] + "…[dipotong]"
+        # Total log dibatasi 8 MB: setup yang mencetak jutaan baris
+        # tidak boleh memenuhi disk; banner penutup tetap ditulis.
+        if self._log_penuh and not force:
+            return
+        if self._log_bytes > 8 * 1024 * 1024 and not force:
+            self._log_penuh = True
+            text = ("[LOG DIPOTONG] Log instalasi melebihi 8 MB, "
+                    "baris berikutnya tidak ditulis.")
+        baris = text if text.endswith("\n") else text + "\n"
         with open(self.log_path, "a", encoding="utf-8") as f:
-            f.write(text if text.endswith("\n") else text + "\n")
+            f.write(baris)
+        self._log_bytes += len(baris.encode())
 
     def read_log(self, offset):
         try:
+            offset = max(0, int(offset))
+        except (TypeError, ValueError):
+            offset = 0
+        try:
+            ukuran = os.path.getsize(self.log_path)
+            if offset > ukuran:
+                # Log terpotong instalasi baru: mulai dari awal,
+                # jangan nyangkut di offset lama selamanya.
+                offset = 0
             with open(self.log_path, encoding="utf-8",
                       errors="replace") as f:
                 f.seek(offset)
@@ -1101,17 +1286,31 @@ class Installer:
             return "", offset
 
     def start(self, domain, domain_dnstt, install_password):
+        if install_panel_masih_berjalan():
+            raise StateError(
+                "install-panel.sh sedang berjalan di terminal — "
+                "Start Installation ditolak sampai selesai.")
         with self.lock:
             if self.running:
                 raise StateError("Instalasi sedang berjalan.")
             maint_acquire("instalasi bahan")
             self.running = True
             self.result = ""
-            self.domain = domain
+            self.final_result = ""
+            self.domain = (domain or "").strip().lower()
+            domain = self.domain
+            domain_dnstt = (domain_dnstt or "").strip().lower()
         try:
             os.makedirs(DATA_DIR, exist_ok=True)
+            try:
+                os.chmod(DATA_DIR, 0o700)
+            except OSError:
+                pass
             self.log_path = os.path.join(DATA_DIR, "installer.log")
             open(self.log_path, "w").close()
+            self._log_bytes = 0
+            self._log_penuh = False
+            self._work = ""
             self._persist("", True)
             # Marker bahan TIDAK disentuh di sini: domain/password/
             # preflight yang salah tidak boleh menghapus status
@@ -1128,11 +1327,11 @@ class Installer:
             raise
 
     def _penutup(self, judul, detail=""):
-        self.log("=" * 52)
-        self.log(judul)
+        self.log("=" * 52, force=True)
+        self.log(judul, force=True)
         if detail:
-            self.log(detail)
-        self.log("=" * 52)
+            self.log(detail, force=True)
+        self.log("=" * 52, force=True)
 
     def _run(self, domain, domain_dnstt, install_password):
         restart_panel = False
@@ -1149,16 +1348,18 @@ class Installer:
             if not DRY_RUN and self._marker_disentuh:
                 tulis_marker_bahan("gagal", domain)
         finally:
+            self.final_result = self.result
             self.running = False
             # Result persisten DULU, restart panel paling akhir.
             self._persist(self.result, False)
+            if self._work:
+                # Folder unduhan bahan unik per instalasi dibersihkan:
+                # tarball/repo basi tidak tertinggal di /tmp.
+                shutil.rmtree(self._work, ignore_errors=True)
+                self._work = ""
             maint_release()
             if restart_panel:
-                subprocess.Popen(
-                    ["bash", "-c",
-                     "sleep 3; systemctl restart roodyzain-panel"],
-                    start_new_session=True,
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                jadwal_restart_panel()
 
     def _snapshot_akun(self):
         """Snapshot akun/limitip/kuota SEBELUM setup bahan jalan.
@@ -1190,6 +1391,7 @@ class Installer:
         try:
             with open(tmp, "wb") as f:
                 f.write(data)
+            os.chmod(tmp, 0o600)
             os.replace(tmp, path)
         except OSError as e:
             raise StateError(
@@ -1247,8 +1449,14 @@ class Installer:
             return False, False
         args = ["python3", routing,
                 "--keep-bootstrap" if keep_bootstrap else "--no-restart"]
+        env = _env_tanpa_secret()
+        if not keep_bootstrap:
+            # Instalasi bahan: cek HTTPS domain WAJIB (file domain/
+            # curl hilang = gagal, bukan dilewati diam-diam lalu
+            # bootstrap ditutup padahal https 404).
+            env["RZ_PANEL_REQUIRE_HTTPS_CHECK"] = "1"
         try:
-            r = run_pg(args, timeout=120)
+            r = run_pg(args, timeout=120, env=env)
             self.log((r.stdout + r.stderr).strip() or "routing selesai")
             return r.returncode == 0, \
                 "Bind panel dikembalikan" in (r.stdout + r.stderr)
@@ -1264,6 +1472,12 @@ class Installer:
         if not valid_domain(domain_dnstt):
             raise StateError("Format domain DNSTT tidak valid "
                              "(IP literal tidak boleh).")
+        if domain_dnstt == domain or \
+                domain_dnstt == "slow." + domain:
+            raise StateError(
+                "Domain DNSTT tidak boleh sama dengan domain utama "
+                "atau nameserver HC (slow.%s) — delegasi NS akan "
+                "bentrok." % domain)
         self.log("Domain utama : %s" % domain)
         self.log("Domain DNSTT : %s (record NS harus menunjuk ke VPS ini)"
                  % domain_dnstt)
@@ -1283,11 +1497,30 @@ class Installer:
                 "Installer bahan dari proses sebelumnya masih "
                 "berjalan (flock terkunci) — tunggu selesai, jangan "
                 "Start Installation dobel.")
+        if install_panel_masih_berjalan():
+            raise StateError(
+                "install-panel.sh sedang berjalan di terminal — "
+                "Start Installation ditolak sampai selesai.")
+        # Port panel yang bentrok port bahan (80/443/53/UDPGW/dll)
+        # membuat setup gagal/nyangkut di tengah: tolak di awal.
+        try:
+            port_panel = int(os.environ.get("RZ_PANEL_PORT", "3000"))
+        except ValueError:
+            port_panel = 3000
+        if port_panel in (53, 80, 443, 2222, 18080) or \
+                port_panel in UDPGW_PORTS:
+            raise StateError(
+                "Port panel %d bentrok dengan port bahan "
+                "ROODYZAIN. Ubah RZ_PANEL_PORT di panel.env ke "
+                "port bebas (mis. 3000), restart panel, lalu "
+                "ulangi. Belum ada yang diubah." % port_panel)
         catatan_ns = cek_siap_install(domain, self.log,
                                       domain_dnstt=domain_dnstt)
-        work = "/tmp/roodyzain-panel-install"
-        shutil.rmtree(work, ignore_errors=True)
-        os.makedirs(work)
+        # Folder kerja unik per instalasi (bukan path tetap di /tmp
+        # yang bisa ditanami symlink/file basi user SSH lain),
+        # dibersihkan _run sesudah selesai/gagal.
+        work = tempfile.mkdtemp(prefix="roodyzain-panel-install-")
+        self._work = work
         url = ("https://github.com/roodyzain7/roodyzain-vpn/archive/"
                "refs/heads/main.tar.gz")
         self.log("Mengunduh bahan ROODYZAIN dari GitHub...")
@@ -1320,19 +1553,27 @@ class Installer:
             raise StateError("Password instalasi salah.")
         self.log("Password instalasi benar.")
         akun_lama, limitip_lama, kuota_lama = self._snapshot_akun()
+        if bahan_masih_berjalan():
+            # Installer lain mulai selama unduh/preflight: jangan
+            # sentuh marker/routing, tunggu yang itu selesai.
+            raise StateError(
+                "Installer bahan lain mulai berjalan selama "
+                "unduhan (flock terkunci) — instalasi ini "
+                "dibatalkan sebelum mengubah apa pun.")
         self.log("Menjalankan installer bahan "
                  "(HAProxy/Nginx/Xray/SlowDNS/UDPGW)...")
         # Mulai titik ini bahan benar-benar diubah: marker lama
         # tidak berlaku lagi sampai instalasi ini selesai.
         tulis_marker_bahan("berjalan", domain)
         self._marker_disentuh = True
-        env = dict(os.environ, RZ_INSTALL_BADVPN="1", RZ_DOMAIN=domain,
-                   RZ_DOMAIN_DNSTT=domain_dnstt, RZ_REPO_DIR=repo,
-                   HOME="/root", USER="root", LOGNAME="root",
-                   TERM="dumb", NO_COLOR="1",
-                   DEBIAN_FRONTEND="noninteractive")
+        env = _env_tanpa_secret({
+            "RZ_INSTALL_BADVPN": "1", "RZ_DOMAIN": domain,
+            "RZ_DOMAIN_DNSTT": domain_dnstt, "RZ_REPO_DIR": repo,
+            "HOME": "/root", "USER": "root", "LOGNAME": "root",
+            "TERM": "dumb", "NO_COLOR": "1",
+            "DEBIAN_FRONTEND": "noninteractive"})
         proc = subprocess.Popen(
-            ["flock", "-n", "/var/lock/roodyzain-panel-install.lock",
+            ["flock", "-n", "-E", "99", INSTALL_LOCK,
              "bash", setup, "--background-run"],
             cwd=repo, env=env, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -1405,6 +1646,13 @@ class Installer:
             raise StateError(
                 "Installer bahan timeout 60 menit, process group "
                 "dimatikan.")
+        if rc == 99:
+            # flock konflik: installer bahan lain yang pegang lock.
+            # Jangan routing/marker gagal menimpa pekerjaan dia.
+            self._marker_disentuh = False
+            raise StateError(
+                "Installer bahan lain sedang berjalan (flock "
+                "terkunci) — tunggu selesai, jangan dobel.")
         if rc != 0:
             # Gagal: bootstrap TIDAK ditutup, UDPGW/menu/sinkron
             # dilewati. Routing keep-bootstrap tetap dicoba supaya
@@ -1456,6 +1704,13 @@ class Installer:
                 % len(laporan["failed"]))
         else:
             self.log("Sinkron akun lengkap, xray active.")
+        # NS nameserver aktual + loopback HC/Surya: sukses penuh
+        # hanya bila delegasi NS terbaca dan rantai loopback ada.
+        catatan_aktual, belum_aktual = cek_ns_aktual(domain, self.log)
+        for c in catatan_aktual:
+            if c not in catatan_ns:
+                catatan_ns.append(c)
+        catatan_belum.extend(belum_aktual)
         if catatan_belum:
             result = "selesai dengan catatan (belum lengkap)"
         elif catatan_ns:
@@ -1482,8 +1737,10 @@ class Installer:
             tulis_marker_bahan("belum_lengkap", domain)
             self._penutup(
                 "⚠️ INSTALASI SELESAI DENGAN CATATAN (BELUM LENGKAP)",
-                "Belum lengkap: %s. Panel: https://%s/panel/"
-                % ("; ".join(catatan_belum), domain))
+                "Belum lengkap: %s.%s Panel: https://%s/panel/"
+                % ("; ".join(catatan_belum),
+                   (" Catatan: %s." % "; ".join(catatan_ns))
+                   if catatan_ns else "", domain))
         elif catatan_ns:
             tulis_marker_bahan("catatan", domain)
             self._penutup(
@@ -1499,6 +1756,93 @@ class Installer:
         # yang jalan (env bisa sudah 127.0.0.1 tapi proses lama
         # masih bind 0.0.0.0 — bootstrap terbuka diam-diam).
         return result, True
+
+
+def _env_tanpa_secret(extra=None):
+    """Env subprocess tanpa secret/hash password panel: setup bahan
+    dan perintah terminal tidak perlu tahu kredensial panel."""
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("RZ_PANEL_SECRET", "RZ_PANEL_PASSWORD_HASH",
+                        "RZ_PANEL_PASSWORD")}
+    if extra:
+        env.update(extra)
+    return env
+
+
+def jadwal_restart_panel(jalankan=True):
+    """Restart panel terjadwal + watchdog anti terkunci di luar:
+    sesudah restart healthz 127.0.0.1:<port> harus menjawab; gagal
+    = bind env dikembalikan 0.0.0.0 + restart lagi supaya panel
+    tetap bisa dibuka lewat IP:port untuk memperbaiki."""
+    try:
+        port = int(os.environ.get("RZ_PANEL_PORT", "3000"))
+        if not 1 <= port <= 65535:
+            port = 3000
+    except ValueError:
+        port = 3000
+    env_file = os.environ.get("RZ_PANEL_ENV",
+                              "/etc/roodyzain-panel/panel.env")
+    watchdog = os.path.join(DATA_DIR, "restart-watchdog.sh")
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(watchdog, "w") as f:
+            f.write(
+                "#!/bin/bash\n"
+                "sleep 3\n"
+                "systemctl restart roodyzain-panel\n"
+                "for i in $(seq 1 15); do\n"
+                "  body=$(curl -fsS --max-time 3 "
+                "\"http://127.0.0.1:%d/panel/healthz\" "
+                "2>/dev/null || true)\n"
+                "  case \"$body\" in ok|\"ok \"*) exit 0;; esac\n"
+                "  sleep 2\n"
+                "done\n"
+                "# Panel tidak menjawab sesudah restart: buka lagi\n"
+                "# bootstrap supaya admin tidak terkunci di luar.\n"
+                "python3 - %s <<'PYEOF'\n"
+                "import os, sys\n"
+                "path = sys.argv[1]\n"
+                "try:\n"
+                "    lines = open(path).read().splitlines(True)\n"
+                "except OSError:\n"
+                "    lines = []\n"
+                "out, seen = [], False\n"
+                "for ln in lines:\n"
+                "    if ln.strip().startswith('RZ_PANEL_BIND='):\n"
+                "        if not seen:\n"
+                "            out.append('RZ_PANEL_BIND=0.0.0.0\\n')\n"
+                "            seen = True\n"
+                "    else:\n"
+                "        out.append(ln)\n"
+                "if not seen:\n"
+                "    out.append('RZ_PANEL_BIND=0.0.0.0\\n')\n"
+                "tmp = path + '.tmp-watchdog'\n"
+                "with open(tmp, 'w') as fh:\n"
+                "    fh.write(''.join(out))\n"
+                "os.chmod(tmp, 0o600)\n"
+                "os.replace(tmp, path)\n"
+                "PYEOF\n"
+                "systemctl restart roodyzain-panel\n"
+                % (port, env_file))
+        if jalankan:
+            subprocess.Popen(["bash", watchdog],
+                             start_new_session=True,
+                             stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+        return watchdog
+    except OSError:
+        if not jalankan:
+            raise
+        subprocess.Popen(
+            ["bash", "-c", "sleep 3; systemctl restart "
+             "roodyzain-panel"], start_new_session=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def isi_unit_panel(teks, app_dir, env_dir):
+    """Unit template disesuaikan path app/env efektif."""
+    return teks.replace("/opt/roodyzain-panel", app_dir) \
+        .replace("/etc/roodyzain-panel", env_dir)
 
 
 INSTALLER = Installer()
@@ -1519,6 +1863,10 @@ class Job:
             raise StateError(
                 "Instalasi bahan masih berjalan (proses sebelumnya) "
                 "— pekerjaan ditolak sampai instalasi selesai.")
+        if install_panel_masih_berjalan():
+            raise StateError(
+                "install-panel.sh sedang berjalan di terminal "
+                "— pekerjaan ditolak sampai selesai.")
         with self.lock:
             if self.running:
                 raise StateError("Pekerjaan lain sedang berjalan: %s"
@@ -1550,17 +1898,20 @@ class Job:
         finally:
             self.running = False
             maint_release()
-            # Restart panel (update panel) paling akhir, sesudah
+            # Restart panel (update/restore) paling akhir, sesudah
             # log hasil tertulis — tidak memotong log di tengah.
             if restart_panel:
-                subprocess.Popen(
-                    ["bash", "-c",
-                     "sleep 3; systemctl restart roodyzain-panel"],
-                    start_new_session=True,
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                jadwal_restart_panel()
 
     def log(self, text):
         text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", str(text))
+        if len(text) > 65536:
+            text = text[:65536] + "…[dipotong]"
+        try:
+            if os.path.getsize(self.log_path) > 2 * 1024 * 1024:
+                return
+        except OSError:
+            pass
         with open(self.log_path, "a", encoding="utf-8") as f:
             f.write(text if text.endswith("\n") else text + "\n")
 
@@ -1580,7 +1931,8 @@ def run_cmd(args, timeout=120, env_extra=None, stdin_text=None):
     output. Timeout membunuh process group (run_pg)."""
     if DRY_RUN:
         return "[DRY-RUN] " + " ".join(args)
-    env = dict(os.environ, HOME="/root", TERM="dumb", NO_COLOR="1")
+    env = _env_tanpa_secret(
+        {"HOME": "/root", "TERM": "dumb", "NO_COLOR": "1"})
     if env_extra:
         env.update(env_extra)
     try:
@@ -1595,6 +1947,23 @@ def run_cmd(args, timeout=120, env_extra=None, stdin_text=None):
     if r.returncode not in (0, 2):
         raise StateError(out or ("Perintah gagal (kode %d)." % r.returncode))
     return out or "Selesai."
+
+
+def restart_banyak(services):
+    """Restart semua service satu-satu; satu gagal tidak
+    menghentikan sisanya, ringkasan gagal di akhir."""
+    baris, gagal = [], []
+    for svc in services:
+        try:
+            baris.append("%s: %s" % (svc, run_cmd(
+                ["systemctl", "restart", svc], timeout=60)))
+        except Exception as e:
+            gagal.append(svc)
+            baris.append("%s: GAGAL %s" % (svc, e))
+    if gagal:
+        raise StateError("Restart gagal: %s\n%s"
+                         % (", ".join(gagal), "\n".join(baris)))
+    return "\n".join(baris)
 
 
 def cmd_status(args):
@@ -1660,17 +2029,44 @@ def _save_sched_state(st):
         json.dump(st, f)
     os.replace(tmp, SCHED_STATE_PATH)
 
-def backup_bytes():
+def backup_bytes(sertakan_kunci=True):
     """tar.gz state akun format panel: etc/xray/... — format yang
     sama persis dengan yang dibaca restore panel (dulu arcname
     xray-state, restore mengekstrak ke / sehingga tidak nyambung).
     Token Telegram tidak ikut terkirim."""
     buf = io.BytesIO()
+    total = [0]
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
         if os.path.isdir(STATE.dir):
             def _filter(ti):
-                return None if os.path.basename(ti.name) == \
-                    "telegram.conf" else ti
+                # Token Telegram tidak ikut; symlink/fifo/socket/
+                # device dilewati (fifo bisa menggantung backup,
+                # symlink membuat restore menolak tar-nya sendiri);
+                # file log dilewati (bisa ber-GB, bukan state akun).
+                if os.path.basename(ti.name) == "telegram.conf":
+                    return None
+                if not sertakan_kunci and (
+                        ti.name.endswith(".key")
+                        or "private" in os.path.basename(ti.name)):
+                    # Backup yang keluar server (Telegram) tidak
+                    # membawa private key.
+                    return None
+                if ti.name.endswith(".log"):
+                    return None
+                if not (ti.isfile() or ti.isdir()):
+                    return None
+                if ti.isfile():
+                    if ti.size > 128 * 1024 * 1024:
+                        raise StateError(
+                            "File state %s terlalu besar untuk "
+                            "backup (%d MB)." % (ti.name,
+                                                 ti.size // 1048576))
+                    total[0] += ti.size
+                    if total[0] > 256 * 1024 * 1024:
+                        raise StateError(
+                            "Total state akun melebihi 256 MB, "
+                            "backup dibatalkan.")
+                return ti
             tf.add(STATE.dir, arcname="etc/xray", filter=_filter)
     return buf.getvalue()
 
@@ -1704,6 +2100,7 @@ def buat_backup_panel():
     tmp = path + ".tmp-panel"
     with open(tmp, "wb") as f:
         f.write(data)
+    os.chmod(tmp, 0o600)
     os.replace(tmp, path)
     return path, len(data)
 
@@ -1748,6 +2145,7 @@ def restore_backup_file(path, root="/", routing=True, sync_fn=None):
         try:
             with open(tmp, "wb") as f:
                 f.write(data)
+            os.chmod(tmp, 0o600)
             os.replace(tmp, snap)
         except OSError as e:
             raise StateError(
@@ -1757,7 +2155,8 @@ def restore_backup_file(path, root="/", routing=True, sync_fn=None):
     state_dest = STATE.dir if root == "/" else os.path.join(
         root, "etc", "xray")
     terpasang = ekstrak_tar_aman(
-        path, root, prefix_map={"xray-state/": state_dest})
+        path, root, prefix_map={"xray-state/": state_dest},
+        mode_cap=0o640)
     hasil = ["Restore terpasang: %d file dari %s."
              % (len(terpasang), os.path.basename(path))]
     masalah = []
@@ -1795,7 +2194,7 @@ def restore_backup_file(path, root="/", routing=True, sync_fn=None):
 def kirim_backup_telegram():
     nama = "roodyzain-backup-%s.tar.gz" % time.strftime("%Y%m%d-%H%M")
     return STATE.telegram_send_document(
-        backup_bytes(), nama,
+        backup_bytes(sertakan_kunci=False), nama,
         "ROODYZAIN Panel — backup otomatis %s (%s)"
         % (STATE.domain(), time.strftime("%d-%m-%Y %H:%M")))
 
@@ -1814,7 +2213,8 @@ def akun_mau_expired(hari=3, today=None):
 def run_scheduled(now=None):
     """Backup Telegram mingguan + notifikasi expired <=3 hari.
     Dedup di DATA_DIR/scheduled.json; diam bila Telegram mati."""
-    if INSTALLER.running or JOB.running:
+    if INSTALLER.running or JOB.running or \
+            bahan_masih_berjalan() or install_panel_masih_berjalan():
         return []
     now = now or time.time()
     st = _sched_state()
@@ -2093,11 +2493,15 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/installer":
                 return self.installer_page(sid, flash)
             if path == "/installer/log":
-                offset = int(query.get("offset", ["0"])[0] or 0)
+                try:
+                    offset = int(query.get("offset", ["0"])[0] or 0)
+                except ValueError:
+                    offset = 0
                 data, nxt = INSTALLER.read_log(offset)
                 body = json.dumps({"log": data, "offset": nxt,
                                    "running": INSTALLER.running,
-                                   "result": INSTALLER.result})
+                                   "result": INSTALLER.result,
+                                   "final": INSTALLER.final_result})
                 return self.send_html(body, headers={
                     "Content-Type": "application/json"})
         except StateError as e:
@@ -2355,6 +2759,13 @@ Isi halaman HTTPS tidak tercatat (terenkripsi).</p></section>
 
     def login_submit(self, form):
         ip = self.client_address[0]
+        if ip in ("127.0.0.1", "::1"):
+            # Di belakang HAProxy/Nginx semua klien terbaca
+            # 127.0.0.1: pakai X-Real-IP dari nginx supaya satu
+            # penyerang tidak mengunci login admin.
+            real = (self.headers.get("X-Real-IP") or "").strip()
+            if re.match(r"^[0-9a-fA-F:.]+$", real):
+                ip = real
         now = time.time()
         fails = [t for t in LOGIN_FAILS.get(ip, []) if now - t < 300]
         if len(fails) >= 10:
@@ -2603,11 +3014,26 @@ document.querySelectorAll('[data-copy]').forEach(function(b){
                         '<span class="mut">%s</span></div>'
                         % esc(sd["x1ft_domain"]))
         if sd.get("hc_domain"):
-            rows.append('<div class="row"><span>SlowDNS HC</span>'
+            if sd.get("hc_loopback"):
+                rows.append(svc_row("slowdns-hc-loopback",
+                                    "SlowDNS HC"))
+            else:
+                rows.append('<div class="row"><span>SlowDNS HC</span>'
+                            '<span class="bad">● loopback belum '
+                            'terpasang, output HC tidak '
+                            'ditampilkan</span></div>')
+            rows.append('<div class="row"><span>Nameserver HC</span>'
                         '<span class="mut">%s • type NULL</span></div>'
                         % esc(sd["hc_domain"]))
         if sd.get("surya_domain"):
-            rows.append(svc_row("slowdns-surya-loopback", "SlowDNS Surya"))
+            if sd.get("surya_loopback"):
+                rows.append(svc_row("slowdns-surya-loopback",
+                                    "SlowDNS Surya"))
+            else:
+                rows.append('<div class="row"><span>SlowDNS Surya</span>'
+                            '<span class="bad">● loopback belum '
+                            'terpasang, output Surya tidak '
+                            'ditampilkan</span></div>')
             rows.append('<div class="row"><span>Nameserver Surya</span>'
                         '<b>%s</b></div>' % esc(sd["surya_domain"]))
         if sd["dnstt_domain"]:
@@ -2871,15 +3297,11 @@ port 7100-7600. Output akun SSH menampilkan UDPGW.</p>
             allowed = ("xray", "haproxy", "nginx", "slowdns-1ftunnel",
                        "hysteria2", "dropbear", "ssh")
             if svc == "udpgw":
-                JOB.start("Restart UDPGW", lambda: "\n".join(
-                    "badvpn-udpgw@%d: %s" % (port, run_cmd(
-                        ["systemctl", "restart", "badvpn-udpgw@%d" % port],
-                        timeout=60)) for port in UDPGW_PORTS))
+                JOB.start("Restart UDPGW", lambda: restart_banyak(
+                    ["badvpn-udpgw@%d" % port for port in UDPGW_PORTS]))
             elif svc == "semua":
-                JOB.start("Restart semua service", lambda: "\n".join(
-                    "%s: %s" % (x, run_cmd(
-                        ["systemctl", "restart", x], timeout=60))
-                    for x in allowed))
+                JOB.start("Restart semua service",
+                          lambda: restart_banyak(list(allowed)))
             elif svc in allowed:
                 JOB.start("Restart " + svc, lambda: run_cmd(
                     ["systemctl", "restart", svc], timeout=60))
@@ -2949,15 +3371,27 @@ port 7100-7600. Output akun SSH menampilkan UDPGW.</p>
         if DRY_RUN:
             return "[DRY-RUN] restore " + path
         tolak_saat_instalasi("Restore")
-        return restore_backup_file(path)
+        out = restore_backup_file(path)
+        # Routing restore menutup bind env ke 127.0.0.1 tanpa
+        # restart: proses panel lama masih bind bootstrap sampai
+        # direstart. Jadwalkan restart watchdog lewat Job.
+        if os.environ.get("RZ_PANEL_BIND", "127.0.0.1") not in (
+                "127.0.0.1", "localhost"):
+            return (out + "\nPanel direstart supaya bind bootstrap "
+                    "benar-benar tertutup.", True)
+        return out
 
     def _update_panel(self):
         tolak_saat_instalasi("Update panel")
         if DRY_RUN:
             return "[DRY-RUN] update panel dari GitHub"
-        work = "/tmp/roodyzain-panel-update"
-        shutil.rmtree(work, ignore_errors=True)
-        os.makedirs(work)
+        work = tempfile.mkdtemp(prefix="roodyzain-panel-update-")
+        try:
+            return self._update_panel_inner(work)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    def _update_panel_inner(self, work):
         url = ("https://github.com/roodyzain7/roodyzain-panel/archive/"
                "refs/heads/main.tar.gz")
         log_lines = []
@@ -2971,7 +3405,8 @@ port 7100-7600. Output akun SSH menampilkan UDPGW.</p>
         if not src:
             raise StateError("panel.py tidak ditemukan di tarball panel.")
         files = ["panel.py", "rzstate.py", "apply-panel-routing.py",
-                 "install-panel.sh", "VERSION", "README.md"]
+                 "install-panel.sh", "roodyzain-panel.service",
+                 "VERSION", "README.md"]
         for fn in files:
             if not os.path.isfile(os.path.join(src, fn)):
                 raise StateError("File panel %s tidak ditemukan." % fn)
@@ -2991,6 +3426,38 @@ port 7100-7600. Output akun SSH menampilkan UDPGW.</p>
         backup = os.path.join(
             DATA_DIR, "backup-panel-" + time.strftime("%Y%m%d-%H%M%S"))
         os.makedirs(backup, exist_ok=True)
+        # Unit systemd ikut diperbarui (dulu tertinggal versi lama
+        # walau template berubah): pasang + daemon-reload SEBELUM
+        # swap file, gagal = update batal bersih.
+        unit_dest = os.environ.get(
+            "RZ_PANEL_UNIT_FILE",
+            "/etc/systemd/system/roodyzain-panel.service")
+        env_dir = os.path.dirname(os.environ.get(
+            "RZ_PANEL_ENV", "/etc/roodyzain-panel/panel.env"))
+        unit_baru = isi_unit_panel(
+            open(os.path.join(src, "roodyzain-panel.service"),
+                 encoding="utf-8").read(), BASE_DIR, env_dir)
+        if os.path.isfile(unit_dest):
+            shutil.copy2(unit_dest,
+                         os.path.join(backup, "unit-lama.service"))
+        try:
+            os.makedirs(os.path.dirname(unit_dest) or ".",
+                        exist_ok=True)
+            tmp_unit = unit_dest + ".tmp-panel"
+            with open(tmp_unit, "w", encoding="utf-8") as f:
+                f.write(unit_baru)
+            os.replace(tmp_unit, unit_dest)
+            r = run_pg(["systemctl", "daemon-reload"], timeout=60)
+            if r.returncode != 0:
+                raise StateError(
+                    "daemon-reload unit panel baru gagal (rc=%d), "
+                    "update dibatalkan." % r.returncode)
+        except StateError:
+            raise
+        except OSError as e:
+            raise StateError(
+                "Pasang unit panel baru gagal (%s), update "
+                "dibatalkan sebelum file diganti." % e)
         # Staging di filesystem yang sama + tukar atomik per file:
         # panel tidak pernah setengah versi lama setengah baru.
         staging = os.path.join(BASE_DIR, ".staging-update")
@@ -3028,14 +3495,30 @@ port 7100-7600. Output akun SSH menampilkan UDPGW.</p>
                 "done\n"
                 "cp \"%s\"/panel.py \"%s\"/rzstate.py "
                 "\"%s\"/apply-panel-routing.py "
-                "\"%s\"/install-panel.sh \"%s\"/VERSION "
+                "\"%s\"/install-panel.sh "
+                "\"%s\"/roodyzain-panel.service \"%s\"/VERSION "
                 "\"%s\"/README.md \"%s\"/ 2>/dev/null || true\n"
+                "[ -f \"%s\"/unit-lama.service ] && cp "
+                "\"%s\"/unit-lama.service \"%s\" 2>/dev/null\n"
+                "systemctl daemon-reload 2>/dev/null || true\n"
                 "systemctl restart roodyzain-panel\n"
                 % (host, port, versi_baru, backup, backup, backup,
-                   backup, backup, backup, BASE_DIR))
+                   backup, backup, backup, backup, BASE_DIR,
+                   backup, backup, unit_dest))
         subprocess.Popen(["bash", watchdog], start_new_session=True,
                          stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL)
+        # Backup update lama tidak menumpuk: simpan 3 terbaru
+        # (yang barusan dibuat untuk watchdog termasuk di dalamnya).
+        try:
+            lama = sorted(
+                d for d in os.listdir(DATA_DIR)
+                if d.startswith("backup-panel-"))
+            for d in lama[:-3] if len(lama) > 3 else []:
+                shutil.rmtree(os.path.join(DATA_DIR, d),
+                              ignore_errors=True)
+        except OSError:
+            pass
         # Restart diserahkan ke Job sesudah log tertulis.
         return (("Panel diperbarui ke v%s, backup lama di %s. "
                  "Panel restart sebentar; healthz versi diverifikasi, "
@@ -3209,17 +3692,18 @@ function poll(){
  fetch('/panel/installer/log?offset='+offset)
   .then(function(r){if(!r.ok)throw new Error(r.status);return r.json()})
   .then(function(d){
-   if(d.log){if(offset===0)logEl.textContent='';
+   if(d.log){if(offset===0||d.offset<offset)logEl.textContent='';
      logEl.textContent+=d.log;logEl.scrollTop=logEl.scrollHeight;}
    offset=d.offset;
+   var hasil=d.final||'';
    stEl.textContent=d.running?'Instalasi berjalan...'
-     :(d.result?'Selesai: '+d.result:'');
-   if(!d.running&&d.result){
+     :(hasil?'Selesai: '+hasil:'');
+   if(hasil){
      bnEl.style.display='block';
-     if(d.result.indexOf('gagal')===0){
+     if(hasil.indexOf('gagal')===0){
        bnEl.textContent='❌ INSTALASI GAGAL';
        bnEl.style.color='#e5484d';
-     }else if(d.result.indexOf('catatan')>=0){
+     }else if(hasil.indexOf('catatan')>=0){
        bnEl.textContent='⚠️ INSTALASI SELESAI DENGAN CATATAN';
        bnEl.style.color='#f5a524';
      }else{

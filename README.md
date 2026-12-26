@@ -45,10 +45,10 @@ port 3000 ditutup otomatis dari luar.
 - **Akun** — daftar, expired, online, perpanjang, hapus.
 - **Output Akun** — format ◇, tiap link tombol **Salin** sekali ketuk:
   WS TLS/non-TLS, gRPC, HTTPUpgrade, XHTTP terbaru (type=xhttp
-  mode=auto, TLS/non-TLS), SlowDNS HC (VLESS/VMess/Trojan/SSH, type NULL;
+  mode=auto, TLS/non-TLS), SlowDNS HC (VLESS/VMess/Trojan/SSH, type NULL, hanya bila rantai loopback HC lengkap: forward :5301 + unit + binary;
   VMess/Trojan WS non-TLS port 80 path /vmess|/trojan lewat sslh `--http`
   ke HAProxy 80, VLESS TCP 443), SlowDNS Surya (VLESS/VMess/Trojan/SSH,
-  type Automatic, bila binary Surya terpasang; VMess/Trojan WS 80 lewat
+  type Automatic, hanya bila rantai loopback Surya lengkap: forward :5302 + unit + binary; VMess/Trojan WS 80 lewat
   sniff-http), 1FTunnel,
   DNSTT DeemXray (VLESS saja, type DNS CAA), SSH UDPGW 7100-7600.
   Tanpa DNSTT VMess/Trojan,
@@ -121,6 +121,7 @@ python3 tests/test_panel.py
 - v1.3.10: audit panel — routing+restart panel paling akhir sesudah result/banner persisten; state instalasi + marker bahan selesai persisten (marker hanya sesudah sukses penuh routing+healthz); routing selalu reload + cek rc nginx/haproxy + healthz sebelum tutup bootstrap; installer gagal tidak menutup bootstrap dan melewati UDPGW/menu/sinkron; sinkron akun per inbound, satu akun gagal tidak menghentikan sisanya, xray diverifikasi active, gagal = belum lengkap; satu lock pemeliharaan (instalasi menolak JOB Features + mutasi akun + update/restart panel); blok marker auto-menu .bashrc dihapus utuh; install-panel staging + tukar atomik + rollback healthz versi, cek port sebelum mutasi, bind/port efektif dari env, enable gagal = gagal, password otomatis 16 hex; preflight tarball bahan (tag+marker per inbound, penanda routing) sebelum setup; UDPGW gagal = belum lengkap, unit lama hanya dimatikan sesudah unit baru aktif, binary dicari /usr/bin + /usr/sbin; backup/restore panel satu format (etc/xray), restore lalu routing+sinkron+verifikasi; cek NS SlowDNS/DNSTT jadi catatan, domain IP literal ditolak; disk 2 GB di /, /tmp, /var; ekstrak tar menolak link/device + batas ukuran + retry tar korup; parse env bind per baris; subprocess utf-8 errors=replace, timeout membunuh process group.
 - v1.3.14: banner SlowDNS dikembalikan ke semula (output + nama profil tanpa banner).
 - v1.3.15: link SlowDNS HC VLESS dibetulkan ke TCP 443 (mux raw), sebelumnya WS 80 tidak connect.
+- v1.3.19: audit ulang instalasi fresh/reinstall — output HC/Surya hanya tampil bila rantai loopback lengkap (forward + unit + binary), edit nameserver me-restart hc-loopback + validasi flag + cek rc, UDPGW enable+restart eksplisit, cek NS nameserver aktual + target sesudah setup, lock pemeliharaan file (install-panel vs JOB/instalasi saling menolak), flock bahan konflik rc 99 tanpa routing/marker menimpa, folder kerja unduhan unik + dibersihkan + deadline unduh total 15 menit, log instalasi dibatasi 8 MB, banner hanya dari result final, routing env hilang/HTTPS wajib gagal jujur + watchdog restart (healthz gagal bootstrap dibuka lagi), update panel ikut memasang unit systemd, backup melewati fifo/symlink/log, install-panel rollback pasca-swap, hash lama ketat, path/port bentrok bahan ditolak di awal.
 - v1.3.18: output SlowDNS HC untuk VMess/Trojan (WS non-TLS port 80 path /vmess|/trojan lewat sslh `--http 127.0.0.1:80` ke HAProxy 80; VLESS tetap TCP 443, SSH tetap) + output SlowDNS Surya untuk Trojan (WS 80 /trojan lewat sniff-http).
 - v1.3.17: output SlowDNS Surya untuk VMess (WS non-TLS port 80 path /vmess lewat sniff-http binary Surya; VLESS tetap TCP 443).
 - v1.3.16: output SlowDNS Surya (Surya Tunnel, VLESS/SSH, type Automatic, verifikasi SuryaVPN nyalakan) tampil bila binary Surya loopback terpasang; halaman SlowDNS menampilkan status + nameserver Surya. Binary Surya tidak dibundel.

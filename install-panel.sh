@@ -84,9 +84,10 @@ case "$(uname -m)" in
     x86_64|amd64) info "Arsitektur $(uname -m) didukung." ;;
     *) gagal "Arsitektur $(uname -m) belum didukung. Butuh VPS x86_64." ;;
 esac
-[ -f /etc/os-release ] || gagal "OS tidak dikenali."
+OS_RELEASE="${RZ_PANEL_OS_RELEASE:-/etc/os-release}"
+[ -f "$OS_RELEASE" ] || gagal "OS tidak dikenali."
 # shellcheck disable=SC1091
-. /etc/os-release
+. "$OS_RELEASE"
 case "${ID:-}-${VERSION_ID:-}" in
     ubuntu-20.04|ubuntu-22.04|debian-12) info "OS ${ID} ${VERSION_ID} didukung." ;;
     *) gagal "OS ${ID:-?} ${VERSION_ID:-?} belum didukung. Pakai Ubuntu 20.04/22.04 atau Debian 12." ;;
@@ -108,6 +109,10 @@ ambil_lock() {
     BAHAN_LOCK="${RZ_INSTALL_LOCK:-/var/lock/roodyzain-panel-install.lock}"
     if [ -e "$BAHAN_LOCK" ] && ! flock -n "$BAHAN_LOCK" true; then
         gagal "Instalasi bahan sedang berjalan — update/restart panel ditolak sampai instalasi selesai."
+    fi
+    MAINT_LOCK="${RZ_PANEL_MAINT_LOCK:-/var/lock/roodyzain-panel-maint.lock}"
+    if [ -e "$MAINT_LOCK" ] && ! flock -n "$MAINT_LOCK" true; then
+        gagal "Panel sedang menjalankan instalasi/JOB pemeliharaan — update/restart panel ditolak sampai pekerjaan itu selesai."
     fi
 }
 ambil_lock
@@ -154,6 +159,38 @@ DATA_EFEKTIF="${DATA_EFEKTIF:-$DATA_DIR}"
 case "$BIND" in
     0.0.0.0|'') HEALTH_HOST="127.0.0.1" ;;
     *) HEALTH_HOST="$BIND" ;;
+esac
+
+# Path efektif wajib absolut + bukan folder sistem: path relatif
+# membuat installer dan service menunjuk folder berbeda; APP_DIR
+# folder sistem membuat swap direktori memindahkan isi sistem.
+cek_path_aman() {
+    local nama="$1" p="$2"
+    case "$p" in
+        /*) ;;
+        *) gagal "$nama harus path absolut: $p. Belum ada yang diubah." ;;
+    esac
+    case "$p" in
+        /|/opt|/etc|/usr|/var|/root|/home|/tmp|/bin|/sbin|/lib|/lib64)
+            gagal "$nama menunjuk folder sistem ($p), ditolak. Belum ada yang diubah." ;;
+        */../*|*/..|*/./*|*/.)
+            gagal "$nama mengandung komponen .. atau . ($p), ditolak. Belum ada yang diubah." ;;
+    esac
+}
+APP_DIR="${APP_DIR%/}"; ENV_DIR="${ENV_DIR%/}"
+DATA_EFEKTIF="${DATA_EFEKTIF%/}"; UNIT_FILE="${UNIT_FILE%/}"
+cek_path_aman "APP_DIR" "$APP_DIR"
+cek_path_aman "ENV_DIR" "$ENV_DIR"
+cek_path_aman "RZ_PANEL_DATA" "$DATA_EFEKTIF"
+cek_path_aman "UNIT_FILE" "$UNIT_FILE"
+case "$UNIT_FILE" in
+    *.service) ;;
+    *) gagal "UNIT_FILE harus berakhiran .service: $UNIT_FILE. Belum ada yang diubah." ;;
+esac
+# Port panel bentrok port bahan = Start Installation nyangkut.
+case "$PORT" in
+    53|80|443|2222|18080|7100|7200|7300|7400|7500|7600)
+        gagal "RZ_PANEL_PORT=$PORT bentrok dengan port bahan ROODYZAIN. Ubah panel.env ke port bebas (mis. 3000), lalu ulangi. Belum ada yang diubah." ;;
 esac
 
 # Tipe path dicek sebelum mutasi: APP_DIR berupa file / ENV_FILE
@@ -241,20 +278,39 @@ cek_port
 
 # Password panel: selalu ditanyakan, walau panel lama sudah ada.
 PASSWORD_BARU="$ARG_PASSWORD"
+case "$PASSWORD_BARU" in
+    *$'\n'*|*$'\r'*|*$'\t'*)
+        gagal "Password panel tidak boleh mengandung newline/tab." ;;
+esac
 # Password lama hanya dianggap ada bila hash efektif (baris
-# terakhir, sama systemd) formatnya pbkdf2 valid. Hash kosong/
-# rusak dipertahankan = healthz ok tapi login mustahil (terkunci).
+# terakhir, sama systemd) formatnya pbkdf2 valid KETAT: iterasi
+# 1000-2000000, salt hex >=32, hash hex tepat 64. Hash kosong/
+# rusak/iterasi raksasa dipertahankan = healthz ok tapi login
+# mustahil atau menggantung (terkunci).
 HASH_LAMA="$(env_get RZ_PANEL_PASSWORD_HASH "$ENV_FILE")"
 ADA_LAMA=0
-case "$HASH_LAMA" in
-    pbkdf2\$[0-9]*\$[0-9a-fA-F]*\$[0-9a-fA-F]*) ADA_LAMA=1 ;;
-esac
+if RZ_HASH="$HASH_LAMA" python3 -c '
+import os, re, sys
+m = re.fullmatch(r"pbkdf2\$([0-9]+)\$([0-9a-fA-F]+)\$([0-9a-fA-F]{64})",
+                 os.environ["RZ_HASH"])
+sys.exit(0 if m and 1000 <= int(m.group(1)) <= 2000000
+         and len(m.group(2)) >= 32 and len(m.group(2)) % 2 == 0
+         else 1)
+'; then
+    ADA_LAMA=1
+fi
 if [ -z "$PASSWORD_BARU" ] && [ -t 0 ]; then
     echo ""
     if [ "$ADA_LAMA" = "1" ]; then
-        read -r -p "Password panel (tulis sendiri untuk mengganti, kosong = pakai yang lama): " PASSWORD_BARU || PASSWORD_BARU=""
+        if ! read -r -p "Password panel (tulis sendiri untuk mengganti, kosong = pakai yang lama): " PASSWORD_BARU; then
+            PASSWORD_BARU=""
+            info "Input tertutup (EOF): password panel lama dipertahankan."
+        fi
     else
-        read -r -p "Password panel (tulis sendiri, kosong = dibuatkan otomatis): " PASSWORD_BARU || PASSWORD_BARU=""
+        if ! read -r -p "Password panel (tulis sendiri, kosong = dibuatkan otomatis): " PASSWORD_BARU; then
+            PASSWORD_BARU=""
+            info "Input tertutup (EOF): password panel dibuatkan otomatis dan ditampilkan di banner akhir."
+        fi
     fi
 fi
 HASH_BARU=""
@@ -428,9 +484,12 @@ rollback() {
     exit 1
 }
 
-# Tukar atomik: app lama -> .old, staging -> app.
-mkdir -p "$ENV_DIR" "$DATA_EFEKTIF"
-chmod 700 "$ENV_DIR"
+# Tukar atomik: app lama -> .old, staging -> app. Folder tujuan
+# env/data/unit disiapkan SEBELUM swap; sesudah swap setiap
+# langkah gagal = rollback (dulu set -e keluar diam-diam dengan
+# panel baru + env/unit lama dan backup ikut terhapus trap).
+mkdir -p "$ENV_DIR" "$DATA_EFEKTIF" "$(dirname "$UNIT_FILE")"
+chmod 700 "$ENV_DIR" "$DATA_EFEKTIF"
 if [ "$ADA_APP_LAMA" = "1" ]; then
     OLD_DIR="${APP_DIR}.old.$$"
     rm -rf "$OLD_DIR"
@@ -441,12 +500,17 @@ if ! mv "$STAGE" "$APP_DIR"; then
     gagal "Gagal memasang panel baru dari staging."
 fi
 STAGE=""
-# Env + unit dipasang atomik (tmp + rename).
-cp "$ENV_CANDIDATE" "${ENV_FILE}.tmp.$$"; chmod 600 "${ENV_FILE}.tmp.$$"
-mv "${ENV_FILE}.tmp.$$" "$ENV_FILE"
-mkdir -p "$(dirname "$UNIT_FILE")"
-cp "${APP_DIR}/roodyzain-panel.service" "${UNIT_FILE}.tmp.$$"
-mv "${UNIT_FILE}.tmp.$$" "$UNIT_FILE"
+# Env + unit dipasang atomik (tmp + rename), gagal = rollback.
+cp "$ENV_CANDIDATE" "${ENV_FILE}.tmp.$$" \
+    || rollback "Gagal menyalin env panel baru"
+chmod 600 "${ENV_FILE}.tmp.$$" \
+    || rollback "Gagal chmod env panel baru"
+mv "${ENV_FILE}.tmp.$$" "$ENV_FILE" \
+    || rollback "Gagal memasang env panel baru"
+cp "${APP_DIR}/roodyzain-panel.service" "${UNIT_FILE}.tmp.$$" \
+    || rollback "Gagal menyalin unit panel baru"
+mv "${UNIT_FILE}.tmp.$$" "$UNIT_FILE" \
+    || rollback "Gagal memasang unit panel baru"
 
 systemctl daemon-reload || rollback "daemon-reload gagal"
 # enable gagal = gagal (dulu diabaikan, panel tidak jalan sesudah reboot).
