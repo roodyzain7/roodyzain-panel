@@ -846,7 +846,12 @@ class RzState:
         -dnstt-forward ...:5302) DAN unit loopback + binarynya.
         Domain+pubkey saja (file state bahan fresh / sisa reinstall)
         tidak cukup — binary tertutup HC/Surya tidak dibundel bahan,
-        outputnya pasti tidak connect dari HP."""
+        outputnya pasti tidak connect dari HP.
+        dnstt_domain (DNSTT DeemXray) hanya terisi bila pasangan
+        -dnstt-domain/-dnstt-forward ...:5353 ada di unit DAN
+        inbound vless-dnstt ada di config Xray; file dnstt-domain
+        saja (sisa reinstall / domain basi) tidak cukup — forward
+        tanpa inbound = 5353 tidak listen, outputnya jalur mati."""
         svc = ""
         for p in (self._unit_path("RZ_SLOWDNS_1FT_SERVICE",
                                   "slowdns-1ftunnel.service"),):
@@ -860,29 +865,58 @@ class RzState:
         hc = m.group(1) if m else self._read("slowdns-domain")
         m = re.search(r"-dnstt-forward\s+\S+\s+(\S+)\s+127\.0\.0\.1:2222", svc)
         ns1ft = m.group(1) if m else self._read("slowdns-ns1ft-domain")
-        # Surya: forward ke loopback 127.0.0.1:5302 di unit binary
-        # kita (urutan flag tidak diasumsikan); domain dari pasangan
-        # -dnstt-domain/-dnstt-forward :5302 atau file state.
+        # Pasangan -dnstt-domain/-dnstt-forward yang bersebelahan
+        # di unit binary kita: Surya :5302, DNSTT DeemXray :5353
+        # (SSH 1FTunnel :2222 pola lain di atas). Urutan pasangan
+        # (DNSTT dulu/Surya dulu) dan urutan flag dalam pasangan
+        # bebas; pemasangan rakus kiri-ke-kanan + hanya flag yang
+        # bersebelahan (di antaranya cuma spasi) supaya domain
+        # tidak tertukar forward pasangan sebelahnya.
+        svc_pair = svc.replace("\\\r\n", " ").replace("\\\n", " ")
+        flag = list(re.finditer(
+            r"-(dnstt-domain|dnstt-forward)[\s=]+(\S+)", svc_pair))
+        pasangan = []
+        i = 0
+        while i + 1 < len(flag):
+            a, b = flag[i], flag[i + 1]
+            if a.group(1) != b.group(1) and \
+                    not svc_pair[a.end():b.start()].strip():
+                nilai = {a.group(1): a.group(2).strip("\"'"),
+                         b.group(1): b.group(2).strip("\"'")}
+                pasangan.append((nilai["dnstt-domain"],
+                                 nilai["dnstt-forward"]))
+                i += 2
+            else:
+                i += 1
+        # Surya: domain dari pasangan :5302 atau file state
+        # (outputnya tetap digerbang surya_loopback di bawah).
         surya = ""
-        for dm, fw in re.findall(
-                r"-dnstt-domain[\s=]+(\S+)\s+-dnstt-forward[\s=]+(\S+)",
-                svc):
-            if fw.rstrip("\"'").endswith(":5302"):
+        for dm, fw in pasangan:
+            if fw.endswith(":5302"):
                 surya = dm
+                break
         surya_forward = bool(re.search(
             r"-dnstt-forward[\s=]+\S*:5302\b", svc))
         if not surya:
             surya = self._read("slowdns-surya-domain")
-        # DNSTT DeemXray: -dnstt-domain yang BUKAN domain Surya
-        # (urutan flag di unit bisa Surya duluan).
+        # DNSTT DeemXray: HANYA pasangan forward :5353 + inbound
+        # vless-dnstt di config Xray. Tanpa fallback file
+        # dnstt-domain: file/domain basi atau forward tanpa
+        # inbound (5353 tidak listen) tidak boleh dijanjikan
+        # sebagai output/halaman SlowDNS.
         dnstt = ""
-        for dm in re.findall(r"-dnstt-domain[\s=]+(\S+)", svc):
-            dm = dm.strip("\"'")
-            if dm != surya and not dm.startswith("surya."):
+        for dm, fw in pasangan:
+            if fw.endswith(":5353"):
                 dnstt = dm
                 break
-        if not dnstt:
-            dnstt = self._read("dnstt-domain")
+        if dnstt:
+            try:
+                ada_inbound = self.has_tag(self._config_text(),
+                                           "vless-dnstt")
+            except (StateError, OSError):
+                ada_inbound = False
+            if not ada_inbound:
+                dnstt = ""
         surya_pub = ""
         for p in (os.environ.get("RZ_SLOWDNS_SURYA_PUBKEY_FILE",
                                  "/root/slowdns-surya/server.pub"),
@@ -925,7 +959,8 @@ class RzState:
             "hc_loopback": bool(hc_forward and self._loopback_unit_ok(
                 self._unit_path("RZ_SLOWDNS_HC_SERVICE",
                                 "slowdns-hc-loopback.service"))),
-            # Domain DNSTT DeemXray bila bahan menyediakannya.
+            # Domain DNSTT DeemXray hanya bila gerbang :5353 +
+            # inbound vless-dnstt lengkap (lihat di atas).
             "dnstt_domain": dnstt,
             "surya_domain": surya,
             "surya_pubkey": surya_pub,
@@ -1336,9 +1371,10 @@ class RzState:
                 if not vals[kunci]:
                     continue
                 pat = re.compile(r"(%s[\s=]+)(\S+)" % re.escape(flag))
-                # -dnstt-domain muncul juga untuk Surya: pilih
-                # kemunculan yang nilainya domain DNSTT sekarang /
-                # bukan domain Surya, jangan timpa pasangan Surya.
+                # -dnstt-domain muncul juga untuk Surya: utamakan
+                # kemunculan yang nilainya domain DNSTT sekarang
+                # (pasangan :5353 dari slowdns_info), jangan timpa
+                # pasangan Surya / domain -dnstt-domain lain.
                 pilihan = None
                 for mm in pat.finditer(text):
                     nilai = mm.group(2).strip("\"'")
@@ -1346,8 +1382,12 @@ class RzState:
                             nilai == sd.get("surya_domain")
                             or nilai.startswith("surya.")):
                         continue
-                    pilihan = mm
-                    break
+                    if pilihan is None:
+                        pilihan = mm
+                    if kunci != "dnstt" or \
+                            nilai == sd["dnstt_domain"]:
+                        pilihan = mm
+                        break
                 if pilihan is None:
                     if vals[kunci] != sekarang:
                         raise StateError(

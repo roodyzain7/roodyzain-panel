@@ -57,14 +57,16 @@ def make_state(tmp):
         "surya.id.contoh.web.id\n")
     open(os.path.join(tmp, "slowdns-surya.pub"), "w").write("c" * 64 + "\n")
     open(os.path.join(tmp, "server-ip"), "w").write("203.0.113.10\n")
-    # Unit loopback lengkap: forward HC :5301 + Surya :5302 di unit
-    # binary kita, unit loopback + binary /bin/true ada.
+    # Unit loopback lengkap: forward HC :5301 + DNSTT :5353 +
+    # Surya :5302 di unit binary kita, unit loopback + binary
+    # /bin/true ada.
     systemd = os.path.join(tmp, "systemd")
     os.makedirs(systemd, exist_ok=True)
     open(os.path.join(systemd, "slowdns-1ftunnel.service"), "w").write(
         "[Service]\nExecStart=/bin/true -hc-domain slow.id.contoh.web.id "
         "-hc-forward 127.0.0.1:5301 -xray-domain x1ft-id.contoh.web.id "
         "-dnstt-domain dnstt.id.contoh.web.id "
+        "-dnstt-forward 127.0.0.1:5353 "
         "-dnstt-forward x ns1ft-id.contoh.web.id 127.0.0.1:2222 "
         "-dnstt-domain surya.id.contoh.web.id "
         "-dnstt-forward 127.0.0.1:5302\n")
@@ -96,6 +98,7 @@ def tulis_bahan_bagus(repo, panel_mod, tags=None):
         "EOF\n"
         "# slowdns-1ftunnel -hc-domain slow.contoh -xray-domain "
         "x1ft-contoh -dnstt-domain dnstt.contoh "
+        "-dnstt-forward 127.0.0.1:5353 "
         "-dnstt-forward x ns1ft-contoh 127.0.0.1:2222\n"
         "# badvpn-udpgw badvpn-$port.service RZ_INSTALL_BADVPN "
         "RZ_DOMAIN RZ_DOMAIN_DNSTT --background-run\n")
@@ -1925,10 +1928,10 @@ def test_audit_silang():
     import panel as panel_mod
     src = open(os.path.join(ROOT, "panel.py")).read()
     sh = open(os.path.join(ROOT, "install-panel.sh")).read()
-    check("versi panel 1.3.22 konsisten",
-          panel_mod.VERSION == "1.3.22"
+    check("versi panel 1.3.23 konsisten",
+          panel_mod.VERSION == "1.3.23"
           and open(os.path.join(ROOT, "VERSION")).read().strip()
-          == "1.3.22")
+          == "1.3.23")
 
     # 1. Update script menghidupkan menu -> dihapus lagi+verifikasi.
     root = tempfile.mkdtemp()
@@ -2218,9 +2221,113 @@ def test_audit_silang():
           and rzsrc.count("with self._db_locked():") >= 6)
 
 
+def test_dnstt_gate():
+    """Gerbang DNSTT DeemXray v1.3.23: dnstt_domain hanya terisi
+    bila pasangan -dnstt-domain/-dnstt-forward :5353 ada di unit
+    DAN inbound vless-dnstt ada di config Xray. Fallback file
+    dnstt-domain saja / forward tanpa inbound tidak menampilkan
+    output VLESS maupun domain di halaman SlowDNS."""
+    tmp = tempfile.mkdtemp(prefix="rz-dnstt-gate-")
+    st = make_state(tmp)
+    unit = os.path.join(tmp, "systemd", "slowdns-1ftunnel.service")
+    cfg_path = os.path.join(tmp, "config.json")
+    cfg_asli = open(cfg_path).read()
+    acc = {"proto": "vless", "user": "gate01",
+           "id": "11111111-2222-3333-4444-555555555555",
+           "exp": "2027-01-01"}
+    awal = ("[Service]\nExecStart=/bin/true "
+            "-hc-domain slow.id.contoh.web.id "
+            "-hc-forward 127.0.0.1:5301 "
+            "-xray-domain x1ft-id.contoh.web.id ")
+    ssh = "-dnstt-forward x ns1ft-id.contoh.web.id 127.0.0.1:2222 "
+    dnstt_pair = ("-dnstt-domain dnstt.id.contoh.web.id "
+                  "-dnstt-forward 127.0.0.1:5353 ")
+    surya_pair = ("-dnstt-domain surya.id.contoh.web.id "
+                  "-dnstt-forward 127.0.0.1:5302")
+
+    def tulis_unit(isi):
+        open(unit, "w").write(awal + isi + "\n")
+
+    def seksi_dnstt():
+        return dict(st.output_sections(acc)).get("◇ DNSTT DeemXray", "")
+
+    # 1. DNSTT dulu, Surya sesudah + inbound ada: tampil, domain
+    # tidak tertukar Surya, format link tetap CAA/MTU 1200.
+    tulis_unit(dnstt_pair + ssh + surya_pair)
+    sd = st.slowdns_info()
+    isi = seksi_dnstt()
+    check("DNSTT tampil: pasangan :5353 + inbound ada (DNSTT dulu)",
+          sd["dnstt_domain"] == "dnstt.id.contoh.web.id"
+          and sd["surya_domain"] == "surya.id.contoh.web.id"
+          and "domain=dnstt.id.contoh.web.id" in isi
+          and "qtype=CAA" in isi and "MTU      : 1200" in isi)
+    # 2. Surya dulu, DNSTT sesudah: tetap tidak tertukar.
+    tulis_unit(surya_pair + " " + ssh + dnstt_pair)
+    sd = st.slowdns_info()
+    check("DNSTT tampil: Surya dulu, DNSTT sesudah tidak tertukar",
+          sd["dnstt_domain"] == "dnstt.id.contoh.web.id"
+          and sd["surya_domain"] == "surya.id.contoh.web.id"
+          and "domain=dnstt.id.contoh.web.id" in seksi_dnstt())
+    # 3. Urutan flag dalam pasangan dibalik (forward dulu):
+    # pasangan tetap benar, tidak silang ke pasangan sebelah.
+    tulis_unit("-dnstt-forward 127.0.0.1:5353 "
+               "-dnstt-domain dnstt.id.contoh.web.id "
+               "-dnstt-forward 127.0.0.1:5302 "
+               "-dnstt-domain surya.id.contoh.web.id " + ssh)
+    sd = st.slowdns_info()
+    check("DNSTT tampil: flag forward dulu dalam pasangan",
+          sd["dnstt_domain"] == "dnstt.id.contoh.web.id"
+          and sd["surya_domain"] == "surya.id.contoh.web.id")
+    # 4. Forward :5353 ada tapi inbound vless-dnstt hilang
+    # (kasus 233: 5353 tidak listen): kosong + tanpa seksi.
+    tulis_unit(dnstt_pair + ssh + surya_pair)
+    open(cfg_path, "w").write(
+        cfg_asli.replace('"tag":"vless-dnstt"',
+                         '"tag":"vless-dnstt-hilang"'))
+    sd = st.slowdns_info()
+    check("DNSTT sembunyi: inbound vless-dnstt hilang",
+          sd["dnstt_domain"] == "" and not seksi_dnstt())
+    # Halaman SlowDNS ikut gerbang: jelaskan belum lengkap,
+    # domain basi tidak ditampilkan sebagai DNSTT/NS.
+    os.environ["RZ_PANEL_MOCK"] = "1"
+    import panel as panel_mod
+    state_lama = panel_mod.STATE
+    panel_mod.STATE = st
+    try:
+        halaman = []
+        palsu = object.__new__(panel_mod.Handler)
+        palsu.send_html = lambda body, **kw: halaman.append(body)
+        panel_mod.Handler.slowdns_page(palsu)
+    finally:
+        panel_mod.STATE = state_lama
+    check("halaman SlowDNS ikut gerbang DNSTT",
+          halaman and "output DNSTT tidak ditampilkan" in halaman[0]
+          and "NS dnstt.id.contoh.web.id" not in halaman[0])
+    # Inbound kembali: tampil lagi.
+    open(cfg_path, "w").write(cfg_asli)
+    check("DNSTT tampil lagi sesudah inbound kembali",
+          st.slowdns_info()["dnstt_domain"]
+          == "dnstt.id.contoh.web.id" and bool(seksi_dnstt()))
+    # 5. Fallback file saja: file dnstt-domain + inbound ada,
+    # tapi unit tanpa pasangan :5353 (hanya Surya + pola SSH
+    # lama): tidak tampil.
+    tulis_unit("-dnstt-domain dnstt.id.contoh.web.id " + ssh
+               + surya_pair)
+    sd = st.slowdns_info()
+    check("DNSTT sembunyi: file/domain tanpa forward :5353",
+          os.path.isfile(os.path.join(tmp, "dnstt-domain"))
+          and sd["dnstt_domain"] == "" and not seksi_dnstt()
+          and sd["surya_domain"] == "surya.id.contoh.web.id")
+    tulis_unit(ssh + surya_pair)
+    check("DNSTT sembunyi: fallback file dnstt-domain saja",
+          st.slowdns_info()["dnstt_domain"] == ""
+          and not seksi_dnstt())
+
+
 if __name__ == "__main__":
     state_dir = test_state()
     test_http(state_dir)
+    test_dnstt_gate()
     test_hapus_menu()
     test_audit_fresh()
     test_audit_panel()

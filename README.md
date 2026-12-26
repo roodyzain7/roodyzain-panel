@@ -50,7 +50,9 @@ port 3000 ditutup otomatis dari luar.
   ke HAProxy 80, VLESS TCP 443), SlowDNS Surya (VLESS/VMess/Trojan/SSH,
   type Automatic, hanya bila rantai loopback Surya lengkap: forward :5302 + unit + binary; VMess/Trojan WS 80 lewat
   sniff-http), 1FTunnel,
-  DNSTT DeemXray (VLESS saja, type DNS CAA), SSH UDPGW 7100-7600.
+  DNSTT DeemXray (VLESS saja, type DNS CAA, hanya bila pasangan
+  forward `:5353` di unit SlowDNS + inbound `vless-dnstt` di config
+  Xray lengkap), SSH UDPGW 7100-7600.
   Tanpa DNSTT VMess/Trojan,
   tanpa QR.
 - **SlowDNS** — status HC/1FTunnel/DNSTT, nameserver, public key,
@@ -81,8 +83,13 @@ port 3000 ditutup otomatis dari luar.
 - Login panel password saja (tanpa username), sesi 7 hari.
 - Ganti domain penuh termasuk sertifikat dari menu Features panel
   (domain baru harus sudah mengarah ke VPS).
-- Output DNSTT DeemXray tampil bila bahan menyediakan domain DNSTT
-  (`/etc/xray/dnstt-domain`); 1FTunnel tampil bila nameserver + public
+- Output DNSTT DeemXray tampil hanya bila pasangan
+  `-dnstt-domain`/`-dnstt-forward ...:5353` ada di unit
+  `slowdns-1ftunnel` DAN inbound `vless-dnstt` ada di config Xray;
+  file `/etc/xray/dnstt-domain` saja (sisa reinstall/domain basi)
+  atau forward tanpa inbound (5353 tidak listen) tidak cukup —
+  halaman SlowDNS menjelaskan DNSTT belum lengkap, bukan
+  menampilkan domain basi. 1FTunnel tampil bila nameserver + public
   key bahan terbaca.
 - Start Installation mengunduh bahan dari repo `roodyzain-vpn` dan
   menjalankan installer-nya mode non-interaktif dengan flock anti dobel
@@ -121,6 +128,7 @@ python3 tests/test_panel.py
 - v1.3.10: audit panel — routing+restart panel paling akhir sesudah result/banner persisten; state instalasi + marker bahan selesai persisten (marker hanya sesudah sukses penuh routing+healthz); routing selalu reload + cek rc nginx/haproxy + healthz sebelum tutup bootstrap; installer gagal tidak menutup bootstrap dan melewati UDPGW/menu/sinkron; sinkron akun per inbound, satu akun gagal tidak menghentikan sisanya, xray diverifikasi active, gagal = belum lengkap; satu lock pemeliharaan (instalasi menolak JOB Features + mutasi akun + update/restart panel); blok marker auto-menu .bashrc dihapus utuh; install-panel staging + tukar atomik + rollback healthz versi, cek port sebelum mutasi, bind/port efektif dari env, enable gagal = gagal, password otomatis 16 hex; preflight tarball bahan (tag+marker per inbound, penanda routing) sebelum setup; UDPGW gagal = belum lengkap, unit lama hanya dimatikan sesudah unit baru aktif, binary dicari /usr/bin + /usr/sbin; backup/restore panel satu format (etc/xray), restore lalu routing+sinkron+verifikasi; cek NS SlowDNS/DNSTT jadi catatan, domain IP literal ditolak; disk 2 GB di /, /tmp, /var; ekstrak tar menolak link/device + batas ukuran + retry tar korup; parse env bind per baris; subprocess utf-8 errors=replace, timeout membunuh process group.
 - v1.3.14: banner SlowDNS dikembalikan ke semula (output + nama profil tanpa banner).
 - v1.3.15: link SlowDNS HC VLESS dibetulkan ke TCP 443 (mux raw), sebelumnya WS 80 tidak connect.
+- v1.3.23: gerbang DNSTT DeemXray — `dnstt_domain` hanya terisi bila pasangan `-dnstt-domain`/`-dnstt-forward ...:5353` ada di unit `slowdns-1ftunnel` (urutan pasangan DNSTT/Surya bebas, tidak tertukar Surya `:5302`) DAN inbound `vless-dnstt` ada di config Xray; fallback file `dnstt-domain` saja tidak lagi menampilkan output/halaman SlowDNS jalur mati (forward ada tapi inbound hilang = 5353 tidak listen), halaman SlowDNS menjelaskan belum lengkap. Format link DNSTT tetap (qtype=CAA, MTU 1200).
 - v1.3.22: audit silang sisi panel — Update script menghapus lagi 8 menu terminal yang dihidupkan selfupdate + verifikasi bersih (restore backup terminal juga); daftar port tolak panel disamakan port TCP bahan lengkap (53,80,109,143,222,443,444,1010,1013,2082,2086,2095,2222,2223,8080,8443,10001-10015,10085-10092,10101-10104,18080,7100-7600) di panel + install-panel; lock bahan terminal `/var/lock/roodyzain-install.lock` dicek panel/install-panel sebelum Start Installation/JOB/mutasi (hanya dicek sesaat, tidak dipegang panel supaya setup anak tidak deadlock; lock panel dipegang sampai routing selesai, gagal flock = ditolak jujur); restore backup mengembalikan +x path eksekusi (`.acme.sh/*.sh`, script, bin/sbin/cron) lalu daemon-reload + `sysctl --system` + restart service terkait yang unitnya ada, gagal = belum lengkap; Restart Semua melengkapi sslh/HC/Surya loopback/ws-stunnel/udp-custom/openvpn/fail2ban/cron/UDPGW bila unitnya ada (binary HC/Surya tetap tidak dibundel); DB akun/limitip/quota panel flock `/etc/xray/.rz-db.lock` sama terminal; preflight bahan mewajibkan semua tag yang dipakai panel (WS/ws-proxy/ws-slowdns/gRPC/SlowDNS/DNSTT/HTTPUpgrade/XHTTP, ws-proxy boleh dari script migrasi), marker routing persis, flag unit SlowDNS, skema UDPGW `badvpn-<port>`, env/argumen bahan — bahan tanpa penanda dikenal ditolak di awal (tanpa pin commit, SHA-256 tarball dicatat di log); cek NS awal ikut `x1ft-<domain>` + `ns1ft-<domain>`.
 - v1.3.21: audit ulang instalasi fresh/reinstall — mutasi akun/state memegang lock pemeliharaan (install-panel/JOB restore-update tidak bisa mulai di tengah mutasi, dan sebaliknya; backup unduh/Telegram + jadwal ikut lock), watchdog restart panel wajib MainPID berubah (healthz proses lama tidak membuktikan bootstrap tertutup), env panel kanonik path env/unit efektif + override tes healthz/skip-HTTPS/lock custom dibuang (routing HTTPS wajib tidak bisa dilewati URL healthz tes), unduhan install-panel satu tarball snapshot (tidak campur versi/cache raw) + PyYAML dijamin terpasang + path spasi ditolak, catatan NS cek-awal disaring hasil aktual (record dipasang selama instalasi tidak lagi dilaporkan belum ada), domain/DNSTT terpasang diverifikasi cocok permintaan + Dropbear/Hysteria2 berunit tapi mati = belum lengkap, domain DNSTT bentrok surya/x1ft/ns1ft ditolak, OS/arsitektur dicek sebelum unduh, preflight inbound inti utuh satu template + `bash -n setup.sh`, marker legacy wajib service inti active, sinkron SSH menolak user login biasa, fsync tulis atomik/snapshot/marker, form installer prefill domain terpasang + petunjuk pindah HTTPS bila log berhenti menjawab.
 - v1.3.20: UDPGW panel disamakan skema bahan terminal `badvpn-<port>` (sebelumnya template lama `badvpn-udpgw@<port>` berebut port 7100-7600 dengan unit bahan, instalasi dinyatakan BELUM LENGKAP 0/6 padahal UDPGW jalan; template lama dimatikan dulu, gagal rollback dinyalakan lagi, sukses dibuang) + status/restart UDPGW membaca skema bahan; cek record NS membaca bagian Authority jawaban DNS (delegasi NS tidak lagi dibilang belum ada padahal sudah ada).

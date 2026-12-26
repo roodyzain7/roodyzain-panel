@@ -36,7 +36,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from rzstate import RzState, StateError, DOMAIN_RE, PROTOS, valid_domain
 
-VERSION = "1.3.22"
+VERSION = "1.3.23"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("RZ_PANEL_DATA", "/var/lib/roodyzain-panel")
 STATE = RzState()
@@ -3667,10 +3667,19 @@ document.querySelectorAll('[data-copy]').forEach(function(b){
                             'ditampilkan</span></div>')
             rows.append('<div class="row"><span>Nameserver Surya</span>'
                         '<b>%s</b></div>' % esc(sd["surya_domain"]))
+        # DNSTT ikut gerbang slowdns_info: sd["dnstt_domain"]
+        # hanya terisi bila pasangan forward :5353 + inbound
+        # vless-dnstt lengkap; kosong = jangan tampilkan domain
+        # basi/file state, jelaskan kenapa outputnya tidak ada.
         if sd["dnstt_domain"]:
             rows.append('<div class="row"><span>DNSTT DeemXray</span>'
                         '<span class="mut">%s • type CAA</span></div>'
                         % esc(sd["dnstt_domain"]))
+        else:
+            rows.append('<div class="row"><span>DNSTT DeemXray</span>'
+                        '<span class="bad">● forward :5353 / inbound '
+                        'vless-dnstt belum lengkap, output DNSTT '
+                        'tidak ditampilkan</span></div>')
         rows.append('<div class="row"><span>Akun online %d menit</span>'
                     '<b>%d</b></div>' % (STATE.online_window(),
                                          len(STATE.online_users())))
@@ -3726,7 +3735,9 @@ subdomain domain lain asal record NS-nya menunjuk domain utama ini.</p>
         body = ("<h2>Status SlowDNS</h2><section class=\"card\">%s"
                 "<p class=\"mut\" style=\"margin-top:10px\">Output akun "
                 "HC (VLESS/SSH, type NULL) + 1FTunnel + DNSTT DeemXray "
-                "VLESS type CAA, MTU 1200.</p></section>%s%s"
+                "VLESS type CAA, MTU 1200 (DNSTT hanya bila forward "
+                ":5353 + inbound vless-dnstt lengkap).</p></section>"
+                "%s%s"
                 % ("".join(rows), edit, trial))
         self.send_html(page("SlowDNS", body, "slowdns", flash))
 
