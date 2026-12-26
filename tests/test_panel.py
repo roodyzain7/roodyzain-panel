@@ -1899,6 +1899,82 @@ def test_audit_fresh4():
     check("marker legacy wajib service inti active",
           legacy_mati is False and legacy_hidup is True)
 
+    # Marker belum_lengkap basi (182 v1.3.19): bahan sudah lengkap
+    # live = badge pulih tanpa install ulang; UDPGW mati = tetap
+    # belum. Template UDPGW lama dibersihkan hanya bila unit
+    # bahan aktif semua.
+    tmp2 = tempfile.mkdtemp(prefix="rz-heal-")
+    st_heal = make_state(tmp2)
+    hap2 = os.path.join(tmp2, "haproxy.cfg")
+    open(hap2, "w").write("backend panel_backend\n")
+    tpl = os.path.join(tmp2, "badvpn-udpgw@.service")
+    open(tpl, "w").write("template lama")
+    old_state, old_data = panel_mod.STATE, panel_mod.DATA_DIR
+    old_status = panel_mod.service_status
+    old_menu = panel_mod.menu_terminal_masih_ada
+    old_hap_env = os.environ.get("RZ_HAPROXY_CFG")
+    panel_mod.STATE, panel_mod.DATA_DIR = st_heal, tmp2
+    panel_mod.menu_terminal_masih_ada = lambda root="/": []
+    os.environ["RZ_HAPROXY_CFG"] = hap2
+    try:
+        panel_mod.tulis_marker_bahan("belum_lengkap",
+                                     "id.contoh.web.id")
+        panel_mod.service_status = (
+            lambda svc: "inactive" if svc.startswith("badvpn-")
+            else "active")
+        heal_mati = panel_mod.bahan_terinstall()
+        panel_mod.service_status = lambda svc: "active"
+        heal_hidup = panel_mod.bahan_terinstall()
+        marker = json.load(open(panel_mod._marker_path()))
+        import subprocess as _sp2
+        calls = []
+        bersih = panel_mod.bersihkan_template_udpgw_lama(
+            unit_path=tpl,
+            runner=lambda a, timeout=30: (
+                calls.append(" ".join(a)),
+                _sp2.CompletedProcess(a, 0, "", ""))[1],
+            status_fn=lambda: [(p, "active")
+                               for p in panel_mod.UDPGW_PORTS])
+        open(tpl, "w").write("template lama")
+        tidak_bersih = panel_mod.bersihkan_template_udpgw_lama(
+            unit_path=tpl,
+            runner=lambda a, timeout=30: _sp2.CompletedProcess(
+                a, 0, "", ""),
+            status_fn=lambda: [(7100, "inactive")] + [
+                (p, "active") for p in panel_mod.UDPGW_PORTS[1:]])
+    finally:
+        panel_mod.STATE, panel_mod.DATA_DIR = old_state, old_data
+        panel_mod.service_status = old_status
+        panel_mod.menu_terminal_masih_ada = old_menu
+        if old_hap_env is None:
+            os.environ.pop("RZ_HAPROXY_CFG", None)
+        else:
+            os.environ["RZ_HAPROXY_CFG"] = old_hap_env
+    check("marker belum_lengkap basi pulih bila bahan lengkap live",
+          heal_mati is False and heal_hidup is True
+          and marker.get("status") == "catatan")
+    # Parse jawaban NS authoritative: delegasi di Authority,
+    # owner zone induk tidak tertukar (cek NS rekursif mengikuti
+    # delegasi ke VPS SlowDNS -> NXDOMAIN -> catatan palsu).
+    def _nama_dns(n):
+        return b"".join(bytes([len(x)]) + x.encode()
+                        for x in n.split(".")) + b"\x00"
+    _q = _nama_dns("slow.do.roodyzain.web.id") + b"\x00\x02\x00\x01"
+    _rr = (b"\xc0\x0c\x00\x02\x00\x01\x00\x00\x01\x2c\x00\x05"
+           b"\x02do\xc0\x14")
+    _rr_induk = (_nama_dns("roodyzain.web.id")
+                 + b"\x00\x02\x00\x01\x00\x00\x01\x2c\x00\x04"
+                 b"\x03dee\xc0\x14")
+    _pkt = (b"\x12\x34\x85\x00\x00\x01\x00\x00\x00\x02\x00\x00"
+            + _q + _rr + _rr_induk)
+    check("parse NS authoritative owner persis, induk tidak tertukar",
+          panel_mod._parse_ns_jawaban(
+              _pkt, "slow.do.roodyzain.web.id")
+          == {"do.roodyzain.web.id"})
+    check("template UDPGW lama dibuang hanya unit bahan aktif semua",
+          bersih and tidak_bersih is False and os.path.exists(tpl)
+          and "systemctl disable --now badvpn-udpgw@7100" in calls)
+
     check("form installer prefill domain + petunjuk pindah HTTPS",
           "domain_awal" in src and "sudah pindah ke https://" in src
           and "UDP 53" in src)
@@ -2005,10 +2081,10 @@ def test_audit_silang():
     import panel as panel_mod
     src = open(os.path.join(ROOT, "panel.py")).read()
     sh = open(os.path.join(ROOT, "install-panel.sh")).read()
-    check("versi panel 1.3.24 konsisten",
-          panel_mod.VERSION == "1.3.24"
+    check("versi panel 1.3.25 konsisten",
+          panel_mod.VERSION == "1.3.25"
           and open(os.path.join(ROOT, "VERSION")).read().strip()
-          == "1.3.24")
+          == "1.3.25")
 
     # 1. Update script menghidupkan menu -> dihapus lagi+verifikasi.
     root = tempfile.mkdtemp()

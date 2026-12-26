@@ -36,7 +36,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from rzstate import RzState, StateError, DOMAIN_RE, PROTOS, valid_domain
 
-VERSION = "1.3.24"
+VERSION = "1.3.25"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("RZ_PANEL_DATA", "/var/lib/roodyzain-panel")
 STATE = RzState()
@@ -594,19 +594,7 @@ def tulis_marker_bahan(status, domain=""):
         pass
 
 
-def bahan_terinstall():
-    try:
-        st = json.load(open(_marker_path()))
-        return st.get("status") in ("sukses", "catatan")
-    except (OSError, ValueError):
-        pass
-    # Panel lama (sebelum marker ada) yang bahannya memang sudah
-    # terinstall: config+domain+routing panel di haproxy/nginx =
-    # anggap selesai dan tulis marker legacy, jangan suruh install
-    # ulang. Tanpa routing = belum selesai (instalasi gagal/tengah).
-    if not (os.path.isfile(STATE.config) and STATE._read("domain")):
-        return False
-    ada_routing = False
+def _ada_routing_panel():
     for path, tanda in (
             (os.environ.get("RZ_HAPROXY_CFG", "/etc/haproxy/haproxy.cfg"),
              "panel_backend"),
@@ -615,11 +603,94 @@ def bahan_terinstall():
         try:
             if tanda in open(path, encoding="utf-8",
                              errors="replace").read():
-                ada_routing = True
-                break
+                return True
         except OSError:
             continue
-    if not ada_routing:
+    return False
+
+
+def bersihkan_template_udpgw_lama(
+        unit_path="/etc/systemd/system/badvpn-udpgw@.service",
+        runner=None, status_fn=None):
+    """Template lama badvpn-udpgw@<port> yang masih enabled berebut
+    port 7100-7600 dengan unit bahan badvpn-<port> (restart loop
+    activating selamanya, 182 27 Des 2026). Bila unit bahan aktif
+    semua, template dimatikan + dibuang. Unit bahan belum aktif
+    semua = template JANGAN disentuh (mungkin itu UDPGW satu-
+    satunya yang jalan). Return True bila dibersihkan."""
+    if not os.path.isfile(unit_path):
+        return False
+    sts = status_fn() if status_fn else [
+        (port, service_status("badvpn-%d" % port))
+        for port in UDPGW_PORTS]
+    if not sts or any(st not in ("active", "mock") for _, st in sts):
+        return False
+    runner = runner or run_pg
+    for port in UDPGW_PORTS:
+        runner(["systemctl", "disable", "--now",
+                "badvpn-udpgw@%d" % port], timeout=30)
+    try:
+        os.remove(unit_path)
+    except OSError:
+        return False
+    runner(["systemctl", "daemon-reload"], timeout=30)
+    return True
+
+
+def _bahan_lengkap_live():
+    """Validasi ulang bahan yang markernya belum_lengkap/gagal:
+    semua yang dulu membuatnya belum lengkap dicek dari keadaan
+    live sekarang (service diperbaiki/dipasang belakangan, record
+    NS dipasang sesudah instalasi, panel di-update). Lengkap =
+    config+domain+routing+service inti+UDPGW semua aktif, menu
+    terminal bersih, state SlowDNS/DNSTT terbaca. NS tidak dicek
+    jaringan di sini (status pulih = catatan, bukan sukses)."""
+    if not (os.path.isfile(STATE.config) and STATE._read("domain")):
+        return False
+    if not _ada_routing_panel():
+        return False
+    for svc in ("xray", "haproxy", "nginx", "slowdns-1ftunnel"):
+        if service_status(svc) not in ("active", "mock"):
+            return False
+    if any(service_status("badvpn-%d" % port)
+           not in ("active", "mock") for port in UDPGW_PORTS):
+        return False
+    if menu_terminal_masih_ada():
+        return False
+    sd = STATE.slowdns_info()
+    return bool(sd.get("x1ft_domain") and sd.get("pubkey")
+                and sd.get("dnstt_domain"))
+
+
+def bahan_terinstall():
+    try:
+        st = json.load(open(_marker_path()))
+        if st.get("status") in ("sukses", "catatan"):
+            # Template UDPGW lama bisa tertinggal enabled dari
+            # instalasi versi lama dan berebut port selamanya;
+            # bersihkan diam-diam bila unit bahan aktif semua.
+            bersihkan_template_udpgw_lama()
+            return True
+        if st.get("status") in ("belum_lengkap", "gagal"):
+            # Marker basi tidak boleh mengunci panel selamanya di
+            # "Belum install bahan" padahal bahan sudah lengkap
+            # live (182: instalasi v1.3.19 belum lengkap UDPGW/NS,
+            # sesudahnya semua diperbaiki tapi badge tidak pulih).
+            if _bahan_lengkap_live():
+                bersihkan_template_udpgw_lama()
+                tulis_marker_bahan("catatan", STATE._read("domain"))
+                return True
+            return False
+        return False
+    except (OSError, ValueError):
+        pass
+    # Panel lama (sebelum marker ada) yang bahannya memang sudah
+    # terinstall: config+domain+routing panel di haproxy/nginx =
+    # anggap selesai dan tulis marker legacy, jangan suruh install
+    # ulang. Tanpa routing = belum selesai (instalasi gagal/tengah).
+    if not (os.path.isfile(STATE.config) and STATE._read("domain")):
+        return False
+    if not _ada_routing_panel():
         return False
     # Routing saja tidak cukup: bahan lama yang service intinya
     # mati (instalasi setengah gagal sebelum marker ada) tidak
@@ -899,25 +970,137 @@ def _record_domain(domain):
     return {i for i in ips if i}, ada_aaaa
 
 
+def _doh_ns(name):
+    """(set target NS, ada_jawaban) dari DoH rekursif dua sumber."""
+    hasil, ada_jawaban = set(), False
+    for url in ("https://cloudflare-dns.com/dns-query?name=%s&type=NS",
+                "https://dns.google/resolve?name=%s&type=NS"):
+        try:
+            req = urllib.request.Request(
+                url % urllib.parse.quote(name),
+                headers={"accept": "application/dns-json",
+                         "User-Agent": "rz-panel"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                data = json.loads(r.read().decode())
+            ada_jawaban = True
+            hasil |= {str(a.get("data", "")).rstrip(".")
+                      for a in (data.get("Answer") or []) +
+                      (data.get("Authority") or [])
+                      if a.get("type") == 2}
+            if hasil:
+                return hasil, True
+        except Exception:
+            continue
+    return hasil, ada_jawaban
+
+
+def _dns_nama(data, off):
+    """Baca nama DNS (kompresi pointer) -> (nama, offset sesudah)."""
+    label, jumped, akhir = [], False, off
+    for _ in range(64):
+        if off >= len(data):
+            raise ValueError("nama DNS terpotong")
+        ln = data[off]
+        if ln == 0:
+            if not jumped:
+                akhir = off + 1
+            return ".".join(label), akhir
+        if ln & 0xC0 == 0xC0:
+            if off + 1 >= len(data):
+                raise ValueError("pointer DNS terpotong")
+            if not jumped:
+                akhir = off + 2
+            off = ((ln & 0x3F) << 8) | data[off + 1]
+            jumped = True
+            continue
+        label.append(data[off + 1:off + 1 + ln].decode(
+            "utf-8", "replace"))
+        off += 1 + ln
+    raise ValueError("nama DNS loop")
+
+
+def _parse_ns_jawaban(data, name=""):
+    """Set target NS dari jawaban DNS wire (Answer+Authority),
+    hanya record yang owner-nya persis `name` (delegasi zone
+    induk di Authority tidak boleh tertukar)."""
+    if len(data) < 12:
+        return set()
+    qd, an, ns = (int.from_bytes(data[i:i + 2], "big")
+                  for i in (4, 6, 8))
+    off = 12
+    for _ in range(qd):
+        _, off = _dns_nama(data, off)
+        off += 4
+    hasil = set()
+    for _ in range(an + ns):
+        owner, off = _dns_nama(data, off)
+        if off + 10 > len(data):
+            break
+        tipe = int.from_bytes(data[off:off + 2], "big")
+        rdlen = int.from_bytes(data[off + 8:off + 10], "big")
+        rdata = off + 10
+        if tipe == 2 and (not name
+                          or owner.lower().rstrip(".")
+                          == name.lower().rstrip(".")):
+            target, _ = _dns_nama(data, rdata)
+            if target:
+                hasil.add(target.rstrip("."))
+        off = rdata + rdlen
+    return hasil
+
+
+def _query_ns_authoritative(name, server_ip, timeout=5):
+    """Query NS langsung ke authoritative zone (UDP 53)."""
+    qid = os.urandom(2)
+    qname = b"".join(bytes([len(x)]) + x.encode()
+                      for x in name.rstrip(".").split(".")) + b"\x00"
+    paket = qid + b"\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00" \
+        + qname + b"\x00\x02\x00\x01"
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sk:
+        sk.settimeout(timeout)
+        sk.sendto(paket, (server_ip, 53))
+        data, _ = sk.recvfrom(4096)
+    if data[:2] != qid:
+        return set()
+    return _parse_ns_jawaban(data, name)
+
+
 def _record_ns(name):
-    """Set target NS dari DNS publik (DoH); None bila query gagal
-    (tidak bisa dibedakan dari belum ada record)."""
-    try:
-        req = urllib.request.Request(
-            "https://cloudflare-dns.com/dns-query?name=%s&type=NS"
-            % urllib.parse.quote(name),
-            headers={"accept": "application/dns-json",
-                     "User-Agent": "rz-panel"})
-        with urllib.request.urlopen(req, timeout=10) as r:
-            data = json.loads(r.read().decode())
-        # Delegasi NS sering tampil di Authority, bukan Answer
-        # (query NS tepat di titik delegasi) — dua-duanya dibaca,
-        # kalau tidak record yang sudah ada dibilang belum ada.
-        return {str(a.get("data", "")).rstrip(".")
-                for a in (data.get("Answer") or []) +
-                (data.get("Authority") or []) if a.get("type") == 2}
-    except Exception:
-        return None
+    """Set target NS record delegasi `name`; None bila tidak bisa
+    dicek sama sekali.
+
+    JANGAN hanya tanya resolver rekursif (DoH): resolver mengikuti
+    delegasi NS ke VPS SlowDNS, binary SlowDNS menjawab NXDOMAIN
+    untuk query NS biasa, jadi record yang SUDAH ada dibilang
+    belum ada (catatan palsu tiap instalasi, 182 27 Des 2026).
+    Tanya authoritative zone-nya langsung: cari NS zone induk
+    lewat DoH, lalu query UDP 53 ke authoritative itu. Rekursif
+    hanya cadangan bila authoritative tidak terjangkau."""
+    name = name.rstrip(".").lower()
+    label = name.split(".")
+    for i in range(1, len(label) - 1):
+        induk = ".".join(label[i:])
+        ns_zone, _ = _doh_ns(induk)
+        # NS zone induk yang menunjuk domain VPS sendiri = itu
+        # delegasi yang dicari, bukan authoritative zone.
+        ns_zone = {z for z in ns_zone
+                   if not z.lower().endswith("." + induk)
+                   and z.lower() != induk}
+        if not ns_zone:
+            continue
+        for host in sorted(ns_zone):
+            try:
+                ip = socket.gethostbyname(host)
+                hasil = _query_ns_authoritative(name, ip)
+            except Exception:
+                continue
+            if hasil:
+                return hasil
+            # Authoritative menjawab kosong = record memang
+            # belum ada di zone (bukan NXDOMAIN dari VPS).
+            return set()
+    hasil, ada_jawaban = _doh_ns(name)
+    return hasil if ada_jawaban else None
 
 
 def cek_siap_install(domain, log, ip_publik=None, record=None,
@@ -4418,6 +4601,9 @@ def main():
     except ValueError:
         raise SystemExit("RZ_PANEL_PORT tidak valid: %r"
                          % os.environ.get("RZ_PANEL_PORT"))
+    # Pulihkan marker/template UDPGW lama di latar: badge dan
+    # port tidak menunggu login pertama sesudah update panel.
+    threading.Thread(target=bahan_terinstall, daemon=True).start()
     threading.Thread(target=_update_watcher, daemon=True).start()
     threading.Thread(target=_scheduler, daemon=True).start()
     ThreadingHTTPServer.daemon_threads = True
