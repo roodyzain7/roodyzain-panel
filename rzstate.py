@@ -11,6 +11,7 @@ client disisipkan/dihapus tekstual sebelum marker, pola sama rzlib,
 dengan lock flock + tulis atomik + validasi JSON hasil edit.
 """
 import base64
+import contextlib
 import fcntl
 import json
 import os
@@ -133,11 +134,24 @@ class RzState:
         try:
             with os.fdopen(fd, "w") as f:
                 f.write(text)
+                f.flush()
+                os.fsync(f.fileno())
             try:
                 os.chmod(tmp, os.stat(path).st_mode & 0o7777)
             except OSError:
                 pass
             os.replace(tmp, path)
+            # Fsync folder supaya rename ikut awet sesudah mati
+            # listrik/reboot paksa di tengah reinstall.
+            try:
+                dfd = os.open(os.path.dirname(path) or ".",
+                              os.O_RDONLY)
+                try:
+                    os.fsync(dfd)
+                finally:
+                    os.close(dfd)
+            except OSError:
+                pass
         except BaseException:
             try:
                 os.unlink(tmp)
@@ -146,6 +160,21 @@ class RzState:
             raise
 
     # ---------- DB akun ----------
+    @contextlib.contextmanager
+    def _db_locked(self):
+        """Flock DB akun yang sama dengan terminal:
+        <state>/.rz-db.lock (/etc/xray/.rz-db.lock). Semua
+        baca-ubah-tulis DB akun/limitip/quota panel dipegang lock
+        ini supaya panel vs terminal (exp/limitip dari cron/menu)
+        tidak saling menimpa baris yang baru ditulis. Tulisnya
+        sendiri atomik (_atomic_write), lock menutup race
+        read-modify-write antar proses."""
+        os.makedirs(self.dir, exist_ok=True)
+        lock_path = os.path.join(self.dir, ".rz-db.lock")
+        with open(lock_path, "a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
     def accounts(self, proto=None):
         out = []
         for p in ([proto] if proto else PROTOS):
@@ -167,28 +196,36 @@ class RzState:
         return None
 
     def _db_add(self, proto, user, exp, cid):
-        path = self.db_file(proto)
-        rows = [a for a in self.accounts(proto) if a["user"] != user]
-        rows.append({"user": user, "exp": exp, "id": cid})
-        self._atomic_write(path, "".join(
-            "### %s %s %s\n" % (a["user"], a["exp"], a["id"]) for a in rows))
+        with self._db_locked():
+            path = self.db_file(proto)
+            rows = [a for a in self.accounts(proto)
+                    if a["user"] != user]
+            rows.append({"user": user, "exp": exp, "id": cid})
+            self._atomic_write(path, "".join(
+                "### %s %s %s\n" % (a["user"], a["exp"], a["id"])
+                for a in rows))
 
     def _db_del(self, proto, user):
-        rows = [a for a in self.accounts(proto) if a["user"] != user]
-        self._atomic_write(self.db_file(proto), "".join(
-            "### %s %s %s\n" % (a["user"], a["exp"], a["id"]) for a in rows))
+        with self._db_locked():
+            rows = [a for a in self.accounts(proto)
+                    if a["user"] != user]
+            self._atomic_write(self.db_file(proto), "".join(
+                "### %s %s %s\n" % (a["user"], a["exp"], a["id"])
+                for a in rows))
 
     def _db_set_exp(self, proto, user, exp):
-        rows = self.accounts(proto)
-        found = False
-        for a in rows:
-            if a["user"] == user:
-                a["exp"] = exp
-                found = True
-        if not found:
-            raise StateError("Akun tidak ditemukan.")
-        self._atomic_write(self.db_file(proto), "".join(
-            "### %s %s %s\n" % (a["user"], a["exp"], a["id"]) for a in rows))
+        with self._db_locked():
+            rows = self.accounts(proto)
+            found = False
+            for a in rows:
+                if a["user"] == user:
+                    a["exp"] = exp
+                    found = True
+            if not found:
+                raise StateError("Akun tidak ditemukan.")
+            self._atomic_write(self.db_file(proto), "".join(
+                "### %s %s %s\n" % (a["user"], a["exp"], a["id"])
+                for a in rows))
 
     # ---------- limit IP ----------
     def limit_ip_default(self):
@@ -204,20 +241,22 @@ class RzState:
         return self.limit_ip_default()
 
     def limit_ip_set(self, user, limit):
-        rows = []
-        for ln in self._read("limitip.db").splitlines():
-            parts = ln.split()
-            if len(parts) == 2 and parts[0] != user:
-                rows.append(ln)
-        rows.append("%s %d" % (user, limit))
-        self._atomic_write(os.path.join(self.dir, "limitip.db"),
-                           "\n".join(rows) + "\n")
+        with self._db_locked():
+            rows = []
+            for ln in self._read("limitip.db").splitlines():
+                parts = ln.split()
+                if len(parts) == 2 and parts[0] != user:
+                    rows.append(ln)
+            rows.append("%s %d" % (user, limit))
+            self._atomic_write(os.path.join(self.dir, "limitip.db"),
+                               "\n".join(rows) + "\n")
 
     def limit_ip_del(self, user):
-        rows = [ln for ln in self._read("limitip.db").splitlines()
-                if ln.split()[:1] != [user]]
-        self._atomic_write(os.path.join(self.dir, "limitip.db"),
-                           ("\n".join(rows) + "\n") if rows else "")
+        with self._db_locked():
+            rows = [ln for ln in self._read("limitip.db").splitlines()
+                    if ln.split()[:1] != [user]]
+            self._atomic_write(os.path.join(self.dir, "limitip.db"),
+                               ("\n".join(rows) + "\n") if rows else "")
 
     # ---------- config Xray (tekstual, pola rzlib) ----------
     def _config_text(self):
@@ -369,6 +408,12 @@ class RzState:
             return text
         self._locked_config_edit(fn)
 
+    @staticmethod
+    def _ssh_shell_akun(shell):
+        """Shell akun SSH panel/terminal: nologin/false. Shell
+        login biasa berarti user itu bukan akun jualan."""
+        return os.path.basename(shell or "") in ("nologin", "false")
+
     def _sync_ssh_account(self, a):
         """Pastikan user sistem SSH akun DB ada. Return True bila
         baru dibuat ulang. User sistem bawaan (uid<1000/root) tidak
@@ -386,6 +431,14 @@ class RzState:
                 raise StateError(
                     "nama bentrok user sistem (uid %d), tidak disentuh"
                     % pw.pw_uid)
+            if not self._ssh_shell_akun(pw.pw_shell):
+                # User login biasa (mis. user bawaan provider)
+                # bukan akun SSH panel: chage/password-nya tidak
+                # boleh diubah, output password DB juga tidak akan
+                # cocok. Gagal jujur, jangan sukses palsu.
+                raise StateError(
+                    "nama bentrok user login biasa (shell %s), "
+                    "tidak disentuh" % pw.pw_shell)
             # Sudah ada: samakan tanggal expired saja, password yang
             # mungkin sudah diganti pemilik tidak ditimpa DB lama.
             r = run_pg(["chage", "-E", a["exp"], a["user"]], timeout=15)
@@ -718,25 +771,30 @@ class RzState:
         gb = int(gb)
         if not (0 <= gb <= 100000):
             raise StateError("Kuota harus 0-100000 GB.")
-        rows = ["%s %d" % (u, g) for u, g in self.quota_list().items()
-                if u != user]
-        rows.append("%s %d" % (user, gb))
-        self._atomic_write(os.path.join(self.dir, "quota.db"),
-                           "\n".join(rows) + "\n")
+        with self._db_locked():
+            rows = ["%s %d" % (u, g)
+                    for u, g in self.quota_list().items()
+                    if u != user]
+            rows.append("%s %d" % (user, gb))
+            self._atomic_write(os.path.join(self.dir, "quota.db"),
+                               "\n".join(rows) + "\n")
 
     def limit_ip_set_default(self, limit):
         limit = int(limit)
         if not (0 <= limit <= 100):
             raise StateError("Limit IP default harus 0-100.")
-        text = self._read("limitip.conf")
-        if re.search(r"^IP_LIMIT=", text, re.M):
-            text = re.sub(r"^IP_LIMIT=.*$", "IP_LIMIT=%d" % limit,
-                          text, flags=re.M)
-        else:
-            text = (text + "\n" if text else "") + "IP_LIMIT=%d\n" % limit
-        if not text.endswith("\n"):
-            text += "\n"
-        self._atomic_write(os.path.join(self.dir, "limitip.conf"), text)
+        with self._db_locked():
+            text = self._read("limitip.conf")
+            if re.search(r"^IP_LIMIT=", text, re.M):
+                text = re.sub(r"^IP_LIMIT=.*$", "IP_LIMIT=%d" % limit,
+                              text, flags=re.M)
+            else:
+                text = (text + "\n" if text else "") + \
+                    "IP_LIMIT=%d\n" % limit
+            if not text.endswith("\n"):
+                text += "\n"
+            self._atomic_write(os.path.join(self.dir, "limitip.conf"),
+                               text)
 
     def _ssh_create_system(self, user, password, exp):
         if self.mock:

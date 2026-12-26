@@ -160,7 +160,10 @@ def https_healthz_ok():
         print("Cek HTTPS dilewati (RZ_PANEL_SKIP_HTTPS_CHECK=1).")
         return True
     url_env = os.environ.get("RZ_PANEL_HTTPS_HEALTHZ_URL")
-    if url_env:
+    # URL healthz tes tidak boleh melewati cek HTTPS wajib
+    # (instalasi bahan): override basi di env panel yang menjawab
+    # ok akan menutup bootstrap padahal domain tidak jalan.
+    if url_env and not wajib:
         try:
             req = urllib.request.Request(
                 url_env, headers={"User-Agent": "rz-routing"})
@@ -428,16 +431,25 @@ def main(argv=None):
           else "Bind panel sudah 127.0.0.1.")
     if not no_restart:
         # Restart selalu (env bisa sudah 127 tapi proses lama
-        # masih bind 0.0.0.0) + watchdog: healthz gagal sesudah
-        # restart = bind lama dibuka lagi, admin tidak terkunci.
+        # masih bind 0.0.0.0) + watchdog: healthz harus menjawab
+        # dari proses BARU (MainPID berubah; healthz proses lama
+        # yang gagal direstart tidak membuktikan bootstrap
+        # tertutup), gagal = bind lama dibuka lagi.
         print("Restart panel terjadwal (watchdog healthz)...")
         skrip = (
+            "pid_lama=$(systemctl show -p MainPID --value "
+            "roodyzain-panel 2>/dev/null || echo 0); "
             "sleep 2; systemctl restart roodyzain-panel; "
             "for i in $(seq 1 15); do "
             "body=$(curl -fsS --max-time 3 "
             "\"http://127.0.0.1:%d/panel/healthz\" 2>/dev/null "
             "|| true); "
-            "case \"$body\" in ok|\"ok \"*) exit 0;; esac; "
+            "pid_baru=$(systemctl show -p MainPID --value "
+            "roodyzain-panel 2>/dev/null || echo 0); "
+            "case \"$body\" in ok|\"ok \"*) "
+            "if [ -n \"$pid_baru\" ] && [ \"$pid_baru\" != \"0\" ] "
+            "&& [ \"$pid_baru\" != \"$pid_lama\" ]; "
+            "then exit 0; fi;; esac; "
             "sleep 2; done; "
             "python3 -c \"import re,sys; p=sys.argv[1]; "
             "t=open(p).read(); "

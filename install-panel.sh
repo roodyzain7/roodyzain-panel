@@ -28,7 +28,7 @@
 set -e
 export DEBIAN_FRONTEND=noninteractive
 
-REPO_RAW="https://raw.githubusercontent.com/roodyzain7/roodyzain-panel/main"
+REPO_TARBALL="https://github.com/roodyzain7/roodyzain-panel/archive/refs/heads/main.tar.gz"
 APP_DIR="${RZ_PANEL_APP_DIR:-/opt/roodyzain-panel}"
 ENV_DIR="${RZ_PANEL_ENV_DIR:-/etc/roodyzain-panel}"
 ENV_FILE="${ENV_DIR}/panel.env"
@@ -110,6 +110,15 @@ ambil_lock() {
     if [ -e "$BAHAN_LOCK" ] && ! flock -n "$BAHAN_LOCK" true; then
         gagal "Instalasi bahan sedang berjalan — update/restart panel ditolak sampai instalasi selesai."
     fi
+    # Lock installer bahan milik terminal/setup.sh sendiri: setup
+    # manual dari terminal tidak memegang lock panel, tapi tetap
+    # tidak boleh ditimpa update/restart panel. Hanya dicek
+    # sesaat (flock -n), tidak dipegang — setup anak mengambil
+    # lock ini sendiri.
+    BAHAN_TERMINAL_LOCK="${RZ_BAHAN_LOCK:-/var/lock/roodyzain-install.lock}"
+    if [ -e "$BAHAN_TERMINAL_LOCK" ] && ! flock -n "$BAHAN_TERMINAL_LOCK" true; then
+        gagal "Instalasi bahan (terminal) sedang berjalan — update/restart panel ditolak sampai instalasi selesai."
+    fi
     MAINT_LOCK="${RZ_PANEL_MAINT_LOCK:-/var/lock/roodyzain-panel-maint.lock}"
     if [ -e "$MAINT_LOCK" ] && ! flock -n "$MAINT_LOCK" true; then
         gagal "Panel sedang menjalankan instalasi/JOB pemeliharaan — update/restart panel ditolak sampai pekerjaan itu selesai."
@@ -171,6 +180,10 @@ cek_path_aman() {
         *) gagal "$nama harus path absolut: $p. Belum ada yang diubah." ;;
     esac
     case "$p" in
+        *[[:space:]]*)
+            gagal "$nama mengandung spasi ($p), unit systemd/watchdog tidak aman. Belum ada yang diubah." ;;
+    esac
+    case "$p" in
         /|/opt|/etc|/usr|/var|/root|/home|/tmp|/bin|/sbin|/lib|/lib64)
             gagal "$nama menunjuk folder sistem ($p), ditolak. Belum ada yang diubah." ;;
         */../*|*/..|*/./*|*/.)
@@ -188,8 +201,11 @@ case "$UNIT_FILE" in
     *) gagal "UNIT_FILE harus berakhiran .service: $UNIT_FILE. Belum ada yang diubah." ;;
 esac
 # Port panel bentrok port bahan = Start Installation nyangkut.
+# Daftar port TCP bahan sama persis PORT_BAHAN_TOLAK panel.py:
+# 53,80,109,143,222,443,444,1010,1013,2082,2086,2095,2222,2223,
+# 8080,8443,10001-10015,10085-10092,10101-10104,18080,7100-7600.
 case "$PORT" in
-    53|80|443|2222|18080|7100|7200|7300|7400|7500|7600)
+    53|80|109|143|222|443|444|1010|1013|2082|2086|2095|2222|2223|8080|8443|18080|1000[1-9]|1001[0-5]|1008[5-9]|1009[0-2]|1010[1-4]|7[1-5][0-9][0-9]|7600)
         gagal "RZ_PANEL_PORT=$PORT bentrok dengan port bahan ROODYZAIN. Ubah panel.env ke port bebas (mis. 3000), lalu ulangi. Belum ada yang diubah." ;;
 esac
 
@@ -259,19 +275,24 @@ s.close()' 2>/dev/null || _bind_rc=$?
 cek_port
 
 # Paket wajib panel saja (timeout anti-macet, non-interaktif).
+# PyYAML ikut wajib: akun/sinkron Hysteria2 panel membutuhkannya,
+# panel fresh tanpa yaml = buat akun Hysteria2 pasti gagal.
 if ! command -v python3 >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1 \
     || ! command -v flock >/dev/null 2>&1 \
+    || ! python3 -c 'import yaml' >/dev/null 2>&1 \
     || [ ! -f /etc/ssl/certs/ca-certificates.crt ]; then
-    info "Memasang python3 + curl + ca-certificates..."
+    info "Memasang python3 + curl + ca-certificates + python3-yaml..."
     timeout 600 apt-get -o DPkg::Lock::Timeout=300 update -qq \
         || timeout 600 apt-get -o DPkg::Lock::Timeout=300 update -qq \
         || gagal "apt-get update gagal. Periksa jaringan/mirror, lalu ulangi."
     timeout 600 apt-get -o DPkg::Lock::Timeout=300 install -y -qq \
-        python3 curl ca-certificates util-linux \
+        python3 curl ca-certificates util-linux python3-yaml \
         || gagal "apt-get install python3/curl gagal. Periksa jaringan/mirror, lalu ulangi."
 fi
 command -v python3 >/dev/null 2>&1 || gagal "python3 tidak tersedia."
 command -v curl >/dev/null 2>&1 || gagal "curl tidak tersedia."
+python3 -c 'import yaml' >/dev/null 2>&1 \
+    || gagal "PyYAML (python3-yaml) tidak tersedia, akun Hysteria2 panel tidak bisa jalan."
 ambil_lock
 # Ulangi cek port dengan bind-test python sebelum mutasi aplikasi.
 cek_port
@@ -339,21 +360,33 @@ fi
 # yang benar-benar dipakai panel (bootstrap terbuka diam-diam,
 # password lama berubah, healthz gagal rollback). Baris asing
 # dipertahankan; RZ_PANEL_DRY_RUN/MOCK/PASSWORD polos dibuang
-# (dry-run tertinggal = Start Installation sukses palsu).
+# (dry-run tertinggal = Start Installation sukses palsu), begitu
+# juga override tes healthz/skip-HTTPS dan path lock custom
+# (healthz palsu menutup bootstrap, lock beda path membuat
+# install-panel vs panel tidak saling menolak). Path env/unit
+# efektif ditulis kanonik supaya watchdog/update panel tidak
+# menunjuk file default yang salah saat path dioverride.
 ENV_CANDIDATE="$(mktemp /tmp/.panel.env.candidate.XXXXXX)"
 chmod 600 "$ENV_CANDIDATE"
 RZ_ENV_LAMA="$ENV_FILE" RZ_ENV_BARU="$ENV_CANDIDATE" \
 RZ_HASH="$HASH_BARU" RZ_HASH_LAMA="$HASH_LAMA" \
 RZ_BIND="$BIND" RZ_PORT="$PORT" \
-RZ_DATA="$DATA_EFEKTIF" python3 - <<'PYEOF'
+RZ_DATA="$DATA_EFEKTIF" RZ_ENV_FILE="$ENV_FILE" \
+RZ_UNIT_FILE="$UNIT_FILE" python3 - <<'PYEOF'
 import os, secrets
 lama, baru = os.environ["RZ_ENV_LAMA"], os.environ["RZ_ENV_BARU"]
 lines = []
 if os.path.isfile(lama):
     lines = open(lama, encoding="utf-8", errors="replace").read().splitlines()
 KANONIK = {"RZ_PANEL_BIND", "RZ_PANEL_PORT", "RZ_PANEL_DATA",
-           "RZ_PANEL_PASSWORD_HASH", "RZ_PANEL_SECRET"}
-BUANG = {"RZ_PANEL_DRY_RUN", "RZ_PANEL_MOCK", "RZ_PANEL_PASSWORD"}
+           "RZ_PANEL_PASSWORD_HASH", "RZ_PANEL_SECRET",
+           "RZ_PANEL_ENV", "RZ_PANEL_UNIT_FILE"}
+BUANG = {"RZ_PANEL_DRY_RUN", "RZ_PANEL_MOCK", "RZ_PANEL_PASSWORD",
+         "RZ_PANEL_HEALTHZ_URL", "RZ_PANEL_HTTPS_HEALTHZ_URL",
+         "RZ_PANEL_SKIP_HTTPS_CHECK",
+         "RZ_PANEL_REQUIRE_HTTPS_CHECK",
+         "RZ_PANEL_MAINT_LOCK", "RZ_PANEL_INSTALL_LOCK",
+         "RZ_INSTALL_LOCK", "RZ_BAHAN_LOCK"}
 out, secret_lama = [], ""
 for ln in lines:
     key = ln.split("=", 1)[0].strip() if "=" in ln else ""
@@ -371,6 +404,8 @@ out.append("RZ_PANEL_SECRET=" + (secret_lama or secrets.token_hex(32)))
 out.append("RZ_PANEL_BIND=" + os.environ["RZ_BIND"])
 out.append("RZ_PANEL_PORT=" + os.environ["RZ_PORT"])
 out.append("RZ_PANEL_DATA=" + os.environ["RZ_DATA"])
+out.append("RZ_PANEL_ENV=" + os.environ["RZ_ENV_FILE"])
+out.append("RZ_PANEL_UNIT_FILE=" + os.environ["RZ_UNIT_FILE"])
 with open(baru, "w", encoding="utf-8") as f:
     f.write("\n".join(out) + "\n")
 PYEOF
@@ -394,16 +429,46 @@ fi
 if [ "$PAKAI_LOKAL" = "1" ]; then
     info "Memakai file panel lokal dari ${SCRIPT_DIR}."
 fi
-for f in panel.py rzstate.py apply-panel-routing.py install-panel.sh roodyzain-panel.service VERSION; do
-    if [ "$PAKAI_LOKAL" = "1" ]; then
+if [ "$PAKAI_LOKAL" = "1" ]; then
+    for f in panel.py rzstate.py apply-panel-routing.py install-panel.sh roodyzain-panel.service VERSION; do
         cp "${SCRIPT_DIR}/${f}" "${STAGE}/${f}"
-    else
-        curl -fsSL --retry 3 --retry-delay 2 --max-time 60 \
-            "${REPO_RAW}/${f}" -o "${STAGE}/${f}.tmp" \
-            || gagal "Gagal mengunduh ${f} dari repo. Panel lama tidak disentuh. Periksa jaringan ke GitHub, lalu ulangi."
-        mv "${STAGE}/${f}.tmp" "${STAGE}/${f}"
-    fi
-done
+    done
+else
+    # Satu tarball = satu snapshot repo. Unduh file raw satu-satu
+    # bisa campur versi (push/cache CDN di tengah unduhan:
+    # panel.py baru + rzstate lama, healthz versi tetap ok).
+    curl -fsSL --retry 3 --retry-delay 2 --max-time 120 \
+        --max-filesize 67108864 \
+        "$REPO_TARBALL" -o "${STAGE}/.panel.tar.gz" \
+        || gagal "Gagal mengunduh panel dari repo. Panel lama tidak disentuh. Periksa jaringan ke GitHub, lalu ulangi."
+    RZ_STAGE="$STAGE" python3 - <<'PYEOF' \
+        || gagal "Tarball panel tidak valid/tidak lengkap. Panel lama tidak disentuh."
+import os, tarfile
+stage = os.environ["RZ_STAGE"]
+wajib = {"panel.py", "rzstate.py", "apply-panel-routing.py",
+         "install-panel.sh", "roodyzain-panel.service", "VERSION"}
+ditemukan = {}
+with tarfile.open(os.path.join(stage, ".panel.tar.gz")) as tf:
+    for m in tf.getmembers():
+        nama = m.name.replace("\\", "/")
+        bagian = [x for x in nama.split("/") if x not in ("", ".")]
+        if len(bagian) != 2 or bagian[1] not in wajib:
+            continue
+        if not m.isfile() or m.size > 2 * 1024 * 1024:
+            raise SystemExit("member tarball tidak aman: " + m.name)
+        ditemukan[bagian[1]] = m
+    if set(ditemukan) != wajib:
+        raise SystemExit("tarball panel tidak lengkap: %s"
+                         % sorted(wajib - set(ditemukan)))
+    for nama, m in ditemukan.items():
+        src = tf.extractfile(m)
+        if src is None:
+            raise SystemExit("gagal membaca " + nama)
+        with src, open(os.path.join(stage, nama), "wb") as f:
+            f.write(src.read())
+PYEOF
+    rm -f "${STAGE}/.panel.tar.gz"
+fi
 # Unit mengikuti APP_DIR/ENV_DIR efektif (unit bawaan menunjuk path
 # default; override tanpa penyesuaian = service menunjuk folder
 # yang tidak ada, healthz gagal).
