@@ -70,11 +70,13 @@ def make_state(tmp):
         "-dnstt-forward x ns1ft-id.contoh.web.id 127.0.0.1:2222 "
         "-dnstt-domain surya.id.contoh.web.id "
         "-dnstt-forward 127.0.0.1:5302\n")
-    for nama in ("slowdns-hc-loopback.service",
-                 "slowdns-surya-loopback.service"):
+    for nama, dom_loop in (
+            ("slowdns-hc-loopback.service", "slow.id.contoh.web.id"),
+            ("slowdns-surya-loopback.service",
+             "surya.id.contoh.web.id")):
         open(os.path.join(systemd, nama), "w").write(
             "[Service]\nExecStart=/bin/true server.key "
-            "slow.id.contoh.web.id 127.0.0.1:2222\n")
+            + dom_loop + " 127.0.0.1:2222\n")
     os.environ["RZ_SYSTEMD_DIR"] = systemd
     return RzState(tmp, mock=True)
 
@@ -429,9 +431,13 @@ def test_http(state_dir):
               RzState(state_dir, mock=True).get_account("vless", "web01")
               is not None)
         inst = req("/installer")
+        check("instalasi cukup domain utama, tanpa field nameserver",
+              'name="domain"' in inst
+              and 'name="domain_dnstt"' not in inst
+              and "Domain DNSTT DeemXray" not in inst
+              and "Edit Nameserver" in inst)
         csrf = re.search(r'name="csrf" value="([0-9a-f]+)"', inst).group(1)
         req("/installer/start", {"csrf": csrf, "domain": "id.contoh.web.id",
-                                 "domain_dnstt": "",
                                  "install_password": "apa-saja"})
         log = ""
         for _ in range(50):
@@ -479,12 +485,15 @@ def test_http(state_dir):
         check("edit nameserver + record NS tampil",
               all(x in slow for x in ("Edit Nameserver", "Nameserver HC",
                   "1FTunnel Xray", "1FTunnel SSH", "DNSTT DeemXray",
-                  "Record DNS yang harus dipasang", "NS slow.id.contoh.web.id")))
+                  "Nameserver Surya Tunnel", 'name="surya"',
+                  "Record DNS yang harus dipasang", "NS slow.id.contoh.web.id",
+                  "NS surya.id.contoh.web.id")))
         csrf = re.search(r'name="csrf" value="([0-9a-f]+)"', slow).group(1)
         req("/slowdns/nameserver", {"csrf": csrf,
             "hc": "slow2.id.contoh.web.id", "x1ft": "x1ft2.id.contoh.web.id",
             "ns1ft": "ns1ft2.id.contoh.web.id",
-            "dnstt": "dnstt2.id.contoh.web.id"})
+            "dnstt": "dnstt2.id.contoh.web.id",
+            "surya": "surya2.id.contoh.web.id"})
         st2 = RzState(state_dir, mock=True)
         sd = st2.slowdns_info()
         check("nameserver tersimpan + output ikut berubah",
@@ -492,8 +501,17 @@ def test_http(state_dir):
               and sd["x1ft_domain"] == "x1ft2.id.contoh.web.id"
               and sd["ns1ft_domain"] == "ns1ft2.id.contoh.web.id"
               and sd["dnstt_domain"] == "dnstt2.id.contoh.web.id"
+              and sd["surya_domain"] == "surya2.id.contoh.web.id"
               and "dnstt2.id.contoh.web.id" in str(
-                  st2.output_sections(st2.get_account("vless", "web01"))))
+                  st2.output_sections(st2.get_account("vless", "web01")))
+              and "surya2.id.contoh.web.id" in str(
+                  st2.output_sections(st2.get_account("vless", "web01")))
+              and "surya2.id.contoh.web.id" in open(os.path.join(
+                  os.environ["RZ_SYSTEMD_DIR"],
+                  "slowdns-surya-loopback.service")).read()
+              and open(os.path.join(
+                  state_dir, "slowdns-surya-domain")).read().strip()
+              == "surya2.id.contoh.web.id")
         peng = req("/pengaturan")
         check("pengaturan telegram+tema+update otomatis",
               all(x in peng for x in ("Notifikasi Telegram", "Tema Warna",
@@ -1376,6 +1394,65 @@ def test_audit_fresh3():
           and "slowdns-hc-loopback" in open(
               os.path.join(ROOT, "rzstate.py")).read())
 
+    # Edit nameserver Surya: pasangan forward :5302 urutan flag
+    # terbalik + beda baris continuation, unit loopback + file
+    # state ikut, pasangan DNSTT :5353 tidak tertukar.
+    st_s = make_state(tempfile.mkdtemp(prefix="rz-ns-surya-"))
+    unit_s = os.path.join(os.environ["RZ_SYSTEMD_DIR"],
+                          "slowdns-1ftunnel.service")
+    isi_s = open(unit_s).read().replace(
+        "-dnstt-domain surya.id.contoh.web.id "
+        "-dnstt-forward 127.0.0.1:5302",
+        "-dnstt-forward 127.0.0.1:5302 \\\n"
+        "  -dnstt-domain surya.id.contoh.web.id")
+    open(unit_s, "w").write(isi_s)
+    st_s.set_nameservers("", "", "", "", "surya9.id.contoh.web.id")
+    unit_s_isi = open(unit_s).read()
+    loop_s_isi = open(os.path.join(
+        os.environ["RZ_SYSTEMD_DIR"],
+        "slowdns-surya-loopback.service")).read()
+    check("edit nameserver Surya: front :5302 + loopback + state",
+          st_s.slowdns_info()["surya_domain"]
+          == "surya9.id.contoh.web.id"
+          and st_s.slowdns_info()["dnstt_domain"]
+          == "dnstt.id.contoh.web.id"
+          and "-dnstt-domain surya9.id.contoh.web.id" in unit_s_isi
+          and "surya9.id.contoh.web.id" in loop_s_isi
+          and st_s._read("slowdns-surya-domain")
+          == "surya9.id.contoh.web.id")
+    # Loopback Surya hilang: ganti nameserver Surya ditolak
+    # sebelum mutasi (bukan sukses palsu output mati).
+    os.remove(os.path.join(os.environ["RZ_SYSTEMD_DIR"],
+                           "slowdns-surya-loopback.service"))
+    try:
+        st_s.set_nameservers("", "", "", "",
+                             "surya10.id.contoh.web.id")
+        surya_ditolak = False
+    except StateError:
+        surya_ditolak = True
+    check("edit Surya tanpa loopback ditolak, state tidak berubah",
+          surya_ditolak
+          and st_s._read("slowdns-surya-domain")
+          == "surya9.id.contoh.web.id"
+          and "surya10" not in open(unit_s).read())
+    # Instalasi cukup domain: DNSTT fresh turunan domain,
+    # custom hasil Edit Nameserver dipertahankan saat reinstall,
+    # turunan domain lama yang ditinggalkan tidak dipertahankan.
+    check("domain DNSTT instalasi: fresh turunan, custom dijaga",
+          panel_mod.domain_dnstt_instalasi("id.contoh.web.id")
+          == "dnstt.id.contoh.web.id"
+          and panel_mod.domain_dnstt_instalasi(
+              "id.contoh.web.id", "id.contoh.web.id",
+              "dnstt9.contoh.web.id") == "dnstt9.contoh.web.id"
+          and panel_mod.domain_dnstt_instalasi(
+              "baru.contoh.web.id", "id.contoh.web.id",
+              "dnstt.id.contoh.web.id")
+          == "dnstt.baru.contoh.web.id"
+          and panel_mod.domain_dnstt_instalasi(
+              "id.contoh.web.id", "id.contoh.web.id",
+              "surya.id.contoh.web.id")
+          == "dnstt.id.contoh.web.id")
+
     # NS aktual: salah target/belum ada/loopback absen = catatan.
     logs = []
     sd = {"hc_domain": "slow.id.contoh.web.id", "hc_pubkey": "b" * 64,
@@ -1928,10 +2005,10 @@ def test_audit_silang():
     import panel as panel_mod
     src = open(os.path.join(ROOT, "panel.py")).read()
     sh = open(os.path.join(ROOT, "install-panel.sh")).read()
-    check("versi panel 1.3.23 konsisten",
-          panel_mod.VERSION == "1.3.23"
+    check("versi panel 1.3.24 konsisten",
+          panel_mod.VERSION == "1.3.24"
           and open(os.path.join(ROOT, "VERSION")).read().strip()
-          == "1.3.23")
+          == "1.3.24")
 
     # 1. Update script menghidupkan menu -> dihapus lagi+verifikasi.
     root = tempfile.mkdtemp()
@@ -2013,7 +2090,7 @@ def test_audit_silang():
             job_tolak = True
         try:
             panel_mod.Installer().start(
-                "id.contoh.web.id", "", "password")
+                "id.contoh.web.id", "password")
             start_tolak = False
         except StateError:
             start_tolak = True

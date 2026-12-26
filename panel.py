@@ -36,7 +36,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from rzstate import RzState, StateError, DOMAIN_RE, PROTOS, valid_domain
 
-VERSION = "1.3.23"
+VERSION = "1.3.24"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("RZ_PANEL_DATA", "/var/lib/roodyzain-panel")
 STATE = RzState()
@@ -1502,6 +1502,25 @@ def _os_didukung(teks_os_release):
         ("ubuntu", "20.04"), ("ubuntu", "22.04"), ("debian", "12"))
 
 
+def domain_dnstt_instalasi(domain, domain_lama="", dnstt_lama=""):
+    """Nameserver DNSTT untuk Start Installation: form instalasi
+    cukup domain utama, nameserver diatur sesudah instalasi di
+    menu SlowDNS > Edit Nameserver. Fresh = turunan
+    dnstt.<domain>; reinstall mempertahankan nameserver DNSTT
+    custom yang sudah diedit (bukan turunan domain lama yang
+    ditinggalkan), selama tidak bentrok nameserver lain."""
+    domain = (domain or "").strip().lower()
+    domain_lama = (domain_lama or "").strip().lower()
+    dnstt_lama = (dnstt_lama or "").strip().lower()
+    bentrok = {domain, "slow." + domain, "surya." + domain,
+               "x1ft-" + domain, "ns1ft-" + domain}
+    if valid_domain(dnstt_lama) and dnstt_lama not in bentrok and \
+            not (domain_lama and domain_lama != domain and
+                 dnstt_lama == "dnstt." + domain_lama):
+        return dnstt_lama
+    return "dnstt." + domain
+
+
 class Installer:
     """Start Installation: unduh bahan roodyzain-vpn, preflight,
     verifikasi password instalasi, jalankan setup non-interaktif
@@ -1601,7 +1620,7 @@ class Installer:
         except OSError:
             return "", offset
 
-    def start(self, domain, domain_dnstt, install_password):
+    def start(self, domain, install_password):
         if install_panel_masih_berjalan():
             raise StateError(
                 "install-panel.sh sedang berjalan di terminal — "
@@ -1634,7 +1653,6 @@ class Installer:
             self.final_result = ""
             self.domain = (domain or "").strip().lower()
             domain = self.domain
-            domain_dnstt = (domain_dnstt or "").strip().lower()
         try:
             os.makedirs(DATA_DIR, exist_ok=True)
             try:
@@ -1653,8 +1671,7 @@ class Installer:
             # ditulis _run_inner tepat sebelum setup.sh jalan.
             self._marker_disentuh = False
             t = threading.Thread(target=self._run, daemon=True,
-                                 args=(domain, domain_dnstt,
-                                       install_password))
+                                 args=(domain, install_password))
             t.start()
         except BaseException:
             self.running = False
@@ -1668,11 +1685,11 @@ class Installer:
             self.log(detail, force=True)
         self.log("=" * 52, force=True)
 
-    def _run(self, domain, domain_dnstt, install_password):
+    def _run(self, domain, install_password):
         restart_panel = False
         try:
             self.result, restart_panel = self._run_inner(
-                domain, domain_dnstt, install_password)
+                domain, install_password)
         except Exception as e:
             self.log("[GAGAL] %s" % e)
             self._penutup(
@@ -1808,11 +1825,16 @@ class Installer:
             self.log("Routing panel gagal: %s" % e)
             return False, False
 
-    def _run_inner(self, domain, domain_dnstt, install_password):
+    def _run_inner(self, domain, install_password):
         if not valid_domain(domain):
             raise StateError("Format domain tidak valid "
                              "(IP literal tidak boleh).")
-        domain_dnstt = domain_dnstt or ("dnstt." + domain)
+        # Form instalasi cukup domain utama: nameserver DNSTT
+        # diturunkan/dijaga custom lama di sini, ganti nameserver
+        # sesudah instalasi lewat Edit Nameserver.
+        domain_dnstt = domain_dnstt_instalasi(
+            domain, STATE._read("domain"),
+            STATE._read("dnstt-domain"))
         if not valid_domain(domain_dnstt):
             raise StateError("Format domain DNSTT tidak valid "
                              "(IP literal tidak boleh).")
@@ -3241,7 +3263,8 @@ class Handler(BaseHTTPRequestHandler):
                 with maint_guard("Edit nameserver"):
                     STATE.set_nameservers(
                         form.get("hc", ""), form.get("x1ft", ""),
-                        form.get("ns1ft", ""), form.get("dnstt", ""))
+                        form.get("ns1ft", ""), form.get("dnstt", ""),
+                        form.get("surya", ""))
                     return self.redirect("/panel/slowdns?msg=" +
                                          urllib.parse.quote(
                                              "Nameserver disimpan, SlowDNS "
@@ -3274,8 +3297,9 @@ class Handler(BaseHTTPRequestHandler):
             if path.startswith("/features/"):
                 return self.features_action(sid, path, form)
             if path == "/installer/start":
+                # Instalasi cukup domain utama (+password):
+                # nameserver diatur sesudahnya di Edit Nameserver.
                 INSTALLER.start(form.get("domain", "").strip().lower(),
-                                form.get("domain_dnstt", "").strip().lower(),
                                 form.get("install_password", ""))
                 return self.redirect("/panel/installer")
         except (StateError, ValueError) as e:
@@ -3722,6 +3746,8 @@ domain utama VPS ini, kalau tidak SlowDNS tidak connect dari HP.</p>
 <input name="ns1ft" value="%s" placeholder="ns1ft-id.contoh.web.id">
 <label>Nameserver DNSTT DeemXray (type CAA)</label>
 <input name="dnstt" value="%s" placeholder="dnstt.id.contoh.web.id">
+<label>Nameserver Surya Tunnel (type Automatic, bila loopback Surya terpasang)</label>
+<input name="surya" value="%s" placeholder="surya.id.contoh.web.id">
 <button class="btn">Simpan Nameserver</button></form>
 <h2 style="margin-top:18px">Record DNS yang harus dipasang</h2>
 <div class="row"><span>A %s</span><span class="mut">→ %s</span></div>
@@ -3731,10 +3757,12 @@ proxy harus abu-abu (DNS only), TTL otomatis. Nameserver boleh
 subdomain domain lain asal record NS-nya menunjuk domain utama ini.</p>
 </section>""" % (csrf_field(sid), esc(sd["hc_domain"]),
                 esc(sd["x1ft_domain"]), esc(sd["ns1ft_domain"]),
-                esc(sd["dnstt_domain"]), esc(dom), esc(ip), ns_rows)
+                esc(sd["dnstt_domain"]),
+                esc(sd.get("surya_domain", "")), esc(dom), esc(ip),
+                ns_rows)
         body = ("<h2>Status SlowDNS</h2><section class=\"card\">%s"
                 "<p class=\"mut\" style=\"margin-top:10px\">Output akun "
-                "HC (VLESS/SSH, type NULL) + 1FTunnel + DNSTT DeemXray "
+                "HC + Surya (VLESS/VMess/Trojan/SSH) + 1FTunnel + "
                 "VLESS type CAA, MTU 1200 (DNSTT hanya bila forward "
                 ":5353 + inbound vless-dnstt lengkap).</p></section>"
                 "%s%s"
@@ -4312,21 +4340,17 @@ di Dashboard; update tetap manual lewat Features.</p></section>
         domain_awal = STATE._read("domain")
         if not valid_domain(domain_awal):
             domain_awal = INSTALLER.domain or ""
-        dnstt_awal = STATE._read("dnstt-domain")
-        if not valid_domain(dnstt_awal):
-            dnstt_awal = ""
         body = """
 <h2>Start Installation</h2>
 <section class="card">
 <p class="mut">Pasang bahan ROODYZAIN (HAProxy, Nginx, Xray, SlowDNS,
-tanpa menu terminal) langsung dari panel. Domain harus sudah mengarah ke VPS
-ini; record NS domain DNSTT juga menunjuk ke VPS ini. Firewall/security
-group provider wajib membuka TCP 80+443 dan UDP 53.</p>
+tanpa menu terminal) langsung dari panel. Cukup isi domain utama;
+nameserver SlowDNS/DNSTT/Surya diatur sesudah instalasi di menu
+SlowDNS &gt; Edit Nameserver. Domain harus sudah mengarah ke VPS ini.
+Firewall/security group provider wajib membuka TCP 80+443 dan UDP 53.</p>
 <form method="post" action="/panel/installer/start">%s
 <label>Domain utama</label>
 <input name="domain" placeholder="id.contoh.web.id" value="%s" required>
-<label>Domain DNSTT DeemXray (kosong = dnstt.&lt;domain&gt;)</label>
-<input name="domain_dnstt" placeholder="dnstt.id.contoh.web.id" value="%s">
 <label>Password instalasi ROODYZAIN</label>
 <input name="install_password" type="password" required
  autocomplete="off">
@@ -4377,7 +4401,7 @@ function poll(){
    setTimeout(poll,3000);});
 }
 poll();
-</script>""" % (csrf_field(sid), esc(domain_awal), esc(dnstt_awal),
+</script>""" % (csrf_field(sid), esc(domain_awal),
                "disabled" if INSTALLER.running else "",
                "Instalasi berjalan..." if INSTALLER.running
                else "Start Installation")

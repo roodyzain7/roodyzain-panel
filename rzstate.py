@@ -1332,35 +1332,40 @@ class RzState:
     def domain2(self):
         return self._read("domain2")
 
-    def set_nameservers(self, hc, x1ft, ns1ft, dnstt):
-        """Edit nameserver SlowDNS (HC/1FTunnel Xray/1FTunnel SSH/DNSTT):
-        tulis file state + unit slowdns-1ftunnel (+hc-loopback) +
-        domain inbound vless-dnstt, backup unit, restart service.
+    def set_nameservers(self, hc, x1ft, ns1ft, dnstt, surya=""):
+        """Edit nameserver SlowDNS (HC/1FTunnel Xray/1FTunnel SSH/
+        DNSTT/Surya Tunnel): tulis file state + unit
+        slowdns-1ftunnel (+hc/surya-loopback) + domain inbound
+        vless-dnstt, backup unit, restart service.
         Kosong = pertahankan nilai sekarang."""
         sd = self.slowdns_info()
         vals = {"hc": (hc or sd["hc_domain"]).strip().lower(),
                 "x1ft": (x1ft or sd["x1ft_domain"]).strip().lower(),
                 "ns1ft": (ns1ft or sd["ns1ft_domain"]).strip().lower(),
-                "dnstt": (dnstt or sd["dnstt_domain"]).strip().lower()}
+                "dnstt": (dnstt or sd["dnstt_domain"]).strip().lower(),
+                "surya": (surya or sd.get("surya_domain", ""))
+                .strip().lower()}
         for k, v in vals.items():
             if v and not valid_domain(v):
                 raise StateError("Format nameserver %s tidak valid." % k)
         if len({v for v in vals.values() if v}) != \
                 len([v for v in vals.values() if v]):
             raise StateError("Nameserver tidak boleh sama satu sama lain.")
-        if sd.get("surya_domain") and \
-                sd["surya_domain"] in vals.values():
+        if self.domain() and self.domain() in vals.values():
             raise StateError(
-                "Nameserver tidak boleh sama dengan nameserver Surya "
-                "(%s)." % sd["surya_domain"])
+                "Nameserver tidak boleh sama dengan domain utama "
+                "(%s)." % self.domain())
         unit = self._unit_path("RZ_SLOWDNS_1FT_SERVICE",
                                "slowdns-1ftunnel.service")
         hc_unit = self._unit_path("RZ_SLOWDNS_HC_SERVICE",
                                   "slowdns-hc-loopback.service")
+        surya_unit = self._unit_path(
+            "RZ_SLOWDNS_SURYA_SERVICE",
+            "slowdns-surya-loopback.service")
         # Validasi flag unit SEBELUM menulis apa pun: flag hilang =
         # file state berubah + output berubah tapi binary tetap
         # nameserver lama (sukses palsu, SlowDNS tidak connect).
-        unit_baru = hc_unit_baru = None
+        unit_baru = hc_unit_baru = surya_unit_baru = None
         if os.path.isfile(unit):
             orig = open(unit).read()
             text = orig
@@ -1412,8 +1417,43 @@ class RzState:
                 else:
                     text = pat_ns.sub(r"\g<1>" + vals["ns1ft"]
                                       + r"\g<2>", text, count=1)
+            if vals["surya"]:
+                # Surya: HANYA domain pasangan forward :5302 yang
+                # diganti (urutan flag dalam pasangan bebas, boleh
+                # beda baris continuation) — pasangan DNSTT :5353
+                # dan -dnstt-domain lain tidak disentuh.
+                pisah = r"(?:\s|\\\r?\n)+"
+                pat_surya = (
+                    re.compile(
+                        r"(-dnstt-domain[\s=]+)(\S+)"
+                        r"(" + pisah +
+                        r"-dnstt-forward[\s=]+\S*:5302(?![0-9]))"),
+                    re.compile(
+                        r"(-dnstt-forward[\s=]+\S*:5302(?![0-9])"
+                        + pisah + r"-dnstt-domain[\s=]+)(\S+)"))
+                cocok = None
+                for pat_s in pat_surya:
+                    cocok = pat_s.search(text)
+                    if cocok:
+                        text = (text[:cocok.start(2)] + vals["surya"]
+                                + text[cocok.end(2):])
+                        break
+                if cocok is None and \
+                        vals["surya"] != sd.get("surya_domain", ""):
+                    raise StateError(
+                        "Pasangan nameserver Surya (forward "
+                        "127.0.0.1:5302) tidak ditemukan di unit "
+                        "slowdns-1ftunnel — loopback Surya belum "
+                        "terpasang, nameserver Surya tidak bisa "
+                        "diganti dari panel, belum ada yang diubah.")
             if text != orig:
                 unit_baru = (orig, text)
+        elif vals["surya"] and \
+                vals["surya"] != sd.get("surya_domain", ""):
+            raise StateError(
+                "Unit slowdns-1ftunnel tidak ditemukan — loopback "
+                "Surya belum terpasang, nameserver Surya tidak "
+                "bisa diganti dari panel, belum ada yang diubah.")
         if vals["hc"] and os.path.isfile(hc_unit):
             text = open(hc_unit).read()
             pat_hc = re.compile(
@@ -1429,6 +1469,44 @@ class RzState:
                                  text, count=1)
                 if new != text:
                     hc_unit_baru = (text, new)
+        if vals["surya"] and os.path.isfile(surya_unit):
+            # Domain di unit loopback Surya ikut berubah: binary
+            # loopback hanya menjawab nameserver yang jadi
+            # argumennya, front saja diganti = Surya mati.
+            # Ganti token domain lama persis (upstream boleh
+            # 2222/22, flag sniff apa pun), bukan pola tetap.
+            text = open(surya_unit).read()
+            lama = sd.get("surya_domain", "")
+            pat_surya_unit = re.compile(
+                r"(?<![A-Za-z0-9.-])" + re.escape(lama) +
+                r"(?![A-Za-z0-9.-])") if lama else None
+            # Hanya di ExecStart (termasuk baris continuation):
+            # domain sama di komentar unit tidak boleh ikut
+            # terganti sementara argumen binary tetap lama.
+            m_exec = re.search(
+                r"(?m)^ExecStart=.*(?:\\\r?\n.*)*", text)
+            seg = m_exec.group(0) if m_exec else ""
+            if not pat_surya_unit or not pat_surya_unit.search(seg):
+                if vals["surya"] != lama:
+                    raise StateError(
+                        "Nameserver Surya sekarang (%s) tidak "
+                        "ditemukan di ExecStart unit "
+                        "slowdns-surya-loopback — belum ada yang "
+                        "diubah." % (lama or "kosong"))
+            else:
+                seg_baru = pat_surya_unit.sub(vals["surya"], seg,
+                                              count=1)
+                new = (text[:m_exec.start()] + seg_baru
+                       + text[m_exec.end():])
+                if new != text:
+                    surya_unit_baru = (text, new)
+        elif vals["surya"] and \
+                vals["surya"] != sd.get("surya_domain", ""):
+            raise StateError(
+                "Unit slowdns-surya-loopback tidak ditemukan — "
+                "loopback Surya belum terpasang, nameserver Surya "
+                "tidak bisa diganti dari panel, belum ada yang "
+                "diubah.")
         if vals["dnstt"] and vals["dnstt"] != sd["dnstt_domain"] \
                 and os.path.isfile(self.config):
             seg_b = self._inbound_bounds(self._config_text(),
@@ -1446,10 +1524,15 @@ class RzState:
         if hc_unit_baru:
             self._atomic_write(hc_unit + ".bak-panel", hc_unit_baru[0])
             self._atomic_write(hc_unit, hc_unit_baru[1])
+        if surya_unit_baru:
+            self._atomic_write(surya_unit + ".bak-panel",
+                               surya_unit_baru[0])
+            self._atomic_write(surya_unit, surya_unit_baru[1])
         for fname, val in (("slowdns-domain", vals["hc"]),
                            ("slowdns-x1ft-domain", vals["x1ft"]),
                            ("slowdns-ns1ft-domain", vals["ns1ft"]),
-                           ("dnstt-domain", vals["dnstt"])):
+                           ("dnstt-domain", vals["dnstt"]),
+                           ("slowdns-surya-domain", vals["surya"])):
             if val:
                 self._atomic_write(os.path.join(self.dir, fname),
                                    val + "\n")
@@ -1467,11 +1550,13 @@ class RzState:
             self._locked_config_edit(fn)
         if not self.mock:
             # Restart eksplisit SEMUA service yang unitnya diubah,
-            # termasuk slowdns-hc-loopback (dulu tertinggal jalan
-            # dengan domain HC lama), rc + active diverifikasi.
+            # termasuk slowdns-hc/surya-loopback (dulu tertinggal
+            # jalan dengan domain lama), rc + active diverifikasi.
             layanan = ["slowdns-1ftunnel"]
             if os.path.isfile(hc_unit):
                 layanan.append("slowdns-hc-loopback")
+            if os.path.isfile(surya_unit):
+                layanan.append("slowdns-surya-loopback")
             layanan.append("xray")
             gagal = []
             try:
