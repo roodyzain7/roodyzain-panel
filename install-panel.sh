@@ -9,9 +9,11 @@
 # Password panel: SELALU ditanyakan saat install, walau panel lama
 # sudah ada. Tulis sendiri = mengganti; kosong = password lama
 # dipertahankan (fresh: dibuatkan zain+16hex). Argumen pertama juga
-# mengganti, untuk install otomatis. Ketikan password tidak
-# di-echo dan tidak dicetak ulang di banner/log; password buatan
-# otomatis ditampilkan SEKALI di banner akhir (catat saat itu).
+# mengganti, untuk install otomatis. Ketikan password
+# DITAMPILKAN di terminal (permintaan pemilik: di HP harus
+# kelihatan apa yang diketik, bukan disamarkan) dan tidak
+# dicetak ulang di banner/log; password buatan otomatis
+# ditampilkan SEKALI di banner akhir (catat saat itu).
 # Downgrade versi ditolak; hanya jalan bila RZ_PANEL_ALLOW_DOWNGRADE=1
 # eksplisit, dan backup panel lama disimpan persisten.
 # Mode bootstrap: panel membuka 0.0.0.0:3000 supaya bisa diakses
@@ -66,7 +68,6 @@ SELESAI=0
 ROLLBACK_JALAN=0
 ROLLBACK_SELESAI=0
 BACKUP_PERSISTEN=0
-STTY_LAMA=""
 
 ARG_PASSWORD="${1:-}"
 gagal() { echo "[GAGAL] $*" >&2; exit 1; }
@@ -79,15 +80,7 @@ fi
 case "$ARG_PASSWORD" in
     -*) gagal "Argumen password diawali '-' ditolak (terlihat seperti opsi). Ketik password lewat prompt saja. Belum ada yang diubah." ;;
 esac
-pulihkan_echo() {
-    if [ -n "$STTY_LAMA" ]; then
-        stty "$STTY_LAMA" 2>/dev/null || stty echo 2>/dev/null || true
-        STTY_LAMA=""
-    fi
-    return 0
-}
 cleanup() {
-    pulihkan_echo
     # Staging hanya dibersihkan bila isinya bukan panel lama hasil
     # tukar atomik (APP_LAMA_DIPINDAH=1 + OLD_DIR belum ada =
     # panel lama masih di $STAGE, jangan dihapus).
@@ -113,7 +106,6 @@ cleanup() {
 trap_exit() {
     local rc=$?
     trap - EXIT INT TERM
-    pulihkan_echo
     [ -n "$ANAK_PANJANG_PID" ] && kill "$ANAK_PANJANG_PID" 2>/dev/null
     if [ "$SWAP_DIMULAI" = "1" ] && [ "$SELESAI" = "0" ] \
         && [ "$ROLLBACK_SELESAI" = "0" ] \
@@ -126,7 +118,6 @@ trap_exit() {
 trap_sinyal() {
     local nama="$1" rc="$2"
     trap - INT TERM
-    pulihkan_echo
     [ -n "$ANAK_PANJANG_PID" ] && kill "$ANAK_PANJANG_PID" 2>/dev/null
     echo "" >&2
     if [ "$SELESAI" = "1" ]; then
@@ -920,17 +911,17 @@ sys.exit(0 if m and 1000 <= int(m.group(1)) <= 2000000
 '; then
     ADA_LAMA=1
 fi
-# Satu kali baca password tanpa echo. PW_RC: 0=Enter,
-# >128=timeout, lain=EOF (PW_INPUT bisa berisi ketikan parsial).
+# Satu kali baca password DENGAN echo: ketikan tampil di
+# terminal, tidak disamarkan (permintaan pemilik, biar salah
+# ketik di HP langsung kelihatan). stty echo dipaksa nyala
+# supaya sisa -echo dari proses lama yang terputus tidak
+# menyamarkan ketikan. PW_RC: 0=Enter, >128=timeout,
+# lain=EOF (PW_INPUT bisa berisi ketikan parsial).
 baca_satu_password() {
     PW_INPUT=""; PW_RC=0
-    STTY_LAMA="$(stty -g 2>/dev/null || true)"
-    if [ -n "$STTY_LAMA" ]; then
-        stty -echo 2>/dev/null || STTY_LAMA=""
-    fi
+    stty echo 2>/dev/null || true
     printf '%s' "$1" >&2
     IFS= read -r -t 180 PW_INPUT || PW_RC=$?
-    pulihkan_echo
     echo "" >&2
 }
 if [ -z "$PASSWORD_BARU" ] && [ -t 0 ]; then

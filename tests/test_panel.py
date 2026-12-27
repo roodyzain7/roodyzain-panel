@@ -1130,6 +1130,12 @@ def test_audit_panel():
           and "Menyiapkan paket panel" in sh
           and "head -c 8 /dev/urandom" in sh
           and "2097152" in sh and "installer-state.json" in sh)
+    # Ketikan password panel di terminal DITAMPILKAN, tidak
+    # disamarkan (permintaan pemilik 28 Des 2026): echo dipaksa
+    # nyala, tidak ada stty -echo / read -s di installer.
+    check("install-panel ketikan password tampil (echo nyala)",
+          "stty echo" in sh and "stty -echo" not in sh
+          and "read -r -s" not in sh and "read -s" not in sh)
     src = open(os.path.join(ROOT, "panel.py")).read()
     check("installer gagal pulihkan DB+sinkron, routing terakhir",
           "UDPGW dan " in src and "--keep-bootstrap" in src
