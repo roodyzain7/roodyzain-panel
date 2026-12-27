@@ -277,7 +277,8 @@ def test_state():
     check("online_users kunci proto:user",
           st.online_users() == {"trojan:aku", "vmess:ikhsan",
                                 "xray:ssh01"})
-    # Situs Dikunjungi dari access log yang sama (accepted saja).
+    # Situs Dikunjungi dari access log yang sama (accepted saja,
+    # domain/subdomain saja — IP tujuan tidak dihitung/ditampilkan).
     with open(log, "a") as f:
         f.write("%s.7 from tcp:203.0.113.7:7777 accepted "
                 "tcp:www.google.com:443 email: aku\n"
@@ -287,18 +288,27 @@ def test_state():
                 "udp:8.8.8.8:53 email: ikhsan\n"
                 "%s.10 from tcp:203.0.113.7:1010 rejected "
                 "tcp:jahat.example:443 email: aku\n"
-                % (now, now, now, now))
+                "%s.11 from tcp:203.0.113.8:1111 accepted "
+                "tcp:graph.facebook.com:443 email: ikhsan\n"
+                "%s.12 from tcp:203.0.113.7:1212 accepted "
+                "tcp:[2001:db8::1]:443 email: aku\n"
+                "%s.13 from tcp:203.0.113.7:1313 accepted "
+                "tcp:WWW.Google.COM.:443 email: aku\n"
+                "%s.14 from tcp:203.0.113.8:1414 accepted "
+                "tcp:57.144.186.128:443 email: ikhsan\n"
+                % (now, now, now, now, now, now, now, now))
     situs = st.sites_visited()
-    check("situs total + teratas semua akun",
-          situs["total"] == 9
-          and situs["top"][0] == ("1.1.1.1", 6)
-          and ("www.google.com", 2) in situs["top"]
-          and all(d != "jahat.example" for d, _ in situs["top"]))
+    check("situs domain saja total + teratas semua akun",
+          situs["total"] == 4
+          and situs["top"] == [("www.google.com", 3),
+                               ("graph.facebook.com", 1)]
+          and all(d not in ("1.1.1.1", "8.8.8.8", "57.144.186.128",
+                            "jahat.example")
+                  for d, _ in situs["top"]))
     situs_aku = st.sites_visited("aku")
-    check("situs per akun + koneksi per akun",
-          situs_aku["total"] == 5
-          and dict(situs_aku["per_user"])["aku"] == 5
-          and dict(situs_aku["per_user"])["ikhsan"] == 2)
+    check("situs per akun + koneksi per akun domain saja",
+          situs_aku["total"] == 3
+          and dict(situs_aku["per_user"]) == {"aku": 3, "ikhsan": 1})
     # Mode pesawat: 1 HP ganti IP/sesi DNSTT berurutan = 1 device,
     # bukan 4. Dua identitas aktif tumpang tindih lama = 2 device.
     def ts_ago(sec):
@@ -534,7 +544,9 @@ def test_http(state_dir):
         check("halaman situs dikunjungi total+per akun",
               all(x in situs for x in ("Situs Dikunjungi",
                   "15 situs teratas (semua akun)", "www.google.com",
-                  "Koneksi per akun", "aku")))
+                  "Koneksi per akun", "aku"))
+              and "1.1.1.1" not in situs
+              and "8.8.8.8" not in situs)
         check("halaman situs per akun",
               "15 situs teratas — aku" in req("/situs?user=aku"))
         check("features ada situs dikunjungi",
@@ -2081,10 +2093,10 @@ def test_audit_silang():
     import panel as panel_mod
     src = open(os.path.join(ROOT, "panel.py")).read()
     sh = open(os.path.join(ROOT, "install-panel.sh")).read()
-    check("versi panel 1.3.25 konsisten",
-          panel_mod.VERSION == "1.3.25"
+    check("versi panel 1.3.26 konsisten",
+          panel_mod.VERSION == "1.3.26"
           and open(os.path.join(ROOT, "VERSION")).read().strip()
-          == "1.3.25")
+          == "1.3.26")
 
     # 1. Update script menghidupkan menu -> dihapus lagi+verifikasi.
     root = tempfile.mkdtemp()

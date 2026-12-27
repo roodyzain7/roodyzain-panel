@@ -1834,8 +1834,10 @@ class RzState:
         """Situs/domain yang dikunjungi akun dari access log Xray.
 
         Padanan menu terminal Features [14] `sitestat`: hanya baris
-        'accepted' yang dihitung, tujuan = domain/IP sesudah
-        tcp:/udp: tanpa port, akun dari email:. Untuk HTTPS hanya
+        'accepted' yang dihitung, tujuan = domain/subdomain sesudah
+        tcp:/udp: tanpa port, akun dari email:. Tujuan IP (v4/v6)
+        tidak dihitung/ditampilkan sama sekali — total, teratas, dan
+        koneksi per akun semuanya domain saja. Untuk HTTPS hanya
         domain yang kelihatan, bukan isi halaman/URL lengkap.
         Return {"total", "top": [(domain, jumlah)], "per_user":
         [(user, jumlah)], "users": [user tercatat]}; top/total
@@ -1854,8 +1856,11 @@ class RzState:
                     if not m:
                         continue
                     dest = re.sub(r":\d+$", "", m.group(1)).strip("[]")
+                    dest = dest.strip().lower().rstrip(".")
                     who = m.group(2)
-                    if not dest or not who:
+                    # Domain/subdomain saja: IP tujuan (8.8.8.8,
+                    # 57.144.x.x, IPv6) tidak ditampilkan/dihitung.
+                    if not who or not valid_domain(dest):
                         continue
                     per_user[who] += 1
                     if not user or who == user:

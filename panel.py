@@ -36,7 +36,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from rzstate import RzState, StateError, DOMAIN_RE, PROTOS, valid_domain
 
-VERSION = "1.3.25"
+VERSION = "1.3.26"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("RZ_PANEL_DATA", "/var/lib/roodyzain-panel")
 STATE = RzState()
@@ -3545,7 +3545,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def situs_page(self, user=""):
         """Situs Dikunjungi: padanan Features [14] sitestat terminal —
-        domain/IP tujuan + akun dari access log Xray, total + per akun."""
+        domain/subdomain tujuan saja (IP tidak ditampilkan) + akun
+        dari access log Xray, total + per akun."""
         if user and not re.match(r"^[a-z0-9_-]{1,32}$", user):
             user = ""
         d = STATE.sites_visited(user or None)
@@ -3572,8 +3573,8 @@ class Handler(BaseHTTPRequestHandler):
 <section class="card"><b>%s</b>
 <div class="row"><span>Total koneksi tercatat</span><b>%d</b></div>
 %s
-<p class="mut" style="margin-top:8px">Hanya domain/IP tujuan.
-Isi halaman HTTPS tidak tercatat (terenkripsi).</p></section>
+<p class="mut" style="margin-top:8px">Hanya domain/subdomain tujuan,
+IP tidak ditampilkan. Isi halaman HTTPS tidak tercatat (terenkripsi).</p></section>
 <section class="card"><b>Koneksi per akun</b>%s</section>
 """ % (chips, judul, d["total"], top_rows, user_rows)
         self.send_html(page("Situs Dikunjungi", body, "features"))
