@@ -3,6 +3,7 @@ Description=ROODYZAIN Mode Panel
 After=network.target
 
 [Service]
+KillMode=process
 Type=simple
 WorkingDirectory=/opt/roodyzain-panel
 EnvironmentFile=/etc/roodyzain-panel/panel.env

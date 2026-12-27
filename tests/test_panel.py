@@ -92,18 +92,25 @@ def tulis_bahan_bagus(repo, panel_mod, tags=None):
                    '  // __RZ_CLIENTS__\n]}}' % tag)
     open(os.path.join(repo, "config.json"), "w").write(
         '{"inbounds":[' + ",".join(inb) + "]}")
+    # Penanda WAJIB di kode/heredoc nyata, bukan komentar:
+    # preflight audit menolak penanda komentar (tidak membuktikan
+    # bahan mengenal env/flag itu) + routing default tanpa
+    # penjaga RZ_MODE_PANEL/--keep-bootstrap.
     open(os.path.join(repo, "setup.sh"), "w").write(
         "#!/bin/bash\n"
-        "# default_backend xray_backend\n"
         "cat <<'EOF'\n"
+        "    default_backend xray_backend\n"
         "    location / {\n        return 404;\n    }\n"
         "EOF\n"
-        "# slowdns-1ftunnel -hc-domain slow.contoh -xray-domain "
+        "slowdns-1ftunnel -hc-domain slow.contoh -xray-domain "
         "x1ft-contoh -dnstt-domain dnstt.contoh "
         "-dnstt-forward 127.0.0.1:5353 "
         "-dnstt-forward x ns1ft-contoh 127.0.0.1:2222\n"
-        "# badvpn-udpgw badvpn-$port.service RZ_INSTALL_BADVPN "
-        "RZ_DOMAIN RZ_DOMAIN_DNSTT --background-run\n")
+        "badvpn-udpgw badvpn-$port.service \"$RZ_INSTALL_BADVPN\" "
+        "\"$RZ_DOMAIN\" \"$RZ_DOMAIN_DNSTT\" --background-run\n"
+        "if [ \"${RZ_MODE_PANEL:-}\" = \"1\" ]; then\n"
+        "  python3 apply-panel-routing.py --keep-bootstrap\n"
+        "fi\n")
 
 
 def test_state():
@@ -1094,8 +1101,10 @@ def test_audit_panel():
           < sh.index('mktemp -d "${APP_PARENT}'))
     check("install-panel enable gagal=gagal, password 16 hex, disk 2GB",
           "systemctl enable roodyzain-panel" in sh
-          and "systemctl enable roodyzain-panel >/dev/null \\\n"
+          and "systemctl enable roodyzain-panel >/dev/null 2>&1 \\\n"
               "    || rollback" in sh
+          and '>"$LOG_APT" 2>&1' in sh
+          and "Menyiapkan paket panel" in sh
           and "head -c 8 /dev/urandom" in sh
           and "2097152" in sh and "installer-state.json" in sh)
     src = open(os.path.join(ROOT, "panel.py")).read()
@@ -1468,11 +1477,15 @@ def test_audit_fresh3():
     # NS aktual: salah target/belum ada/loopback absen = catatan.
     logs = []
     sd = {"hc_domain": "slow.id.contoh.web.id", "hc_pubkey": "b" * 64,
-          "hc_loopback": False, "x1ft_domain": "x1ft-id.contoh.web.id",
+          "hc_loopback": False, "hc_ready": False,
+          "x1ft_domain": "x1ft-id.contoh.web.id",
+          "x1ft_ready": True,
           "ns1ft_domain": "ns1ft-id.contoh.web.id",
           "dnstt_domain": "dnstt.id.contoh.web.id",
+          "dnstt_ready": True,
           "surya_domain": "surya.id.contoh.web.id",
-          "surya_pubkey": "c" * 64, "surya_loopback": False}
+          "surya_pubkey": "c" * 64, "surya_loopback": False,
+          "surya_ready": False}
     catatan, belum = panel_mod.cek_ns_aktual(
         "id.contoh.web.id", logs.append, sd=sd,
         ns_record={"slow.id.contoh.web.id": {"lain.contoh.web.id"},
@@ -1893,23 +1906,46 @@ def test_audit_fresh4():
     open(hap, "w").write("backend panel_backend\n")
     old_state, old_data = panel_mod.STATE, panel_mod.DATA_DIR
     old_status = panel_mod.service_status
+    old_live = (panel_mod._port_tcp_listen,
+                panel_mod._https_panel_menjawab,
+                panel_mod.cek_service_unit_ada,
+                panel_mod._sertifikat_kedaluwarsa,
+                panel_mod.menu_terminal_masih_ada)
     old_hap_env = os.environ.get("RZ_HAPROXY_CFG")
     panel_mod.STATE, panel_mod.DATA_DIR = st_legacy, tmp
+    panel_mod._port_tcp_listen = lambda port: True
+    panel_mod._https_panel_menjawab = lambda domain: True
+    panel_mod.cek_service_unit_ada = lambda *a, **k: []
+    panel_mod._sertifikat_kedaluwarsa = lambda: False
+    panel_mod.menu_terminal_masih_ada = lambda root="/": []
     os.environ["RZ_HAPROXY_CFG"] = hap
     try:
         panel_mod.service_status = lambda svc: "inactive"
         legacy_mati = panel_mod.bahan_terinstall()
         panel_mod.service_status = lambda svc: "active"
         legacy_hidup = panel_mod.bahan_terinstall()
+        # GET murni: marker legacy tidak ditulis bahan_terinstall;
+        # pemulihan marker hanya jalur terkunci perbaiki_*.
+        legacy_marker_belum = not os.path.isfile(
+            panel_mod._marker_path())
+        panel_mod.perbaiki_marker_bahan(paksa=True)
+        legacy_marker = json.load(
+            open(panel_mod._marker_path())).get("status")
     finally:
         panel_mod.STATE, panel_mod.DATA_DIR = old_state, old_data
         panel_mod.service_status = old_status
+        (panel_mod._port_tcp_listen,
+         panel_mod._https_panel_menjawab,
+         panel_mod.cek_service_unit_ada,
+         panel_mod._sertifikat_kedaluwarsa,
+         panel_mod.menu_terminal_masih_ada) = old_live
         if old_hap_env is None:
             os.environ.pop("RZ_HAPROXY_CFG", None)
         else:
             os.environ["RZ_HAPROXY_CFG"] = old_hap_env
     check("marker legacy wajib service inti active",
-          legacy_mati is False and legacy_hidup is True)
+          legacy_mati is False and legacy_hidup is True
+          and legacy_marker_belum and legacy_marker == "catatan")
 
     # Marker belum_lengkap basi (182 v1.3.19): bahan sudah lengkap
     # live = badge pulih tanpa install ulang; UDPGW mati = tetap
@@ -1924,9 +1960,17 @@ def test_audit_fresh4():
     old_state, old_data = panel_mod.STATE, panel_mod.DATA_DIR
     old_status = panel_mod.service_status
     old_menu = panel_mod.menu_terminal_masih_ada
+    old_live = (panel_mod._port_tcp_listen,
+                panel_mod._https_panel_menjawab,
+                panel_mod.cek_service_unit_ada,
+                panel_mod._sertifikat_kedaluwarsa)
     old_hap_env = os.environ.get("RZ_HAPROXY_CFG")
     panel_mod.STATE, panel_mod.DATA_DIR = st_heal, tmp2
     panel_mod.menu_terminal_masih_ada = lambda root="/": []
+    panel_mod._port_tcp_listen = lambda port: True
+    panel_mod._https_panel_menjawab = lambda domain: True
+    panel_mod.cek_service_unit_ada = lambda *a, **k: []
+    panel_mod._sertifikat_kedaluwarsa = lambda: False
     os.environ["RZ_HAPROXY_CFG"] = hap2
     try:
         panel_mod.tulis_marker_bahan("belum_lengkap",
@@ -1937,6 +1981,7 @@ def test_audit_fresh4():
         heal_mati = panel_mod.bahan_terinstall()
         panel_mod.service_status = lambda svc: "active"
         heal_hidup = panel_mod.bahan_terinstall()
+        panel_mod.perbaiki_marker_bahan(paksa=True)
         marker = json.load(open(panel_mod._marker_path()))
         import subprocess as _sp2
         calls = []
@@ -1958,6 +2003,10 @@ def test_audit_fresh4():
         panel_mod.STATE, panel_mod.DATA_DIR = old_state, old_data
         panel_mod.service_status = old_status
         panel_mod.menu_terminal_masih_ada = old_menu
+        (panel_mod._port_tcp_listen,
+         panel_mod._https_panel_menjawab,
+         panel_mod.cek_service_unit_ada,
+         panel_mod._sertifikat_kedaluwarsa) = old_live
         if old_hap_env is None:
             os.environ.pop("RZ_HAPROXY_CFG", None)
         else:
@@ -2093,10 +2142,10 @@ def test_audit_silang():
     import panel as panel_mod
     src = open(os.path.join(ROOT, "panel.py")).read()
     sh = open(os.path.join(ROOT, "install-panel.sh")).read()
-    check("versi panel 1.3.26 konsisten",
-          panel_mod.VERSION == "1.3.26"
+    check("versi panel 1.3.27 konsisten",
+          panel_mod.VERSION == "1.3.27"
           and open(os.path.join(ROOT, "VERSION")).read().strip()
-          == "1.3.26")
+          == "1.3.27")
 
     # 1. Update script menghidupkan menu -> dihapus lagi+verifikasi.
     root = tempfile.mkdtemp()
@@ -2201,7 +2250,8 @@ def test_audit_silang():
           and owner_bersih and job_run_tolak
           and "/var/lock/roodyzain-install.lock" in src
           and "/var/lock/roodyzain-install.lock" in sh
-          and '"RZ_BAHAN_LOCK"' in sh
+          and '${RZ_BAHAN_LOCK:-/var/lock/roodyzain-install.lock}' in sh
+          and '"RZ_BAHAN_LOCK", "/var/lock/roodyzain-install.lock"' in src
           and '"flock", "-n", "-E", "99", INSTALL_LOCK' in src)
 
     # 12. Cek NS awal ikut x1ft-/ns1ft-.
@@ -2489,6 +2539,331 @@ def test_dnstt_gate():
           and not seksi_dnstt())
 
 
+
+def test_integrasi_audit():
+    """Regresi integrasi audit instalasi ulang v1.3.27: kontrak
+    routing panel<->setup, marker berjalan, watchdog pending,
+    sinkron locked/expired/fan-out, gerbang *_ready, edit
+    nameserver tanpa front/loopback, NS custom aktual, routing
+    HAProxy/Nginx indentasi bebas + frontend target."""
+    os.environ["RZ_PANEL_MOCK"] = "1"
+    import panel as panel_mod
+
+    # Preflight kontrak routing: default/restart tanpa penjaga
+    # ditolak, komentar penjaga tidak cukup, --keep-bootstrap
+    # diterima.
+    def preflight_variant(ubah):
+        repo = tempfile.mkdtemp()
+        tulis_bahan_bagus(repo, panel_mod)
+        p = os.path.join(repo, "setup.sh")
+        isi = open(p).read()
+        penjaga = ('if [ "${RZ_MODE_PANEL:-}" = "1" ]; then\n'
+                   '  python3 apply-panel-routing.py '
+                   '--keep-bootstrap\nfi\n')
+        assert penjaga in isi
+        open(p, "w").write(isi.replace(penjaga, ubah))
+        return panel_mod.preflight_bahan(repo)
+
+    m_default = preflight_variant(
+        "python3 apply-panel-routing.py\n")
+    m_komentar = preflight_variant(
+        "# RZ_MODE_PANEL=1 penjaga\n"
+        "python3 apply-panel-routing.py\n")
+    m_keep = preflight_variant(
+        "python3 apply-panel-routing.py --keep-bootstrap\n")
+    m_restart = preflight_variant(
+        "systemctl restart roodyzain-panel\n")
+    check("preflight routing default/restart tanpa penjaga ditolak",
+          any("RZ_MODE_PANEL" in x for x in m_default)
+          and any("RZ_MODE_PANEL" in x for x in m_komentar)
+          and any("RZ_MODE_PANEL" in x for x in m_restart)
+          and m_keep == [])
+
+    # Marker berjalan pulih hanya lewat jalur terkunci; marker
+    # gagal + bahan tidak lengkap tetap jujur gagal.
+    tmp = tempfile.mkdtemp(prefix="rz-marker-jalan-")
+    st_m = make_state(tmp)
+    hap = os.path.join(tmp, "haproxy.cfg")
+    open(hap, "w").write("backend panel_backend\n")
+    lama = (panel_mod.STATE, panel_mod.DATA_DIR,
+            panel_mod.service_status, panel_mod._port_tcp_listen,
+            panel_mod._https_panel_menjawab,
+            panel_mod.cek_service_unit_ada,
+            panel_mod._sertifikat_kedaluwarsa,
+            panel_mod.menu_terminal_masih_ada,
+            os.environ.get("RZ_HAPROXY_CFG"))
+    panel_mod.STATE, panel_mod.DATA_DIR = st_m, tmp
+    panel_mod._port_tcp_listen = lambda port: True
+    panel_mod._https_panel_menjawab = lambda domain: True
+    panel_mod.cek_service_unit_ada = lambda *a, **k: []
+    panel_mod._sertifikat_kedaluwarsa = lambda: False
+    panel_mod.menu_terminal_masih_ada = lambda root="/": []
+    os.environ["RZ_HAPROXY_CFG"] = hap
+    try:
+        panel_mod.service_status = lambda svc: "active"
+        panel_mod.tulis_marker_bahan("berjalan", "id.contoh.web.id")
+        jalan_hidup = panel_mod.bahan_terinstall()
+        marker_sebelum = json.load(
+            open(panel_mod._marker_path()))["status"]
+        panel_mod.perbaiki_marker_bahan(paksa=True)
+        marker_sesudah = json.load(
+            open(panel_mod._marker_path()))["status"]
+        panel_mod.service_status = lambda svc: "inactive"
+        panel_mod.tulis_marker_bahan("gagal", "id.contoh.web.id")
+        gagal_mati = panel_mod.bahan_terinstall()
+        panel_mod.perbaiki_marker_bahan(paksa=True)
+        marker_gagal = json.load(
+            open(panel_mod._marker_path()))["status"]
+    finally:
+        (panel_mod.STATE, panel_mod.DATA_DIR,
+         panel_mod.service_status, panel_mod._port_tcp_listen,
+         panel_mod._https_panel_menjawab,
+         panel_mod.cek_service_unit_ada,
+         panel_mod._sertifikat_kedaluwarsa,
+         panel_mod.menu_terminal_masih_ada, hap_env) = lama
+        if hap_env is None:
+            os.environ.pop("RZ_HAPROXY_CFG", None)
+        else:
+            os.environ["RZ_HAPROXY_CFG"] = hap_env
+    check("marker berjalan pulih terkunci, gagal tetap jujur",
+          jalan_hidup is True and marker_sebelum == "berjalan"
+          and marker_sesudah == "catatan"
+          and gagal_mati is False and marker_gagal == "gagal")
+
+    # Watchdog pending menolak mutasi + JOB.
+    old_data, old_dry = panel_mod.DATA_DIR, panel_mod.DRY_RUN
+    panel_mod.DATA_DIR = tempfile.mkdtemp()
+    panel_mod.DRY_RUN = True
+    try:
+        panel_mod.tandai_watchdog_pending("uji")
+        pending = panel_mod.watchdog_masih_pending()
+        try:
+            panel_mod.tolak_saat_instalasi("Buat akun")
+            mutasi_tolak = False
+        except StateError:
+            mutasi_tolak = True
+        try:
+            panel_mod.JOB.start("Uji watchdog", lambda: "x")
+            job_tolak = False
+        except StateError:
+            job_tolak = True
+        os.remove(panel_mod._watchdog_pending_path())
+        try:
+            panel_mod.tolak_saat_instalasi("Buat akun")
+            sesudah_bebas = True
+        except StateError:
+            sesudah_bebas = False
+    finally:
+        panel_mod.DATA_DIR, panel_mod.DRY_RUN = old_data, old_dry
+    check("watchdog pending menolak mutasi + JOB",
+          pending and mutasi_tolak and job_tolak and sesudah_bebas)
+
+    # Sinkron locked/expired dibuang + fan-out hilang incomplete.
+    st = make_state(tempfile.mkdtemp(prefix="rz-sync-lock-"))
+    aktif = st.create_account("vless", "aktif01", 30, 2)
+    kunci = st.create_account("vless", "kunci01", 30, 2)
+    exp = st.create_account("vless", "exp01", 30, 2)
+    st.block_user("kunci01")
+    st._db_set_exp("vless", "exp01", "2020-01-01")
+    rep = st.sync_accounts_to_config()
+    cfg = open(os.path.join(st.dir, "config.json")).read()
+    baris = "\n".join(panel_mod._baris_laporan_sinkron(rep))
+    check("sinkron locked/expired tidak dihidupkan + dibuang",
+          rep["skipped_locked"] == 1 and rep["removed_locked"] == 1
+          and rep["skipped_expired"] == 1
+          and rep["removed_expired"] == 1 and rep["complete"]
+          and kunci["id"] not in cfg and exp["id"] not in cfg
+          and cfg.count(aktif["id"]) == 8
+          and "terkunci" in baris and "expired" in baris)
+    open(os.path.join(st.dir, "config.json"), "w").write(
+        cfg.replace('"tag":"vless-grpc"', '"tag":"vless-grpc-x"'))
+    rep2 = st.sync_accounts_to_config()
+    check("sinkron fan-out inbound hilang = incomplete",
+          not rep2["complete"] and rep2["incomplete"]
+          and any(isinstance(x, dict)
+                  and x.get("inbound") == "vless-grpc"
+                  for x in rep2["incomplete"]))
+
+    # Output *_ready: loopback binary hilang = HC tidak tampil;
+    # ns1ft tidak ditebak dari x1ft.
+    st2 = make_state(tempfile.mkdtemp(prefix="rz-ready-"))
+    acc = st2.create_account("vless", "ready01", 30, 2)
+    sd_ok = st2.slowdns_info()
+    hc_unit = os.path.join(os.environ["RZ_SYSTEMD_DIR"],
+                           "slowdns-hc-loopback.service")
+    open(hc_unit, "w").write(
+        "[Service]\nExecStart=/tidak-ada/binary-hc server.key "
+        "slow.id.contoh.web.id 127.0.0.1:2222\n")
+    sd_rusak = st2.slowdns_info()
+    judul = [t for t, _ in st2.output_sections(acc)]
+    check("output HC digerbang hc_ready",
+          sd_ok["hc_ready"] and not sd_rusak["hc_ready"]
+          and "◇ SlowDNS HC" not in judul)
+    front = os.path.join(os.environ["RZ_SYSTEMD_DIR"],
+                         "slowdns-1ftunnel.service")
+    isi_front = open(front).read().replace(
+        "-dnstt-forward x ns1ft-id.contoh.web.id "
+        "127.0.0.1:2222 ", "")
+    open(front, "w").write(isi_front)
+    ns_state = os.path.join(st2.dir, "slowdns-ns1ft-domain")
+    if os.path.isfile(ns_state):
+        os.remove(ns_state)
+    check("ns1ft aktual tidak ditebak dari x1ft",
+          st2.slowdns_info()["ns1ft_domain_actual"] == "")
+
+    # Edit nameserver tanpa front / HC tanpa loopback ditolak
+    # sebelum mutasi.
+    st3 = make_state(tempfile.mkdtemp(prefix="rz-ns-front-"))
+    os.remove(os.path.join(os.environ["RZ_SYSTEMD_DIR"],
+                           "slowdns-1ftunnel.service"))
+    try:
+        st3.set_nameservers("slow9.id.contoh.web.id", "", "", "")
+        front_tolak = False
+    except StateError:
+        front_tolak = True
+    st4 = make_state(tempfile.mkdtemp(prefix="rz-ns-hc-"))
+    os.remove(os.path.join(os.environ["RZ_SYSTEMD_DIR"],
+                           "slowdns-hc-loopback.service"))
+    try:
+        st4.set_nameservers("slow9.id.contoh.web.id", "", "", "")
+        hc_tolak = False
+    except StateError:
+        hc_tolak = True
+    check("edit nameserver tanpa front/loopback HC ditolak",
+          front_tolak and hc_tolak
+          and st3._read("slowdns-domain") == "slow.id.contoh.web.id"
+          and st4._read("slowdns-domain") == "slow.id.contoh.web.id")
+
+    # NS custom aktual yang dicek, bukan turunan domain.
+    sd_custom = {
+        "hc_domain_actual": "hc.custom.contoh.id",
+        "hc_pubkey": "b" * 64, "hc_loopback": False,
+        "hc_ready": False,
+        "x1ft_domain_actual": "x1.custom.contoh.id",
+        "x1ft_ready": True,
+        "ns1ft_domain_actual": "ns1.custom.contoh.id",
+        "dnstt_domain_actual": "dn.custom.contoh.id",
+        "dnstt_ready": True,
+        "surya_domain_actual": "su.custom.contoh.id",
+        "surya_pubkey": "c" * 64, "surya_loopback": False,
+        "surya_ready": False}
+    logs = []
+    catatan, belum = panel_mod.cek_ns_aktual(
+        "id.contoh.web.id", logs.append, sd=sd_custom,
+        ns_record={"hc.custom.contoh.id": set(),
+                   "x1.custom.contoh.id": {"id.contoh.web.id"},
+                   "ns1.custom.contoh.id": {"id.contoh.web.id"},
+                   "dn.custom.contoh.id": {"id.contoh.web.id"}})
+    old_state = panel_mod.STATE
+    panel_mod.STATE = st4
+    try:
+        catatan_awal = panel_mod.cek_siap_install(
+            "id.contoh.web.id", logs.append,
+            ip_publik="203.0.113.10",
+            record=({"203.0.113.10"}, False),
+            bebas_disk=5_000_000_000, sd=sd_custom,
+            ns_record={"hc.custom.contoh.id": set(),
+                       "x1.custom.contoh.id": {"id.contoh.web.id"},
+                       "ns1.custom.contoh.id": {"id.contoh.web.id"},
+                       "dn.custom.contoh.id": {"id.contoh.web.id"}})
+    finally:
+        panel_mod.STATE = old_state
+    check("cek NS nameserver custom aktual",
+          not belum
+          and any("hc.custom.contoh.id" in c for c in catatan)
+          and any("hc.custom.contoh.id" in c
+                  for c in catatan_awal)
+          and not any("slow.id.contoh.web.id" in c
+                      for c in catatan + catatan_awal))
+
+    # Routing mock: frontend target, indentasi bebas, komentar
+    # tidak dihitung, proxy_pass benar, idempoten, typo argumen.
+    rdir = tempfile.mkdtemp(prefix="rz-routing-")
+    fakebin = os.path.join(rdir, "bin")
+    os.makedirs(fakebin)
+    for nama in ("systemctl", "nginx", "haproxy"):
+        p = os.path.join(fakebin, nama)
+        open(p, "w").write("#!/bin/sh\nexit 0\n")
+        os.chmod(p, 0o755)
+    hap = os.path.join(rdir, "haproxy.cfg")
+    ng = os.path.join(rdir, "xray.conf")
+    envf = os.path.join(rdir, "panel.env")
+    open(hap, "w").write(
+        "# default_backend komentar\n"
+        "frontend lain\n    bind *:8080\n"
+        "    default_backend backend_lain\n"
+        "frontend rz_frontend\n    bind *:443\n"
+        "        default_backend nginx_backend\n"
+        "backend backend_lain\n    server a 127.0.0.1:1\n"
+        "backend nginx_backend\n    server b 127.0.0.1:18080\n"
+        "# acl is_panel path_beg /panel\n"
+        "backend panel_backend\n    server lama 127.0.0.1:9999\n")
+    open(ng, "w").write(
+        "server {\n  listen 18080;\n"
+        "  # location /panel/ { proxy_pass "
+        "http://127.0.0.1:9999; }\n"
+        "        location /panel/ {\n"
+        "            proxy_pass http://127.0.0.1:9999;\n"
+        "        }\n"
+        "  location / {\n      return 404;\n  }\n}\n"
+        "server {\n\tlisten 1010;\n"
+        "\tlocation / { return 404; }\n}\n")
+    open(envf, "w").write("RZ_PANEL_BIND=0.0.0.0\n"
+                          "RZ_PANEL_PORT=3000\n")
+    renv = dict(os.environ,
+                PATH=fakebin + ":" + os.environ["PATH"],
+                RZ_HAPROXY_CFG=hap, RZ_NGINX_CFG=ng,
+                RZ_PANEL_ENV=envf)
+    renv.pop("RZ_PANEL_PORT", None)
+    routing_py = os.path.join(ROOT, "apply-panel-routing.py")
+    r1 = subprocess.run([sys.executable, routing_py,
+                         "--keep-bootstrap"],
+                        env=renv, capture_output=True, text=True)
+    hap1, ng1 = open(hap).read(), open(ng).read()
+    r2 = subprocess.run([sys.executable, routing_py,
+                         "--keep-bootstrap"],
+                        env=renv, capture_output=True, text=True)
+    r3 = subprocess.run([sys.executable, routing_py,
+                         "--keep-bootstap"],
+                        env=renv, capture_output=True, text=True)
+    check("routing frontend target + indentasi + idempoten",
+          r1.returncode == 0 and r2.returncode == 0
+          and open(hap).read() == hap1 and open(ng).read() == ng1
+          and hap1.index("frontend rz_frontend")
+          < hap1.index("\n        acl is_panel")
+          and "server rz_panel 127.0.0.1:3000" in hap1
+          and ng1.count("proxy_pass http://127.0.0.1:3000;") == 2
+          and "RZ_PANEL_BIND=0.0.0.0" in open(envf).read()
+          and r3.returncode == 2)
+
+    # KillMode unit + kontrak env panel<->setup.
+    unit = open(os.path.join(ROOT, "roodyzain-panel.service")).read()
+    sh = open(os.path.join(ROOT, "install-panel.sh")).read()
+    src = open(os.path.join(ROOT, "panel.py")).read()
+    setup_terminal = os.path.join(
+        os.path.dirname(ROOT), "roodyzain-vpn", "setup.sh")
+    kontrak_setup = True
+    if os.path.isfile(setup_terminal):
+        isi_setup = open(setup_terminal).read()
+        kontrak_setup = (
+            'RZ_MODE_PANEL:-}" = "1"' in isi_setup
+            and "RZ_PANEL_ROUTING_AKHIR" in isi_setup
+            and "apply-panel-routing.py --keep-bootstrap"
+            in isi_setup
+            and "systemctl restart roodyzain-panel"
+            not in isi_setup)
+    check("KillMode=process + kontrak RZ_MODE_PANEL",
+          "KillMode=process" in unit
+          and "KillMode=process" in sh
+          and panel_mod.isi_unit_panel(
+              "[Service]\nKillMode=control-group\n"
+              "ExecStart=/opt/roodyzain-panel/panel.py\n",
+              "/tmp/app", "/tmp/etc").count("KillMode=process")
+          == 1
+          and 'kunci == "RZ_PANEL_ROUTING_AKHIR"' in src
+          and kontrak_setup)
+
+
 if __name__ == "__main__":
     state_dir = test_state()
     test_http(state_dir)
@@ -2500,5 +2875,6 @@ if __name__ == "__main__":
     test_audit_fresh3()
     test_audit_fresh4()
     test_audit_silang()
+    test_integrasi_audit()
     print("\n%d gagal" % len(FAILS))
     sys.exit(1 if FAILS else 0)

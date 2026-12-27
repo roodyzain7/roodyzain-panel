@@ -9,7 +9,11 @@
 # Password panel: SELALU ditanyakan saat install, walau panel lama
 # sudah ada. Tulis sendiri = mengganti; kosong = password lama
 # dipertahankan (fresh: dibuatkan zain+16hex). Argumen pertama juga
-# mengganti, untuk install otomatis.
+# mengganti, untuk install otomatis. Ketikan password tidak
+# di-echo dan tidak dicetak ulang di banner/log; password buatan
+# otomatis ditampilkan SEKALI di banner akhir (catat saat itu).
+# Downgrade versi ditolak; hanya jalan bila RZ_PANEL_ALLOW_DOWNGRADE=1
+# eksplisit, dan backup panel lama disimpan persisten.
 # Mode bootstrap: panel membuka 0.0.0.0:3000 supaya bisa diakses
 # http://IP:3000/panel/ sebelum bahan terinstall. Sesudah Start
 # Installation berhasil, routing HAProxy /panel/ dipasang dan bind
@@ -40,21 +44,79 @@ OLD_DIR=""
 ENV_CANDIDATE=""
 ENV_BACKUP=""
 UNIT_BACKUP=""
+BACKUP_DIR=""
 ADA_APP_LAMA=0
 ADA_ENV_LAMA=0
 ADA_UNIT_LAMA=0
+VERSI_LAMA=""
+VERSI_BARU=""
+# State swap untuk trap: sesudah SWAP_DIMULAI=1 dan sebelum
+# SELESAI=1, sinyal/kegagalan apa pun wajib rollback best-effort.
+# Backup (OLD_DIR + BACKUP_DIR) TIDAK dihapus trap sebelum sukses
+# terverifikasi atau rollback selesai.
+SWAP_DIMULAI=0
+APP_LAMA_DIPINDAH=0
+APP_BARU_TERPASANG=0
+SELESAI=0
+ROLLBACK_JALAN=0
+ROLLBACK_SELESAI=0
+BACKUP_PERSISTEN=0
+STTY_LAMA=""
 
 ARG_PASSWORD="${1:-}"
 gagal() { echo "[GAGAL] $*" >&2; exit 1; }
 info()  { echo "[INFO] $*"; }
-cleanup() {
-    [ -n "$STAGE" ] && rm -rf "$STAGE"
-    [ -n "$ENV_CANDIDATE" ] && rm -f "$ENV_CANDIDATE"
-    [ -n "$ENV_BACKUP" ] && rm -f "$ENV_BACKUP"
-    [ -n "$UNIT_BACKUP" ] && rm -f "$UNIT_BACKUP"
+pulihkan_echo() {
+    if [ -n "$STTY_LAMA" ]; then
+        stty "$STTY_LAMA" 2>/dev/null || stty echo 2>/dev/null || true
+        STTY_LAMA=""
+    fi
     return 0
 }
-trap cleanup EXIT
+cleanup() {
+    pulihkan_echo
+    # Staging hanya dibersihkan bila isinya bukan panel lama hasil
+    # tukar atomik (APP_LAMA_DIPINDAH=1 + OLD_DIR belum ada =
+    # panel lama masih di $STAGE, jangan dihapus).
+    if [ -n "$STAGE" ] && { [ "$APP_LAMA_DIPINDAH" = "0" ] \
+        || [ -n "$OLD_DIR" ] || [ "$SELESAI" = "1" ] \
+        || [ "$ROLLBACK_SELESAI" = "1" ]; }; then
+        rm -rf "$STAGE" 2>/dev/null || true
+    fi
+    [ -n "$ENV_CANDIDATE" ] && rm -f "$ENV_CANDIDATE" 2>/dev/null
+    return 0
+}
+# EXIT: keluar tak terduga sesudah swap (set -e, gagal(), sinyal
+# yang lolos) = rollback dulu, baru cleanup. Backup tidak disentuh
+# di sini; rollback()/sukses yang memutuskan nasib backup.
+trap_exit() {
+    local rc=$?
+    trap - EXIT INT TERM
+    pulihkan_echo
+    if [ "$SWAP_DIMULAI" = "1" ] && [ "$SELESAI" = "0" ] \
+        && [ "$ROLLBACK_SELESAI" = "0" ] \
+        && declare -F rollback >/dev/null 2>&1; then
+        rollback "Installer berhenti di tengah pemasangan (rc=${rc})" 1
+    fi
+    cleanup
+    exit "$rc"
+}
+trap_sinyal() {
+    local nama="$1" rc="$2"
+    trap - INT TERM
+    pulihkan_echo
+    echo "" >&2
+    if [ "$SWAP_DIMULAI" = "1" ] && [ "$SELESAI" = "0" ] \
+        && declare -F rollback >/dev/null 2>&1; then
+        rollback "Terinterupsi ${nama} sesudah panel ditukar" "$rc"
+    fi
+    echo "[GAGAL] Terinterupsi ${nama} sebelum panel ditukar; panel lama tidak disentuh." >&2
+    cleanup
+    exit "$rc"
+}
+trap trap_exit EXIT
+trap 'trap_sinyal SIGINT 130' INT
+trap 'trap_sinyal SIGTERM 143' TERM
 
 # Baca env per baris: nilai terakhir menang, kutip/spasi dibersihkan
 # (sama perilaku systemd EnvironmentFile).
@@ -76,6 +138,192 @@ env_get() {
     printf '%s' "$val"
 }
 
+# Normalisasi path: symlink komponen yang ada diresolusi
+# (readlink -m), .. / . dilipat, slash ganda/akhir dibuang.
+# Tanpa ini RZ_PANEL_DATA=/opt/roodyzain-panel/data atau symlink
+# ke dalam APP_DIR lolos cek teks lalu state ikut terhapus saat
+# folder lama dibuang sesudah healthz ok.
+normalisasi_path() {
+    local p="$1"
+    case "$p" in
+        /*) ;;
+        *) printf '%s' "$p"; return 0 ;;
+    esac
+    if command -v readlink >/dev/null 2>&1; then
+        readlink -m "$p" 2>/dev/null || printf '%s' "${p%/}"
+    else
+        printf '%s' "${p%/}"
+    fi
+}
+
+# Path wajib absolut, cukup dalam, dan bukan folder sistem/home:
+# swap direktori di path seperti /etc, /usr, /home/<user> akan
+# memindahkan/menghapus isi sistem atau rumah user.
+cek_path_aman() {
+    local nama="$1" p="$2" jenis="${3:-dir}" dalam
+    case "$p" in
+        /*) ;;
+        *) gagal "$nama harus path absolut: $p. Belum ada yang diubah." ;;
+    esac
+    case "$p" in
+        *[[:space:]]*)
+            gagal "$nama mengandung spasi ($p), unit systemd/watchdog tidak aman. Belum ada yang diubah." ;;
+    esac
+    dalam="$(printf '%s' "$p" | awk -F/ '{print NF-1}')"
+    if [ "$dalam" -lt 2 ]; then
+        gagal "$nama menunjuk folder sistem/terlalu dangkal ($p), ditolak. Pakai folder khusus mis. /opt/roodyzain-panel. Belum ada yang diubah."
+    fi
+    case "$p" in
+        /opt|/etc|/usr|/var|/root|/home|/tmp|/bin|/sbin|/lib|/lib64|\
+        /boot|/dev|/proc|/sys|/run|/srv|/mnt|/media|\
+        /etc/systemd|/etc/systemd/system|/var/lib|/var/lock|\
+        /var/log|/usr/local|/usr/lib|/usr/share)
+            gagal "$nama menunjuk folder sistem ($p), ditolak. Belum ada yang diubah." ;;
+        /home/*)
+            # /home/<user> persis = rumah user; subfolder di
+            # dalamnya masih boleh (dalam>=3).
+            if [ "$dalam" -lt 3 ]; then
+                gagal "$nama menunjuk folder home user ($p), ditolak. Belum ada yang diubah."
+            fi
+            ;;
+    esac
+    if [ -n "${HOME:-}" ] && [ "$p" = "$(normalisasi_path "$HOME")" ]; then
+        gagal "$nama menunjuk folder home ($p), ditolak. Belum ada yang diubah."
+    fi
+    case "$p" in
+        /proc/*|/sys/*|/dev/*|/boot/*)
+            gagal "$nama di dalam folder sistem khusus ($p), ditolak. Belum ada yang diubah." ;;
+    esac
+    case "$jenis" in
+        app)
+            case "$p" in
+                /etc/*|/usr/*|/bin/*|/sbin/*|/lib/*|/lib64/*|/run/*)
+                    gagal "$nama di dalam folder sistem ($p), ditolak. Belum ada yang diubah." ;;
+            esac
+            ;;
+        env|data)
+            case "$p" in
+                /usr/*|/bin/*|/sbin/*|/lib/*|/lib64/*|/run/*|\
+                /etc/systemd/*)
+                    gagal "$nama di dalam folder sistem ($p), ditolak. Belum ada yang diubah." ;;
+            esac
+            ;;
+        unit)
+            case "$p" in
+                /usr/*|/bin/*|/sbin/*|/lib/*|/lib64/*|/run/*)
+                    gagal "$nama di dalam folder sistem ($p), ditolak. Belum ada yang diubah." ;;
+            esac
+            ;;
+    esac
+}
+
+# Tumpang-tindih: sama persis atau satu di dalam yang lain.
+tumpang_tindih() {
+    [ "$1" = "$2" ] && return 0
+    case "$1" in "$2"/*) return 0 ;; esac
+    case "$2" in "$1"/*) return 0 ;; esac
+    return 1
+}
+cek_tidak_tumpang() {
+    if tumpang_tindih "$2" "$3"; then
+        gagal "Path tumpang-tindih: $1 ($2) vs $4 ($3). Data/env/unit di dalam folder panel akan ikut terhapus saat reinstall. Pisahkan foldernya, lalu ulangi. Belum ada yang diubah."
+    fi
+}
+
+# Validasi semua path efektif SEBELUM mutasi apa pun (lock/apt/
+# staging): app, env, data, unit, dan file lock tidak boleh
+# saling menelan. ENV_FILE di dalam ENV_DIR memang disengaja,
+# pasangan itu tidak dicek.
+validasi_semua_path() {
+    APP_DIR="$(normalisasi_path "$APP_DIR")"
+    ENV_DIR="$(normalisasi_path "$ENV_DIR")"
+    DATA_EFEKTIF="$(normalisasi_path "$DATA_EFEKTIF")"
+    UNIT_FILE="$(normalisasi_path "$UNIT_FILE")"
+    ENV_FILE="${ENV_DIR}/panel.env"
+    cek_path_aman "APP_DIR" "$APP_DIR" app
+    cek_path_aman "ENV_DIR" "$ENV_DIR" env
+    cek_path_aman "RZ_PANEL_DATA" "$DATA_EFEKTIF" data
+    cek_path_aman "UNIT_FILE" "$UNIT_FILE" unit
+    case "$UNIT_FILE" in
+        *.service) ;;
+        *) gagal "UNIT_FILE harus berakhiran .service: $UNIT_FILE. Belum ada yang diubah." ;;
+    esac
+    cek_tidak_tumpang "APP_DIR" "$APP_DIR" "$ENV_DIR" "ENV_DIR"
+    cek_tidak_tumpang "APP_DIR" "$APP_DIR" "$DATA_EFEKTIF" "RZ_PANEL_DATA"
+    cek_tidak_tumpang "APP_DIR" "$APP_DIR" "$UNIT_FILE" "UNIT_FILE"
+    cek_tidak_tumpang "APP_DIR" "$APP_DIR" "$ENV_FILE" "panel.env"
+    cek_tidak_tumpang "ENV_DIR" "$ENV_DIR" "$DATA_EFEKTIF" "RZ_PANEL_DATA"
+    cek_tidak_tumpang "ENV_DIR" "$ENV_DIR" "$UNIT_FILE" "UNIT_FILE"
+    cek_tidak_tumpang "RZ_PANEL_DATA" "$DATA_EFEKTIF" "$UNIT_FILE" "UNIT_FILE"
+    cek_tidak_tumpang "RZ_PANEL_DATA" "$DATA_EFEKTIF" "$ENV_FILE" "panel.env"
+    # Lock di dalam folder yang ditukar/dihapus = lock hilang di
+    # tengah jalan, installer kedua bisa masuk bersamaan.
+    local lock
+    for lock in "${RZ_PANEL_INSTALL_LOCK:-/var/lock/roodyzain-panel-install-panel.lock}" \
+                "${RZ_INSTALL_LOCK:-/var/lock/roodyzain-panel-install.lock}" \
+                "${RZ_BAHAN_LOCK:-/var/lock/roodyzain-install.lock}" \
+                "${RZ_PANEL_MAINT_LOCK:-/var/lock/roodyzain-panel-maint.lock}"; do
+        lock="$(normalisasi_path "$lock")"
+        cek_tidak_tumpang "file lock" "$lock" "$APP_DIR" "APP_DIR"
+        cek_tidak_tumpang "file lock" "$lock" "$DATA_EFEKTIF" "RZ_PANEL_DATA"
+        if [ "$lock" = "$ENV_FILE" ] || [ "$lock" = "$UNIT_FILE" ]; then
+            gagal "Path file lock sama dengan env/unit panel ($lock), ditolak. Belum ada yang diubah."
+        fi
+    done
+}
+
+# Versi x.y.z numerik; bandingkan tanpa sort -V (tidak selalu ada).
+versi_valid() {
+    case "$1" in
+        [0-9]*.[0-9]*.[0-9]*) ;;
+        *) return 1 ;;
+    esac
+    case "$1" in *[!0-9.]*) return 1 ;; esac
+    [ "$(printf '%s' "$1" | awk -F. '{print NF}')" = "3" ]
+}
+# versi_lebih_kecil A B: benar bila A < B.
+versi_lebih_kecil() {
+    local a1 a2 a3 b1 b2 b3
+    IFS=. read -r a1 a2 a3 <<EOF
+$1
+EOF
+    IFS=. read -r b1 b2 b3 <<EOF
+$2
+EOF
+    [ "$((10#$a1))" -ne "$((10#$b1))" ] && [ "$((10#$a1))" -lt "$((10#$b1))" ] && return 0
+    [ "$((10#$a1))" -ne "$((10#$b1))" ] && return 1
+    [ "$((10#$a2))" -ne "$((10#$b2))" ] && [ "$((10#$a2))" -lt "$((10#$b2))" ] && return 0
+    [ "$((10#$a2))" -ne "$((10#$b2))" ] && return 1
+    [ "$((10#$a3))" -lt "$((10#$b3))" ]
+}
+# Versi panel lama dari APP_DIR (VERSION, cadangan panel.py).
+baca_versi_lama() {
+    VERSI_LAMA=""
+    if [ -f "${APP_DIR}/VERSION" ]; then
+        VERSI_LAMA="$(tr -d ' \n\r' < "${APP_DIR}/VERSION" 2>/dev/null || true)"
+    fi
+    if ! versi_valid "$VERSI_LAMA" && [ -f "${APP_DIR}/panel.py" ]; then
+        VERSI_LAMA="$(sed -n 's/^VERSION = "\([^"]*\)".*/\1/p' \
+            "${APP_DIR}/panel.py" 2>/dev/null | head -1)"
+    fi
+    versi_valid "$VERSI_LAMA" || VERSI_LAMA=""
+}
+cek_downgrade() {
+    # $1 = versi baru kandidat. Tolak diam-diam turun versi:
+    # state/env format baru bisa rusak dibaca panel lama.
+    baca_versi_lama
+    [ -n "$VERSI_LAMA" ] || return 0
+    versi_valid "$1" || return 0
+    if versi_lebih_kecil "$1" "$VERSI_LAMA"; then
+        if [ "${RZ_PANEL_ALLOW_DOWNGRADE:-}" = "1" ]; then
+            BACKUP_PERSISTEN=1
+            echo "[PERINGATAN] DOWNGRADE panel v${VERSI_LAMA} -> v$1 diizinkan eksplisit (RZ_PANEL_ALLOW_DOWNGRADE=1). Backup panel lama disimpan persisten sesudah selesai." >&2
+        else
+            gagal "Downgrade panel ditolak: terpasang v${VERSI_LAMA}, kandidat v$1 lebih lama. Bila memang sengaja, jalankan ulang dengan RZ_PANEL_ALLOW_DOWNGRADE=1. Belum ada panel yang diubah."
+        fi
+    fi
+}
+
 [ "$(id -u)" -eq 0 ] || gagal "Jalankan sebagai root."
 if [ ! -d /run/systemd/system ] || ! command -v systemctl >/dev/null 2>&1; then
     gagal "systemd tidak jalan di VPS ini (container tanpa systemd?). ROODYZAIN butuh VPS KVM dengan systemd."
@@ -92,6 +340,23 @@ case "${ID:-}-${VERSION_ID:-}" in
     ubuntu-20.04|ubuntu-22.04|debian-12) info "OS ${ID} ${VERSION_ID} didukung." ;;
     *) gagal "OS ${ID:-?} ${VERSION_ID:-?} belum didukung. Pakai Ubuntu 20.04/22.04 atau Debian 12." ;;
 esac
+
+# Path efektif (data dari panel.env lama) divalidasi + dicek
+# tumpang-tindih SEBELUM lock/apt/staging/mutasi apa pun.
+DATA_EFEKTIF="$(env_get RZ_PANEL_DATA "$ENV_FILE")"
+DATA_EFEKTIF="${DATA_EFEKTIF:-$DATA_DIR}"
+validasi_semua_path
+# Downgrade dicek sedini mungkin bila file lokal lengkap yang akan
+# dipakai (jalur unduh: versi baru baru diketahui sesudah staging,
+# dicek lagi di sana sebelum swap).
+_lokal_lengkap=1
+for _f in panel.py rzstate.py apply-panel-routing.py install-panel.sh roodyzain-panel.service VERSION; do
+    [ -f "${SCRIPT_DIR}/${_f}" ] || _lokal_lengkap=0
+done
+if { [ "${RZ_PANEL_LOCAL:-}" = "1" ] || [ "$SCRIPT_DIR" != "/tmp" ]; } \
+    && [ "$_lokal_lengkap" = "1" ]; then
+    cek_downgrade "$(tr -d ' \n\r' < "${SCRIPT_DIR}/VERSION")"
+fi
 
 # Anti dobel: dua install-panel bersamaan saling menimpa staging/
 # swap/env/password (sukses palsu, panel hilang). Lock dipegang
@@ -170,36 +435,10 @@ case "$BIND" in
     *) HEALTH_HOST="$BIND" ;;
 esac
 
-# Path efektif wajib absolut + bukan folder sistem: path relatif
-# membuat installer dan service menunjuk folder berbeda; APP_DIR
-# folder sistem membuat swap direktori memindahkan isi sistem.
-cek_path_aman() {
-    local nama="$1" p="$2"
-    case "$p" in
-        /*) ;;
-        *) gagal "$nama harus path absolut: $p. Belum ada yang diubah." ;;
-    esac
-    case "$p" in
-        *[[:space:]]*)
-            gagal "$nama mengandung spasi ($p), unit systemd/watchdog tidak aman. Belum ada yang diubah." ;;
-    esac
-    case "$p" in
-        /|/opt|/etc|/usr|/var|/root|/home|/tmp|/bin|/sbin|/lib|/lib64)
-            gagal "$nama menunjuk folder sistem ($p), ditolak. Belum ada yang diubah." ;;
-        */../*|*/..|*/./*|*/.)
-            gagal "$nama mengandung komponen .. atau . ($p), ditolak. Belum ada yang diubah." ;;
-    esac
-}
-APP_DIR="${APP_DIR%/}"; ENV_DIR="${ENV_DIR%/}"
-DATA_EFEKTIF="${DATA_EFEKTIF%/}"; UNIT_FILE="${UNIT_FILE%/}"
-cek_path_aman "APP_DIR" "$APP_DIR"
-cek_path_aman "ENV_DIR" "$ENV_DIR"
-cek_path_aman "RZ_PANEL_DATA" "$DATA_EFEKTIF"
-cek_path_aman "UNIT_FILE" "$UNIT_FILE"
-case "$UNIT_FILE" in
-    *.service) ;;
-    *) gagal "UNIT_FILE harus berakhiran .service: $UNIT_FILE. Belum ada yang diubah." ;;
-esac
+# Path efektif divalidasi ulang (nilai bind/port/data baru saja
+# dibaca ulang dari panel.env): absolut, bukan folder sistem,
+# dan app/env/data/unit/lock tidak tumpang-tindih.
+validasi_semua_path
 # Port panel bentrok port bahan = Start Installation nyangkut.
 # Daftar port TCP bahan sama persis PORT_BAHAN_TOLAK panel.py:
 # 53,80,109,143,222,443,444,1010,1013,2082,2086,2095,2222,2223,
@@ -233,22 +472,133 @@ if [ -f "$STATE_FILE" ] && grep -q '"running"[[:space:]]*:[[:space:]]*true' "$ST
     info "State instalasi lama basi (pid mati), dilanjutkan."
 fi
 
+# Sidik env/unit saat mulai: panel yang sedang jalan bisa menulis
+# ulang panel.env (mis. bind ditutup routing) selama installer
+# menunggu password/unduhan. Bila berubah, kandidat env basi
+# tidak boleh menimpa (bootstrap terbuka lagi diam-diam) —
+# dicek ulang tepat sebelum swap, abort tanpa menyentuh live.
+sidik_file() {
+    if [ -f "$1" ]; then
+        sha256sum "$1" 2>/dev/null | awk '{print $1}' \
+            || cksum "$1" 2>/dev/null | awk '{print $1"-"$2}'
+    else
+        echo "tidak-ada"
+    fi
+}
+SNAP_ENV="$(sidik_file "$ENV_FILE")"
+SNAP_UNIT="$(sidik_file "$UNIT_FILE")"
+baca_versi_lama
+SNAP_VERSI_LAMA="$VERSI_LAMA"
+
 healthz_body() {
     curl -fsS --max-time 3 "http://${HEALTH_HOST}:${PORT}/panel/healthz" 2>/dev/null || true
 }
-
-# Cek port SEBELUM mutasi: healthz panel kita menjawab = port memang
-# milik panel; service panel aktif = milik kita walau healthz macet;
-# selain itu port harus bisa di-bind.
-cek_port() {
-    local body
-    body="$(healthz_body)"
-    case "$body" in
-        ok|ok\ *) info "Panel lama menjawab healthz di port ${PORT} (${body})."; return 0 ;;
+# Identitas healthz panel.py hanya "ok vX.Y.Z" persis (tidak ada
+# nonce). "ok" polos / "ok apa pun" dari aplikasi lain BUKAN
+# identitas panel dan tidak diterima sebagai pemilik port.
+healthz_panel_valid() {
+    case "$1" in
+        "ok v"[0-9]*.[0-9]*.[0-9]*) ;;
+        *) return 1 ;;
     esac
-    if systemctl is-active --quiet roodyzain-panel 2>/dev/null; then
-        info "Service panel aktif di port ${PORT}, akan direstart."
+    versi_valid "${1#ok v}"
+}
+# MainPID service menurut systemctl. Kosong = systemctl tidak
+# memberi data (mock tes); angka = data nyata wajib diverifikasi.
+main_pid_panel() {
+    systemctl show -p MainPID --value roodyzain-panel 2>/dev/null \
+        | tr -d ' \n'
+}
+# Proses $1 benar panel kita? cmdline menunjuk APP_DIR/panel.py,
+# atau panel.py relatif dengan cwd = APP_DIR.
+proses_panel_kita() {
+    local pid="$1" cmd cwd
+    case "$pid" in ''|*[!0-9]*|0) return 1 ;; esac
+    [ -r "/proc/${pid}/cmdline" ] || return 1
+    cmd="$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null)"
+    case "$cmd" in
+        *"${APP_DIR}/panel.py"*) return 0 ;;
+    esac
+    cwd="$(readlink "/proc/${pid}/cwd" 2>/dev/null || true)"
+    case "$cmd" in
+        *" panel.py"*|*" ./panel.py"*)
+            [ "$cwd" = "$APP_DIR" ] && return 0 ;;
+    esac
+    return 1
+}
+# PID pendengar TCP port panel menurut ss (kosong bila ss tidak
+# ada / tidak ada pendengar / pid tidak ditampilkan).
+pid_pendengar_port() {
+    command -v ss >/dev/null 2>&1 || return 0
+    ss -tlnpH "sport = :${PORT}" 2>/dev/null \
+        | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2
+}
+ada_pendengar_port() {
+    command -v ss >/dev/null 2>&1 || return 1
+    [ -n "$(ss -tlnH "sport = :${PORT}" 2>/dev/null)" ]
+}
+unit_milik_panel() {
+    [ -f "$UNIT_FILE" ] || return 1
+    grep -q "panel\.py" "$UNIT_FILE" 2>/dev/null
+}
+
+# Cek port SEBELUM mutasi: port harus benar-benar bebas, atau
+# dimiliki panel lama yang sah (healthz identitas persis +
+# pemilik socket/MainPID terverifikasi bila data nyata ada).
+# HTTP 200 sembarang / "ok" polos tidak cukup.
+cek_port() {
+    local body pid_ss pid_main
+    body="$(healthz_body)"
+    pid_ss="$(pid_pendengar_port)"
+    if [ -n "$pid_ss" ]; then
+        if proses_panel_kita "$pid_ss"; then
+            info "Port ${PORT} milik panel lama (pid ${pid_ss})."
+            return 0
+        fi
+        gagal "Port ${PORT} sudah dipakai aplikasi lain (pid ${pid_ss}, bukan panel ROODYZAIN). Matikan aplikasi itu dulu (cek: ss -tlnp | grep ${PORT}), lalu ulangi. Belum ada yang diubah."
+    fi
+    if healthz_panel_valid "$body"; then
+        baca_versi_lama
+        if [ -n "$VERSI_LAMA" ] && [ "$body" != "ok v${VERSI_LAMA}" ]; then
+            pid_main="$(main_pid_panel)"
+            if [ -n "$pid_main" ] && proses_panel_kita "$pid_main"; then
+                info "Panel lama menjawab healthz di port ${PORT} (${body}, proses terverifikasi)."
+                return 0
+            fi
+            gagal "Port ${PORT} menjawab '${body}' tapi panel terpasang v${VERSI_LAMA} — itu bukan panel lama yang sah (aplikasi lain meniru healthz?). Periksa: ss -tlnp | grep ${PORT}. Belum ada yang diubah."
+        fi
+        if ada_pendengar_port; then
+            # Ada pendengar nyata tapi ss tidak menampilkan pid-nya
+            # (izin/capability): healthz persis saja tidak cukup,
+            # wajib proses MainPID terverifikasi panel kita.
+            pid_main="$(main_pid_panel)"
+            if [ -n "$pid_main" ] && proses_panel_kita "$pid_main"; then
+                info "Panel lama menjawab healthz di port ${PORT} (${body}, proses terverifikasi)."
+                return 0
+            fi
+            gagal "Port ${PORT} ada pendengarnya dan menjawab '${body}', tapi pemiliknya tidak terverifikasi sebagai panel ROODYZAIN. Periksa: ss -tlnp | grep ${PORT}. Belum ada yang diubah."
+        fi
+        # Tanpa pendengar terlihat ss tapi healthz menjawab: di
+        # VPS nyata itu hanya mungkin lewat proxy/NAT; terima
+        # hanya identitas persis di atas, verifikasi proses
+        # sesudah restart tetap wajib (verifikasi_panel_baru).
+        info "Panel lama menjawab healthz di port ${PORT} (${body})."
         return 0
+    fi
+    if systemctl is-active --quiet roodyzain-panel 2>/dev/null; then
+        pid_main="$(main_pid_panel)"
+        if [ -n "$pid_main" ] && [ "$pid_main" != "0" ] \
+            && ! proses_panel_kita "$pid_main"; then
+            gagal "Service roodyzain-panel aktif tapi prosesnya (pid ${pid_main}) bukan panel di ${APP_DIR}. Periksa unit/prosesnya dulu. Belum ada yang diubah."
+        fi
+        if unit_milik_panel || [ -n "$pid_main" ]; then
+            info "Service panel aktif di port ${PORT}, akan direstart."
+            return 0
+        fi
+        gagal "Service roodyzain-panel aktif tapi unit ${UNIT_FILE} bukan unit panel. Periksa dulu. Belum ada yang diubah."
+    fi
+    if ada_pendengar_port; then
+        gagal "Port ${PORT} sudah dipakai aplikasi lain di VPS ini. Matikan aplikasi itu dulu (cek: ss -tlnp | grep ${PORT}), lalu ulangi. Belum ada yang diubah."
     fi
     if command -v python3 >/dev/null 2>&1; then
         _bind_rc=0
@@ -258,6 +608,7 @@ s = socket.socket()
 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 try:
     s.bind((os.environ["RZ_BIND"], int(os.environ["RZ_PORT"])))
+    s.listen(1)
 except OSError as e:
     sys.exit(2 if e.errno == errno.EADDRNOTAVAIL else 1)
 s.close()' 2>/dev/null || _bind_rc=$?
@@ -281,13 +632,26 @@ if ! command -v python3 >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1 \
     || ! command -v flock >/dev/null 2>&1 \
     || ! python3 -c 'import yaml' >/dev/null 2>&1 \
     || [ ! -f /etc/ssl/certs/ca-certificates.crt ]; then
-    info "Memasang python3 + curl + ca-certificates + python3-yaml..."
-    timeout 600 apt-get -o DPkg::Lock::Timeout=300 update -qq \
-        || timeout 600 apt-get -o DPkg::Lock::Timeout=300 update -qq \
-        || gagal "apt-get update gagal. Periksa jaringan/mirror, lalu ulangi."
-    timeout 600 apt-get -o DPkg::Lock::Timeout=300 install -y -qq \
+    # Output apt/dpkg disembunyikan (dulu memenuhi layar HP);
+    # log hanya ditampilkan ekornya bila gagal.
+    info "Menyiapkan paket panel, tunggu sebentar..."
+    LOG_APT="$(mktemp /tmp/.rz-panel-apt.XXXXXX)"
+    if ! { timeout 600 apt-get -o DPkg::Lock::Timeout=300 update -qq \
+        || timeout 600 apt-get -o DPkg::Lock::Timeout=300 update -qq; } \
+        >"$LOG_APT" 2>&1; then
+        tail -n 30 "$LOG_APT" >&2
+        rm -f "$LOG_APT"
+        gagal "apt-get update gagal. Periksa jaringan/mirror, lalu ulangi."
+    fi
+    if ! timeout 600 apt-get -o DPkg::Lock::Timeout=300 install -y -qq \
         python3 curl ca-certificates util-linux python3-yaml \
-        || gagal "apt-get install python3/curl gagal. Periksa jaringan/mirror, lalu ulangi."
+        >"$LOG_APT" 2>&1; then
+        tail -n 30 "$LOG_APT" >&2
+        rm -f "$LOG_APT"
+        gagal "apt-get install python3/curl gagal. Periksa jaringan/mirror, lalu ulangi."
+    fi
+    rm -f "$LOG_APT"
+    info "Paket panel siap."
 fi
 command -v python3 >/dev/null 2>&1 || gagal "python3 tidak tersedia."
 command -v curl >/dev/null 2>&1 || gagal "curl tidak tersedia."
@@ -299,6 +663,7 @@ cek_port
 
 # Password panel: selalu ditanyakan, walau panel lama sudah ada.
 PASSWORD_BARU="$ARG_PASSWORD"
+PASSWORD_DIGENERATE=0
 case "$PASSWORD_BARU" in
     *$'\n'*|*$'\r'*|*$'\t'*)
         gagal "Password panel tidak boleh mengandung newline/tab." ;;
@@ -307,7 +672,10 @@ esac
 # terakhir, sama systemd) formatnya pbkdf2 valid KETAT: iterasi
 # 1000-2000000, salt hex >=32, hash hex tepat 64. Hash kosong/
 # rusak/iterasi raksasa dipertahankan = healthz ok tapi login
-# mustahil atau menggantung (terkunci).
+# mustahil atau menggantung (terkunci). Hex uppercase diterima
+# di sini tapi dinormalisasi lowercase saat env ditulis:
+# check_password panel.py membandingkan hex lowercase persis,
+# hash uppercase yang dipertahankan apa adanya = login mustahil.
 HASH_LAMA="$(env_get RZ_PANEL_PASSWORD_HASH "$ENV_FILE")"
 ADA_LAMA=0
 if RZ_HASH="$HASH_LAMA" python3 -c '
@@ -323,16 +691,37 @@ fi
 if [ -z "$PASSWORD_BARU" ] && [ -t 0 ]; then
     echo ""
     if [ "$ADA_LAMA" = "1" ]; then
-        if ! read -r -p "Password panel (tulis sendiri untuk mengganti, kosong = pakai yang lama): " PASSWORD_BARU; then
-            PASSWORD_BARU=""
-            info "Input tertutup (EOF): password panel lama dipertahankan."
-        fi
+        PROMPT_PW="Password panel (tulis sendiri untuk mengganti, kosong = pakai yang lama): "
     else
-        if ! read -r -p "Password panel (tulis sendiri, kosong = dibuatkan otomatis): " PASSWORD_BARU; then
-            PASSWORD_BARU=""
-            info "Input tertutup (EOF): password panel dibuatkan otomatis dan ditampilkan di banner akhir."
+        PROMPT_PW="Password panel (tulis sendiri, kosong = dibuatkan otomatis): "
+    fi
+    # Echo dimatikan selama mengetik (password tidak tampil di
+    # layar/riwayat terminal); stty dipulihkan sesudahnya dan di
+    # trap sinyal/EXIT. Timeout 180 detik: prompt yang ditinggal
+    # tidak memegang lock installer selamanya.
+    STTY_LAMA="$(stty -g 2>/dev/null || true)"
+    if [ -n "$STTY_LAMA" ]; then
+        stty -echo 2>/dev/null || STTY_LAMA=""
+    fi
+    printf '%s' "$PROMPT_PW" >&2
+    _read_rc=0
+    IFS= read -r -t 180 PASSWORD_BARU || _read_rc=$?
+    pulihkan_echo
+    echo "" >&2
+    if [ "$_read_rc" -gt 128 ]; then
+        PASSWORD_BARU=""
+        gagal "Prompt password timeout 180 detik, installer dibatalkan agar lock tidak nyangkut. Panel lama tidak disentuh; jalankan lagi bila siap."
+    elif [ "$_read_rc" -ne 0 ]; then
+        PASSWORD_BARU=""
+        if [ "$ADA_LAMA" = "1" ]; then
+            info "Input tertutup (EOF): password panel lama dipertahankan."
+        else
+            info "Input tertutup (EOF): password panel dibuatkan otomatis dan ditampilkan sekali di banner akhir."
         fi
     fi
+    case "$PASSWORD_BARU" in
+        *$'\t'*) gagal "Password panel tidak boleh mengandung tab." ;;
+    esac
 fi
 HASH_BARU=""
 if [ -z "$PASSWORD_BARU" ] && [ "$ADA_LAMA" = "1" ]; then
@@ -341,6 +730,7 @@ else
     if [ -z "$PASSWORD_BARU" ]; then
         # 16 hex (64 bit) — dulu 6 hex terlalu pendek ditebak.
         PASSWORD_BARU="zain$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+        PASSWORD_DIGENERATE=1
         [ "${#PASSWORD_BARU}" -eq 20 ] \
             || gagal "Gagal membuat password otomatis. Ulangi install."
     fi
@@ -358,14 +748,21 @@ fi
 # bind/port/data/hash yang dipertahankan baris PERTAMA padahal yang
 # efektif baris terakhir — banner/healthz memakai nilai lain dari
 # yang benar-benar dipakai panel (bootstrap terbuka diam-diam,
-# password lama berubah, healthz gagal rollback). Baris asing
-# dipertahankan; RZ_PANEL_DRY_RUN/MOCK/PASSWORD polos dibuang
-# (dry-run tertinggal = Start Installation sukses palsu), begitu
-# juga override tes healthz/skip-HTTPS dan path lock custom
-# (healthz palsu menutup bootstrap, lock beda path membuat
-# install-panel vs panel tidak saling menolak). Path env/unit
-# efektif ditulis kanonik supaya watchdog/update panel tidak
-# menunjuk file default yang salah saat path dioverride.
+# password lama berubah, healthz gagal rollback).
+# Baris asing DIBUANG, bukan dipertahankan: panel.env dimuat
+# systemd sebagai EnvironmentFile proses root, baris seperti
+# PYTHONPATH/LD_PRELOAD/PATH yang tertinggal/tertulis pihak lain
+# = kode asing jalan sebagai root tiap panel restart. Hanya
+# kunci RZ_* yang benar-benar dibaca panel/rzstate yang boleh
+# lewat (allowlist), sekali, nilai terakhir, format kanonik.
+# RZ_PANEL_DRY_RUN/MOCK/PASSWORD polos + override tes healthz/
+# skip-HTTPS + path lock custom ikut dibuang (dry-run tertinggal
+# = Start Installation sukses palsu; healthz palsu menutup
+# bootstrap; lock beda path membuat install-panel vs panel tidak
+# saling menolak). Path env/unit efektif ditulis kanonik supaya
+# watchdog/update panel tidak menunjuk file default yang salah
+# saat path dioverride. Hash lama dinormalisasi lowercase
+# (check_password panel.py membandingkan hex lowercase persis).
 ENV_CANDIDATE="$(mktemp /tmp/.panel.env.candidate.XXXXXX)"
 chmod 600 "$ENV_CANDIDATE"
 RZ_ENV_LAMA="$ENV_FILE" RZ_ENV_BARU="$ENV_CANDIDATE" \
@@ -373,7 +770,7 @@ RZ_HASH="$HASH_BARU" RZ_HASH_LAMA="$HASH_LAMA" \
 RZ_BIND="$BIND" RZ_PORT="$PORT" \
 RZ_DATA="$DATA_EFEKTIF" RZ_ENV_FILE="$ENV_FILE" \
 RZ_UNIT_FILE="$UNIT_FILE" python3 - <<'PYEOF'
-import os, secrets
+import os, re, secrets, sys
 lama, baru = os.environ["RZ_ENV_LAMA"], os.environ["RZ_ENV_BARU"]
 lines = []
 if os.path.isfile(lama):
@@ -381,26 +778,47 @@ if os.path.isfile(lama):
 KANONIK = {"RZ_PANEL_BIND", "RZ_PANEL_PORT", "RZ_PANEL_DATA",
            "RZ_PANEL_PASSWORD_HASH", "RZ_PANEL_SECRET",
            "RZ_PANEL_ENV", "RZ_PANEL_UNIT_FILE"}
-BUANG = {"RZ_PANEL_DRY_RUN", "RZ_PANEL_MOCK", "RZ_PANEL_PASSWORD",
-         "RZ_PANEL_HEALTHZ_URL", "RZ_PANEL_HTTPS_HEALTHZ_URL",
-         "RZ_PANEL_SKIP_HTTPS_CHECK",
-         "RZ_PANEL_REQUIRE_HTTPS_CHECK",
-         "RZ_PANEL_MAINT_LOCK", "RZ_PANEL_INSTALL_LOCK",
-         "RZ_INSTALL_LOCK", "RZ_BAHAN_LOCK"}
-out, secret_lama = [], ""
+# Kunci path yang benar-benar dibaca panel.py/rzstate.py.
+BOLEH = {"RZ_ACCESS_LOG", "RZ_BACKUP_DIR", "RZ_HAPROXY_CFG",
+         "RZ_HYSTERIA_CONFIG", "RZ_LIMITIP_BIN", "RZ_NGINX_CFG",
+         "RZ_SLOWDNS_1FT_PUBKEY_FILE", "RZ_SLOWDNS_HC_PUBKEY_FILE",
+         "RZ_SLOWDNS_SURYA_PUBKEY_FILE", "RZ_SYSTEMD_DIR",
+         "RZ_TG_CONF", "RZ_WHO_OUTPUT", "RZ_XRAY_DIR",
+         "RZ_XRAY_DOMAIN_FILE", "RZ_XRAY_SERVER_IP_FILE"}
+out, secret_lama, dibuang, nilai_boleh = [], "", [], {}
 for ln in lines:
-    key = ln.split("=", 1)[0].strip() if "=" in ln else ""
+    if "=" not in ln or ln.lstrip().startswith("#"):
+        if ln.strip() and not ln.lstrip().startswith("#"):
+            dibuang.append(ln.strip().split("=")[0][:40])
+        continue
+    key, val = ln.split("=", 1)
+    key, val = key.strip(), val.strip().strip("\"'")
     if key == "RZ_PANEL_SECRET":
-        v = ln.split("=", 1)[1].strip().strip("\"'")
-        if v:
-            secret_lama = v  # terakhir menang
+        if val:
+            secret_lama = val  # terakhir menang
         continue
-    if key in KANONIK or key in BUANG:
+    if key in KANONIK:
         continue
-    out.append(ln)
+    if key in BOLEH and re.fullmatch(r"[A-Za-z0-9_./:@%+=,-]*", val):
+        nilai_boleh[key] = val  # terakhir menang, satu baris
+        continue
+    dibuang.append(key[:40])
+for key in sorted(nilai_boleh):
+    out.append("%s=%s" % (key, nilai_boleh[key]))
+if dibuang:
+    print("[INFO] Baris panel.env asing dibuang (bukan kunci panel "
+          "yang dikenal): %s" % ", ".join(sorted(set(dibuang))),
+          file=sys.stderr)
 hash_final = os.environ["RZ_HASH"] or os.environ["RZ_HASH_LAMA"]
+m = re.fullmatch(r"pbkdf2\$([0-9]+)\$([0-9a-fA-F]+)\$([0-9a-fA-F]{64})",
+                 hash_final)
+if m:  # normalisasi hex ke lowercase agar login mungkin
+    hash_final = "pbkdf2$%s$%s$%s" % (m.group(1), m.group(2).lower(),
+                                      m.group(3).lower())
 out.append("RZ_PANEL_PASSWORD_HASH=" + hash_final)
-out.append("RZ_PANEL_SECRET=" + (secret_lama or secrets.token_hex(32)))
+if not re.fullmatch(r"[A-Za-z0-9_\-]{16,}", secret_lama):
+    secret_lama = secrets.token_hex(32)  # secret rusak: buat baru
+out.append("RZ_PANEL_SECRET=" + secret_lama)
 out.append("RZ_PANEL_BIND=" + os.environ["RZ_BIND"])
 out.append("RZ_PANEL_PORT=" + os.environ["RZ_PORT"])
 out.append("RZ_PANEL_DATA=" + os.environ["RZ_DATA"])
@@ -471,18 +889,26 @@ PYEOF
 fi
 # Unit mengikuti APP_DIR/ENV_DIR efektif (unit bawaan menunjuk path
 # default; override tanpa penyesuaian = service menunjuk folder
-# yang tidak ada, healthz gagal).
-if [ "$APP_DIR" != "/opt/roodyzain-panel" ] || [ "$ENV_DIR" != "/etc/roodyzain-panel" ]; then
-    RZ_APP_DIR="$APP_DIR" RZ_ENV_DIR="$ENV_DIR" \
-    RZ_UNIT="${STAGE}/roodyzain-panel.service" python3 - <<'PYEOF'
-import os
+# yang tidak ada, healthz gagal) + KillMode=process SELALU
+# dipastikan (sama isi_unit_panel panel.py): restart panel hanya
+# membunuh proses utama, bukan setup bahan/watchdog anak panel.
+RZ_APP_DIR="$APP_DIR" RZ_ENV_DIR="$ENV_DIR" \
+RZ_UNIT="${STAGE}/roodyzain-panel.service" python3 - <<'PYEOF'
+import os, re
 path = os.environ["RZ_UNIT"]
 teks = open(path, encoding="utf-8").read()
 teks = teks.replace("/opt/roodyzain-panel", os.environ["RZ_APP_DIR"])
 teks = teks.replace("/etc/roodyzain-panel", os.environ["RZ_ENV_DIR"])
+if re.search(r"(?m)^KillMode=", teks):
+    teks = re.sub(r"(?m)^KillMode=.*$", "KillMode=process",
+                  teks, count=1)
+elif "[Service]" in teks:
+    teks = teks.replace("[Service]\n",
+                        "[Service]\nKillMode=process\n", 1)
+else:
+    raise SystemExit("unit panel tanpa [Service]")
 open(path, "w", encoding="utf-8").write(teks)
 PYEOF
-fi
 python3 -m py_compile "${STAGE}/panel.py" "${STAGE}/rzstate.py" \
     "${STAGE}/apply-panel-routing.py" \
     || gagal "File panel baru tidak valid. Panel lama tidak disentuh."
@@ -493,78 +919,278 @@ VERSI_PANEL="$(sed -n 's/^VERSION = "\([^"]*\)".*/\1/p' "${STAGE}/panel.py" | he
 [ -n "$VERSI_BARU" ] && [ "$VERSI_BARU" = "$VERSI_PANEL" ] \
     || gagal "Versi panel baru tidak konsisten (VERSION=${VERSI_BARU} panel.py=${VERSI_PANEL}). Panel lama tidak disentuh."
 
-# Cadangan untuk rollback.
+versi_valid "$VERSI_BARU" \
+    || gagal "Versi panel baru tidak valid: ${VERSI_BARU}. Panel lama tidak disentuh."
+# Downgrade otoritatif sesudah staging (jalur unduh baru tahu
+# versi di sini), tetap sebelum swap/mutasi live apa pun.
+cek_downgrade "$VERSI_BARU"
+if [ -d "$APP_DIR" ] && [ -z "$VERSI_LAMA" ]; then
+    echo "[PERINGATAN] Versi panel lama di ${APP_DIR} tidak terbaca; downgrade tidak bisa dipastikan. Dilanjutkan sebagai reinstall pemulihan." >&2
+fi
+
+# Cek ulang tepat sebelum swap: env/unit tidak berubah selama
+# installer jalan, instalasi bahan/JOB tidak mulai di tengah,
+# port masih bebas/milik panel lama.
+if [ "$(sidik_file "$ENV_FILE")" != "$SNAP_ENV" ] \
+    || [ "$(sidik_file "$UNIT_FILE")" != "$SNAP_UNIT" ]; then
+    gagal "panel.env/unit berubah selama installer berjalan (panel lama menulis ulang?). Dibatalkan sebelum swap agar tidak menimpa perubahan itu; jalankan lagi. Panel lama tidak disentuh."
+fi
+for _lock in "${RZ_INSTALL_LOCK:-/var/lock/roodyzain-panel-install.lock}" \
+             "${RZ_BAHAN_LOCK:-/var/lock/roodyzain-install.lock}" \
+             "${RZ_PANEL_MAINT_LOCK:-/var/lock/roodyzain-panel-maint.lock}"; do
+    if [ -e "$_lock" ] && command -v flock >/dev/null 2>&1 \
+        && ! flock -n "$_lock" true; then
+        gagal "Instalasi bahan/JOB pemeliharaan mulai berjalan di tengah installer — dibatalkan sebelum swap. Tunggu selesai, lalu ulangi."
+    fi
+done
+if [ -f "$STATE_FILE" ] && grep -q '"running"[[:space:]]*:[[:space:]]*true' "$STATE_FILE"; then
+    PID_INSTALL="$(grep -o '"pid"[[:space:]]*:[[:space:]]*[0-9]*' "$STATE_FILE" | grep -o '[0-9]*$' || true)"
+    if [ -z "${PID_INSTALL:-}" ] || kill -0 "$PID_INSTALL" 2>/dev/null; then
+        gagal "Instalasi bahan mulai berjalan di tengah installer — dibatalkan sebelum swap. Tunggu selesai, lalu ulangi."
+    fi
+fi
+cek_port
+
+# Cadangan untuk rollback: PERSISTEN di filesystem APP_DIR
+# (bukan /tmp yang bisa dibersihkan reboot/tmpwatch), tidak
+# dihapus trap; hanya dibuang sesudah healthz versi baru lolos
+# atau rollback selesai. Marker di dalamnya menjelaskan cara
+# pulih manual bila proses mati paksa (SIGKILL/listrik).
 [ -d "$APP_DIR" ] && ADA_APP_LAMA=1
 [ -f "$ENV_FILE" ] && ADA_ENV_LAMA=1
 [ -f "$UNIT_FILE" ] && ADA_UNIT_LAMA=1
+BACKUP_DIR="$(mktemp -d "${APP_PARENT}/.roodyzain-panel-backup.XXXXXX")"
+chmod 700 "$BACKUP_DIR"
 if [ "$ADA_ENV_LAMA" = "1" ]; then
-    ENV_BACKUP="$(mktemp /tmp/.panel.env.backup.XXXXXX)"
-    cp "$ENV_FILE" "$ENV_BACKUP"; chmod 600 "$ENV_BACKUP"
+    ENV_BACKUP="${BACKUP_DIR}/panel.env.lama"
+    cp "$ENV_FILE" "$ENV_BACKUP" || gagal "Gagal mencadangkan panel.env lama. Panel lama tidak disentuh."
+    chmod 600 "$ENV_BACKUP"
 fi
 if [ "$ADA_UNIT_LAMA" = "1" ]; then
-    UNIT_BACKUP="$(mktemp /tmp/.roodyzain-panel.service.backup.XXXXXX)"
-    cp "$UNIT_FILE" "$UNIT_BACKUP"
+    UNIT_BACKUP="${BACKUP_DIR}/roodyzain-panel.service.lama"
+    cp "$UNIT_FILE" "$UNIT_BACKUP" || gagal "Gagal mencadangkan unit lama. Panel lama tidak disentuh."
 fi
+OLD_DIR="${APP_DIR}.old.$$.$(head -c 4 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+{
+    echo "Backup installer panel ROODYZAIN $(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)"
+    echo "versi lama: ${VERSI_LAMA:-tidak ada} -> versi baru: ${VERSI_BARU}"
+    echo "APP_DIR=${APP_DIR}"
+    echo "folder panel lama sesudah swap: ${OLD_DIR} (atau staging .roodyzain-panel-stage.* di ${APP_PARENT})"
+    echo "ENV_FILE=${ENV_FILE} cadangan: ${ENV_BACKUP:-tidak ada}"
+    echo "UNIT_FILE=${UNIT_FILE} cadangan: ${UNIT_BACKUP:-tidak ada}"
+    echo "Pulih manual: systemctl stop roodyzain-panel; pindahkan folder panel lama ke APP_DIR; salin cadangan env/unit ke tempatnya; systemctl daemon-reload; systemctl restart roodyzain-panel"
+} > "${BACKUP_DIR}/PULIH-MANUAL.txt" 2>/dev/null || true
+PID_LAMA="$(main_pid_panel)"
 
+# Rollback best-effort di state parsial apa pun: tiap langkah
+# dicoba walau langkah lain gagal (symlink enable menggantung,
+# env/unit yatim, file hilang), kegagalan dicatat dan dilaporkan
+# jujur di akhir. Sinyal kedua diabaikan supaya rollback tuntas.
 rollback() {
-    local alasan="$1"
+    local alasan="$1" kode="${2:-1}" gagal_langkah="" body="" i
+    local gagal_dir="${APP_DIR}.gagal.$$.$(head -c 4 /dev/urandom 2>/dev/null | od -An -tx1 2>/dev/null | tr -d ' \n')"
+    [ "$ROLLBACK_JALAN" = "1" ] && exit "$kode"
+    ROLLBACK_JALAN=1
+    trap '' INT TERM
+    set +e
     echo "[GAGAL] ${alasan} — rollback ke panel lama..." >&2
-    systemctl stop roodyzain-panel >/dev/null 2>&1 || true
-    rm -rf "${APP_DIR}.gagal.$$"
-    if [ -d "$APP_DIR" ]; then mv "$APP_DIR" "${APP_DIR}.gagal.$$"; fi
-    if [ "$ADA_APP_LAMA" = "1" ] && [ -n "$OLD_DIR" ] && [ -d "$OLD_DIR" ]; then
-        mv "$OLD_DIR" "$APP_DIR"
-    fi
-    rm -rf "${APP_DIR}.gagal.$$"
-    if [ "$ADA_ENV_LAMA" = "1" ] && [ -n "$ENV_BACKUP" ]; then
-        mkdir -p "$ENV_DIR"
-        cp "$ENV_BACKUP" "${ENV_FILE}.tmp.$$"; chmod 600 "${ENV_FILE}.tmp.$$"
-        mv "${ENV_FILE}.tmp.$$" "$ENV_FILE"
-    elif [ "$ADA_ENV_LAMA" = "0" ]; then
-        rm -f "$ENV_FILE"
-    fi
-    if [ "$ADA_UNIT_LAMA" = "1" ] && [ -n "$UNIT_BACKUP" ]; then
-        cp "$UNIT_BACKUP" "${UNIT_FILE}.tmp.$$"
-        mv "${UNIT_FILE}.tmp.$$" "$UNIT_FILE"
-    elif [ "$ADA_UNIT_LAMA" = "0" ]; then
-        rm -f "$UNIT_FILE"
-    fi
-    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl stop roodyzain-panel >/dev/null 2>&1
+    # --- app ---
     if [ "$ADA_APP_LAMA" = "1" ]; then
-        systemctl enable roodyzain-panel >/dev/null 2>&1 || true
-        systemctl restart roodyzain-panel >/dev/null 2>&1 || true
-        local i body=""
+        if [ -n "$OLD_DIR" ] && [ -d "$OLD_DIR" ]; then
+            if [ -e "$APP_DIR" ]; then
+                mv "$APP_DIR" "$gagal_dir" 2>/dev/null \
+                    || gagal_langkah="${gagal_langkah} pindah-panel-baru"
+            fi
+            if [ ! -e "$APP_DIR" ]; then
+                mv "$OLD_DIR" "$APP_DIR" 2>/dev/null \
+                    || gagal_langkah="${gagal_langkah} pulih-folder-lama"
+            fi
+        elif [ -n "$STAGE" ] && [ -d "$STAGE" ] \
+            && [ "$APP_LAMA_DIPINDAH" = "1" ]; then
+            # Tukar atomik sudah jalan, panel lama masih di staging.
+            if [ -e "$APP_DIR" ]; then
+                mv "$APP_DIR" "$gagal_dir" 2>/dev/null \
+                    || gagal_langkah="${gagal_langkah} pindah-panel-baru"
+            fi
+            if [ ! -e "$APP_DIR" ]; then
+                mv "$STAGE" "$APP_DIR" 2>/dev/null \
+                    || gagal_langkah="${gagal_langkah} pulih-folder-lama"
+                [ -d "$APP_DIR" ] && STAGE=""
+            fi
+        elif [ "$APP_BARU_TERPASANG" = "1" ]; then
+            gagal_langkah="${gagal_langkah} folder-lama-hilang"
+        fi
+        # APP_BARU belum terpasang + folder lama utuh di APP_DIR:
+        # tidak ada yang perlu dipulihkan untuk app.
+    else
+        if [ "$APP_BARU_TERPASANG" = "1" ] && [ -e "$APP_DIR" ]; then
+            mv "$APP_DIR" "$gagal_dir" 2>/dev/null \
+                || gagal_langkah="${gagal_langkah} buang-panel-baru"
+        fi
+    fi
+    if [ -e "$gagal_dir" ]; then
+        rm -rf "$gagal_dir" 2>/dev/null \
+            || gagal_langkah="${gagal_langkah} hapus-panel-gagal(${gagal_dir})"
+    fi
+    # --- env ---
+    if [ "$ADA_ENV_LAMA" = "1" ]; then
+        if [ -n "$ENV_BACKUP" ] && [ -f "$ENV_BACKUP" ]; then
+            mkdir -p "$ENV_DIR" 2>/dev/null
+            if cp "$ENV_BACKUP" "${ENV_FILE}.tmp.$$" 2>/dev/null; then
+                chmod 600 "${ENV_FILE}.tmp.$$" 2>/dev/null
+                mv "${ENV_FILE}.tmp.$$" "$ENV_FILE" 2>/dev/null \
+                    || gagal_langkah="${gagal_langkah} pulih-env"
+            else
+                gagal_langkah="${gagal_langkah} pulih-env"
+            fi
+            rm -f "${ENV_FILE}.tmp.$$" 2>/dev/null
+        else
+            gagal_langkah="${gagal_langkah} cadangan-env-hilang(env-saat-ini-dipertahankan)"
+        fi
+    else
+        rm -f "$ENV_FILE" 2>/dev/null \
+            || gagal_langkah="${gagal_langkah} hapus-env-yatim"
+    fi
+    # --- unit + symlink enable ---
+    if [ "$ADA_UNIT_LAMA" = "1" ]; then
+        if [ -n "$UNIT_BACKUP" ] && [ -f "$UNIT_BACKUP" ]; then
+            mkdir -p "$(dirname "$UNIT_FILE")" 2>/dev/null
+            if cp "$UNIT_BACKUP" "${UNIT_FILE}.tmp.$$" 2>/dev/null; then
+                mv "${UNIT_FILE}.tmp.$$" "$UNIT_FILE" 2>/dev/null \
+                    || gagal_langkah="${gagal_langkah} pulih-unit"
+            else
+                gagal_langkah="${gagal_langkah} pulih-unit"
+            fi
+            rm -f "${UNIT_FILE}.tmp.$$" 2>/dev/null
+        else
+            gagal_langkah="${gagal_langkah} cadangan-unit-hilang(unit-saat-ini-dipertahankan)"
+        fi
+    else
+        systemctl disable roodyzain-panel >/dev/null 2>&1
+        rm -f "$UNIT_FILE" 2>/dev/null \
+            || gagal_langkah="${gagal_langkah} hapus-unit-yatim"
+        # Symlink enable menggantung ke unit yang baru dihapus.
+        local wants="$(dirname "$UNIT_FILE")/multi-user.target.wants/$(basename "$UNIT_FILE")"
+        if [ -L "$wants" ]; then
+            case "$(readlink "$wants" 2>/dev/null)" in
+                "$UNIT_FILE"|"$(basename "$UNIT_FILE")"|*roodyzain-panel.service)
+                    rm -f "$wants" 2>/dev/null \
+                        || gagal_langkah="${gagal_langkah} hapus-symlink-enable" ;;
+            esac
+        fi
+    fi
+    systemctl daemon-reload >/dev/null 2>&1 \
+        || gagal_langkah="${gagal_langkah} daemon-reload"
+    # --- nyalakan lagi panel lama ---
+    if [ "$ADA_APP_LAMA" = "1" ]; then
+        systemctl enable roodyzain-panel >/dev/null 2>&1
+        systemctl restart roodyzain-panel >/dev/null 2>&1 \
+            || gagal_langkah="${gagal_langkah} restart-panel-lama"
+        body=""
         for i in $(seq 1 10); do
             body="$(healthz_body)"
-            case "$body" in ok|ok\ *) break ;; esac
+            if [ -n "$VERSI_LAMA" ]; then
+                [ "$body" = "ok v${VERSI_LAMA}" ] && break
+            else
+                healthz_panel_valid "$body" && break
+            fi
             sleep 2
         done
-        case "$body" in
-            ok|ok\ *) echo "[INFO] Rollback berhasil, panel lama jalan lagi (${body})." >&2 ;;
-            *) echo "[GAGAL] Rollback terpasang tapi panel lama belum menjawab healthz. Cek: journalctl -u roodyzain-panel -n 50" >&2 ;;
-        esac
+        if { [ -n "$VERSI_LAMA" ] && [ "$body" = "ok v${VERSI_LAMA}" ]; } \
+            || { [ -z "$VERSI_LAMA" ] && healthz_panel_valid "$body"; }; then
+            echo "[INFO] Rollback berhasil, panel lama jalan lagi (${body})." >&2
+        else
+            gagal_langkah="${gagal_langkah} healthz-panel-lama"
+            echo "[GAGAL] Rollback terpasang tapi panel lama belum menjawab healthz identitas. Cek: journalctl -u roodyzain-panel -n 50" >&2
+        fi
     else
-        echo "[INFO] Instalasi baru dibatalkan bersih (belum ada panel lama)." >&2
+        echo "[INFO] Instalasi baru dibatalkan (belum ada panel lama)." >&2
     fi
-    exit 1
+    ROLLBACK_SELESAI=1
+    if [ -n "$gagal_langkah" ]; then
+        cleanup
+        echo "[GAGAL] Rollback SEBAGIAN gagal, langkah bermasalah:${gagal_langkah}. Backup TIDAK dihapus: ${BACKUP_DIR} (lihat PULIH-MANUAL.txt di dalamnya)${OLD_DIR:+ dan folder lama ${OLD_DIR}}." >&2
+    else
+        # Rollback tuntas: backup + staging boleh dibuang.
+        [ -n "$BACKUP_DIR" ] && rm -rf "$BACKUP_DIR" 2>/dev/null
+        BACKUP_DIR=""; ENV_BACKUP=""; UNIT_BACKUP=""
+        cleanup
+    fi
+    exit "$kode"
 }
 
-# Tukar atomik: app lama -> .old, staging -> app. Folder tujuan
-# env/data/unit disiapkan SEBELUM swap; sesudah swap setiap
-# langkah gagal = rollback (dulu set -e keluar diam-diam dengan
-# panel baru + env/unit lama dan backup ikut terhapus trap).
+# Verifikasi panel baru: healthz identitas persis versi baru DAN,
+# bila systemctl memberi MainPID nyata, proses itu benar panel di
+# APP_DIR (baru, bukan proses lama) dan pemilik socket portnya.
+# Healthz "ok vX" dari aplikasi peniru di port yang sama tidak
+# lagi cukup untuk menyatakan sukses + menghapus panel lama.
+verifikasi_panel_baru() {
+    local body pid_main pid_ss
+    body="$(healthz_body)"
+    [ "$body" = "ok v${VERSI_BARU}" ] || return 1
+    pid_main="$(main_pid_panel)"
+    case "$pid_main" in
+        ''|*[!0-9]*)
+            # systemctl tanpa data (mock tes): hanya terima bila
+            # tidak ada pendengar nyata tak dikenal di port —
+            # healthz dari pendengar asing tidak membuktikan
+            # panel baru yang menjawab.
+            if ada_pendengar_port && [ -z "$(pid_pendengar_port)" ]; then
+                return 1
+            fi
+            return 0 ;;
+        0) return 1 ;;            # service tidak jalan: healthz palsu
+    esac
+    proses_panel_kita "$pid_main" || return 1
+    if [ -n "$PID_LAMA" ] && [ "$PID_LAMA" != "0" ] \
+        && [ "$pid_main" = "$PID_LAMA" ]; then
+        return 1  # proses lama belum terganti
+    fi
+    pid_ss="$(pid_pendengar_port)"
+    if [ -n "$pid_ss" ] && [ "$pid_ss" != "$pid_main" ]; then
+        return 1  # socket port milik proses lain
+    fi
+    return 0
+}
+
+# Tukar app: renameat2(RENAME_EXCHANGE) bila tersedia = staging
+# <-> app lama bertukar atomik, tidak ada jendela folder kosong/
+# campuran; panel lama lalu dipindah dari staging ke OLD_DIR.
+# Tanpa syscall itu: mv lama->OLD, mv staging->app (lock +
+# rollback trap menutup jendelanya sejauh mungkin).
+# Folder tujuan env/data/unit disiapkan SEBELUM swap; sesudah
+# SWAP_DIMULAI=1 setiap kegagalan/sinyal = rollback.
 mkdir -p "$ENV_DIR" "$DATA_EFEKTIF" "$(dirname "$UNIT_FILE")"
 chmod 700 "$ENV_DIR" "$DATA_EFEKTIF"
-if [ "$ADA_APP_LAMA" = "1" ]; then
-    OLD_DIR="${APP_DIR}.old.$$"
-    rm -rf "$OLD_DIR"
-    mv "$APP_DIR" "$OLD_DIR" || gagal "Gagal memindahkan panel lama."
+SWAP_DIMULAI=1
+TUKAR_ATOMIK=0
+if [ "$ADA_APP_LAMA" = "1" ] && RZ_STAGE="$STAGE" RZ_APP="$APP_DIR" python3 -c '
+import ctypes, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+# renameat2: x86_64=316, RENAME_EXCHANGE=2, AT_FDCWD=-100
+r = libc.syscall(316, -100, os.environb[b"RZ_STAGE"],
+                 -100, os.environb[b"RZ_APP"], 2)
+sys.exit(0 if r == 0 else 1)
+' 2>/dev/null; then
+    APP_LAMA_DIPINDAH=1
+    APP_BARU_TERPASANG=1
+    mv "$STAGE" "$OLD_DIR" \
+        || rollback "Panel baru terpasang tapi folder lama gagal diamankan ke ${OLD_DIR}"
+    STAGE=""
+    TUKAR_ATOMIK=1
 fi
-if ! mv "$STAGE" "$APP_DIR"; then
-    [ "$ADA_APP_LAMA" = "1" ] && mv "$OLD_DIR" "$APP_DIR"
-    gagal "Gagal memasang panel baru dari staging."
+if [ "$TUKAR_ATOMIK" = "0" ]; then
+    if [ "$ADA_APP_LAMA" = "1" ]; then
+        mv "$APP_DIR" "$OLD_DIR" || rollback "Gagal memindahkan panel lama"
+        APP_LAMA_DIPINDAH=1
+    fi
+    if ! mv "$STAGE" "$APP_DIR"; then
+        rollback "Gagal memasang panel baru dari staging"
+    fi
+    APP_BARU_TERPASANG=1
+    STAGE=""
 fi
-STAGE=""
 # Env + unit dipasang atomik (tmp + rename), gagal = rollback.
 cp "$ENV_CANDIDATE" "${ENV_FILE}.tmp.$$" \
     || rollback "Gagal menyalin env panel baru"
@@ -577,25 +1203,44 @@ cp "${APP_DIR}/roodyzain-panel.service" "${UNIT_FILE}.tmp.$$" \
 mv "${UNIT_FILE}.tmp.$$" "$UNIT_FILE" \
     || rollback "Gagal memasang unit panel baru"
 
-systemctl daemon-reload || rollback "daemon-reload gagal"
+systemctl daemon-reload >/dev/null 2>&1 || rollback "daemon-reload gagal"
 # enable gagal = gagal (dulu diabaikan, panel tidak jalan sesudah reboot).
-systemctl enable roodyzain-panel >/dev/null \
+systemctl enable roodyzain-panel >/dev/null 2>&1 \
     || rollback "systemctl enable roodyzain-panel gagal"
-systemctl restart roodyzain-panel \
+systemctl restart roodyzain-panel >/dev/null 2>&1 \
     || rollback "Service panel gagal restart. Cek: journalctl -u roodyzain-panel -n 50"
 
-# Verifikasi healthz + versi yang benar-benar terpasang.
+# Verifikasi healthz identitas + proses yang benar-benar jalan.
 OK=0
 for _ in $(seq 1 15); do
-    if [ "$(healthz_body)" = "ok v${VERSI_BARU}" ]; then
+    if verifikasi_panel_baru; then
         OK=1; break
     fi
     sleep 2
 done
-[ "$OK" = "1" ] || rollback "Panel baru tidak menjawab healthz ok v${VERSI_BARU}. Cek: journalctl -u roodyzain-panel -n 50"
-if [ -n "$OLD_DIR" ]; then
-    rm -rf "$OLD_DIR" \
-        || info "Panel baru jalan, tapi folder panel lama ${OLD_DIR} gagal dihapus (hapus manual)."
+[ "$OK" = "1" ] || rollback "Panel baru tidak terverifikasi (healthz ok v${VERSI_BARU} + proses panel). Cek: journalctl -u roodyzain-panel -n 50"
+# Sukses terverifikasi: sinyal sesudah ini tidak rollback lagi.
+SELESAI=1
+if [ "$BACKUP_PERSISTEN" = "1" ]; then
+    # Downgrade yang diizinkan: backup lama disimpan persisten.
+    SIMPAN="${APP_PARENT}/roodyzain-panel-backup-v${VERSI_LAMA:-lama}-$(date '+%Y%m%d%H%M%S' 2>/dev/null)-$$"
+    if [ -n "$OLD_DIR" ] && [ -d "$OLD_DIR" ]; then
+        mv "$OLD_DIR" "${BACKUP_DIR}/app-lama" 2>/dev/null \
+            || info "Folder panel lama tetap di ${OLD_DIR} (gagal dipindah ke backup)."
+    fi
+    if mv "$BACKUP_DIR" "$SIMPAN" 2>/dev/null; then
+        info "Backup panel lama (downgrade) disimpan persisten di ${SIMPAN} — hapus manual bila sudah yakin."
+    else
+        info "Backup panel lama disimpan persisten di ${BACKUP_DIR} — hapus manual bila sudah yakin."
+    fi
+    BACKUP_DIR=""; ENV_BACKUP=""; UNIT_BACKUP=""
+else
+    if [ -n "$OLD_DIR" ] && [ -d "$OLD_DIR" ]; then
+        rm -rf "$OLD_DIR" \
+            || info "Panel baru jalan, tapi folder panel lama ${OLD_DIR} gagal dihapus (hapus manual)."
+    fi
+    [ -n "$BACKUP_DIR" ] && rm -rf "$BACKUP_DIR" 2>/dev/null
+    BACKUP_DIR=""; ENV_BACKUP=""; UNIT_BACKUP=""
 fi
 info "Panel v${VERSI_BARU} terpasang, healthz ok."
 
@@ -629,8 +1274,16 @@ case "$BIND" in
         echo "  Buka   : http://${BIND}:${PORT}/panel/"
         ;;
 esac
-if [ -n "$PASSWORD_BARU" ] && [ "$ADA_LAMA" = "0" -o -n "$HASH_BARU" ]; then
+# Hanya password buatan otomatis yang ditampilkan, sekali ini
+# saja (user HP tidak punya cara lain mengetahuinya). Password
+# ketikan sendiri/argumen tidak dicetak ulang di banner/log.
+if [ "$PASSWORD_DIGENERATE" = "1" ]; then
     echo "  Password panel: ${PASSWORD_BARU}"
+    echo "  (dibuat otomatis — hanya ditampilkan SEKALI ini, catat sekarang)"
+elif [ -n "$HASH_BARU" ]; then
+    echo "  Password panel: yang Anda tentukan sendiri (tidak ditampilkan ulang)"
+else
+    echo "  Password panel: tetap yang lama"
 fi
 echo "  Lalu tekan Start Installation di panel untuk memasang"
 echo "  HAProxy + Nginx + Xray + SlowDNS (fokus panel, tanpa menu terminal)."

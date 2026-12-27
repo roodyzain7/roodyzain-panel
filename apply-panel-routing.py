@@ -119,7 +119,7 @@ def set_env_bind(path, value):
     old = "".join(lines)
     if new == old:
         return False
-    tmp = path + ".tmp-panel"
+    tmp = path + ".tmp-panel-%d" % os.getpid()
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(new)
     try:
@@ -250,7 +250,8 @@ def reload_service(name):
 
 
 def _backup(path):
-    backup = path + ".bak-panel-" + time.strftime("%Y%m%d-%H%M%S")
+    backup = path + ".bak-panel-" + time.strftime("%Y%m%d-%H%M%S") \
+        + "-%d" % os.getpid()
     shutil.copy2(path, backup)
     # Backup routing lama tidak menumpuk: simpan 3 terbaru.
     try:
@@ -269,7 +270,7 @@ def _backup(path):
 
 
 def _write(path, text):
-    tmp = path + ".tmp-panel"
+    tmp = path + ".tmp-panel-%d" % os.getpid()
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(text)
     try:
@@ -279,37 +280,166 @@ def _write(path, text):
     os.replace(tmp, path)
 
 
+def _mask_komentar_string(text):
+    """Samarkan isi komentar (#...) dan string kutip jadi spasi
+    (panjang + newline dipertahankan): location/acl di komentar
+    atau string tidak dihitung sebagai config nyata, dan kurung
+    di dalamnya tidak mengacaukan brace matching."""
+    out = list(text)
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "#":
+            while i < n and text[i] != "\n":
+                out[i] = " "
+                i += 1
+        elif ch in "\"'":
+            kutip = ch
+            out[i] = " "
+            i += 1
+            while i < n and text[i] != kutip:
+                if text[i] == "\\" and i + 1 < n:
+                    out[i] = " "
+                    if text[i + 1] != "\n":
+                        out[i + 1] = " "
+                    i += 2
+                    continue
+                if text[i] != "\n":
+                    out[i] = " "
+                i += 1
+            if i < n:
+                out[i] = " "
+                i += 1
+        else:
+            i += 1
+    return "".join(out)
+
+
+def _blok_location(masked, path):
+    """[(awal_baris, akhir_blok, indent, isi)] location <path>
+    nyata (bukan komentar/string), indentasi bebas, brace
+    matching. akhir_blok sesudah kurung tutup + newline."""
+    hasil = []
+    pola = re.compile(r"(?m)^([ \t]*)location[ \t]+"
+                      r"(?:=[ \t]*)?" + re.escape(path) +
+                      r"[ \t]*\{")
+    for m in pola.finditer(masked):
+        dalam, i = 1, m.end()
+        while i < len(masked) and dalam:
+            dalam += {"{": 1, "}": -1}.get(masked[i], 0)
+            i += 1
+        if dalam:
+            continue  # kurung tidak seimbang: bukan blok utuh
+        akhir = i
+        if akhir < len(masked) and masked[akhir] == "\n":
+            akhir += 1
+        hasil.append((m.start(), akhir, m.group(1),
+                      masked[m.end():i - 1]))
+    return hasil
+
+
+def _panel_nginx_benar(text, port):
+    """Semua location /panel/ nyata berisi proxy_pass persis
+    panel port ini, dan minimal satu ada."""
+    blok = _blok_location(_mask_komentar_string(text), "/panel/")
+    if not blok:
+        return False
+    for _a, _b, _indent, isi in blok:
+        if not re.search(r"proxy_pass[ \t]+http://127\.0\.0\.1:%d[ \t]*;"
+                         % port, isi):
+            return False
+    return True
+
+
 def apply_nginx_panel(port):
     """HTTPS: HAProxy mode tcp menerima ssl_hello sebelum path HTTP
     terbaca, jadi acl path /panel tidak kena dan trafik jatuh ke
     nginx 18080 (404). Pasang location /panel/ di semua server nginx
-    (penanda location / 404), validasi, reload selalu + cek rc."""
+    (penanda location / return 404, indentasi bebas), buang blok
+    /panel/ lama apa pun indentasinya (port basi/proxy salah),
+    komentar tidak dihitung, validasi, reload selalu + cek rc,
+    gagal = rollback backup."""
     if not os.path.isfile(NGINX_CFG):
         print("Config nginx tidak ditemukan: %s — routing panel "
               "tidak terpasang, panel bisa 404." % NGINX_CFG)
         return 1
-    text = open(NGINX_CFG, encoding="utf-8", errors="replace").read()
-    marker = "    location / {\n        return 404;\n    }"
-    loc = ("    location /panel/ {\n"
-           "        proxy_http_version 1.1;\n"
-           "        proxy_pass http://127.0.0.1:%d;\n"
-           "        proxy_set_header Host $host;\n"
-           "        proxy_set_header X-Real-IP $remote_addr;\n"
-           "        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n"
-           "        proxy_set_header X-Forwarded-Proto https;\n"
-           "        client_max_body_size 16m;\n"
-           "    }\n\n" % port)
-    stripped = re.sub(r"(?ms)^    location /panel/ \{.*?^    \}\n\n?",
-                      "", text)
-    if marker not in stripped:
-        print("Penanda nginx tidak ditemukan — routing panel tidak "
-              "terpasang, panel bisa 404.")
+    try:
+        text = open(NGINX_CFG, encoding="utf-8",
+                    errors="replace").read()
+    except OSError as e:
+        print("Config nginx tidak terbaca: %s" % e)
         return 1
-    new = stripped.replace(marker, loc + marker)
+    masked = _mask_komentar_string(text)
+    marker = [(a, b, indent) for a, b, indent, isi
+              in _blok_location(masked, "/")
+              if re.search(r"return[ \t]+404[ \t]*;", isi)]
+    if not marker:
+        if _panel_nginx_benar(text, port):
+            new = text  # manual benar tanpa penanda: pertahankan
+        else:
+            print("Penanda nginx (location / return 404) tidak "
+                  "ditemukan dan location /panel/ yang benar "
+                  "tidak ada — routing panel tidak terpasang, "
+                  "panel bisa 404.")
+            return 1
+    else:
+        # Buang blok /panel/ lama (semua indentasi), lalu sisipkan
+        # yang benar sebelum tiap penanda location / 404.
+        # Satu baris kosong sesudah blok ikut dibuang (blok hasil
+        # sisipan sendiri berakhir "}\n\n"): tanpa ini tiap
+        # jalan menambah baris kosong, tidak idempoten.
+        potong = [(a, b + 1 if text[b:b + 1] == "\n" else b)
+                  for a, b, _i, _isi
+                  in _blok_location(masked, "/panel/")]
+        sisa, pos = [], 0
+        for a, b in sorted(potong):
+            sisa.append(text[pos:a])
+            pos = b
+        sisa.append(text[pos:])
+        stripped = "".join(sisa)
+        masked2 = _mask_komentar_string(stripped)
+        marker2 = [(a, indent) for a, _b, indent, isi
+                   in _blok_location(masked2, "/")
+                   if re.search(r"return[ \t]+404[ \t]*;", isi)]
+        if len(marker2) != len(marker):
+            print("Penanda nginx berubah saat membersihkan "
+                  "location /panel/ lama — routing dibatalkan, "
+                  "config tidak disentuh.")
+            return 1
+        bagian, pos = [], 0
+        for a, indent in marker2:
+            loc = ("%slocation /panel/ {\n"
+                   "%s    proxy_http_version 1.1;\n"
+                   "%s    proxy_pass http://127.0.0.1:%d;\n"
+                   "%s    proxy_set_header Host $host;\n"
+                   "%s    proxy_set_header X-Real-IP $remote_addr;\n"
+                   "%s    proxy_set_header X-Forwarded-For "
+                   "$proxy_add_x_forwarded_for;\n"
+                   "%s    proxy_set_header X-Forwarded-Proto https;\n"
+                   "%s    client_max_body_size 16m;\n"
+                   "%s}\n\n"
+                   % (indent, indent, indent, port, indent,
+                      indent, indent, indent, indent, indent))
+            bagian.append(stripped[pos:a])
+            bagian.append(loc)
+            pos = a
+        bagian.append(stripped[pos:])
+        new = "".join(bagian)
+        if not _panel_nginx_benar(new, port) or len(
+                _blok_location(_mask_komentar_string(new),
+                               "/panel/")) != len(marker):
+            print("Verifikasi location /panel/ hasil gagal "
+                  "(proxy_pass port %d) — config tidak disentuh."
+                  % port)
+            return 1
     backup = None
     if new != text:
-        backup = _backup(NGINX_CFG)
-        _write(NGINX_CFG, new)
+        try:
+            backup = _backup(NGINX_CFG)
+            _write(NGINX_CFG, new)
+        except OSError as e:
+            print("Gagal menulis config nginx: %s" % e)
+            return 1
     if shutil.which("nginx"):
         try:
             r = run_pg(["nginx", "-t"], timeout=30)
@@ -325,12 +455,39 @@ def apply_nginx_panel(port):
     if not reload_service("nginx"):
         if backup:
             shutil.copy2(backup, NGINX_CFG)
-            reload_service("nginx")
-            print("Reload nginx gagal, config dikembalikan (rollback).")
+            if not reload_service("nginx"):
+                print("Reload nginx gagal dan reload sesudah "
+                      "rollback juga gagal — config lama sudah "
+                      "dikembalikan di file, service belum tentu "
+                      "memakainya.")
+            else:
+                print("Reload nginx gagal, config dikembalikan "
+                      "(rollback).")
         return 1
     print("Routing nginx /panel/ terpasang%s."
           % ((" (backup: %s)" % backup) if backup else " (sudah ada)"))
     return 0
+
+
+_SEKSI_HAPROXY = re.compile(
+    r"^\s*(global|defaults|frontend|backend|listen|resolvers|"
+    r"peers|cache|program|ring|fcgi-app|http-errors|mailers|"
+    r"traces)\b\s*(\S*)")
+
+
+def _seksi_haproxy(lines):
+    """[(jenis, nama, awal, akhir)] seksi HAProxy; baris komentar
+    tidak membuka seksi."""
+    seksi = []
+    for idx, ln in enumerate(lines):
+        if ln.lstrip().startswith("#"):
+            continue
+        m = _SEKSI_HAPROXY.match(ln)
+        if m:
+            if seksi:
+                seksi[-1] = seksi[-1][:3] + (idx,)
+            seksi.append((m.group(1), m.group(2), idx, len(lines)))
+    return seksi
 
 
 def apply_haproxy_panel(port):
@@ -338,31 +495,101 @@ def apply_haproxy_panel(port):
         print("haproxy.cfg tidak ditemukan: %s — routing panel "
               "tidak terpasang, panel bisa 404." % CFG)
         return 1
-    text = open(CFG, encoding="utf-8", errors="replace").read()
-    # Normalisasi: buang acl/use/backend panel lama (port bisa basi),
-    # lalu pasang ulang yang benar. Idempoten.
-    stripped = re.sub(r"(?m)^\s*acl\s+is_panel\b.*\n", "", text)
-    stripped = re.sub(r"(?m)^\s*use_backend\s+panel_backend\b.*\n", "",
-                      stripped)
-    stripped = re.sub(
-        r"(?ms)^backend\s+panel_backend\b.*?(?=^(?:backend|frontend|"
-        r"listen|defaults|global)\b|\Z)", "", stripped)
-    if "default_backend" not in stripped:
-        print("default_backend tidak ditemukan — routing panel "
-              "tidak terpasang, panel bisa 404.")
+    try:
+        text = open(CFG, encoding="utf-8", errors="replace").read()
+    except OSError as e:
+        print("haproxy.cfg tidak terbaca: %s" % e)
         return 1
-    acl = "    acl is_panel path_beg /panel\n"
-    use = "    use_backend panel_backend if is_panel\n"
+    lines = text.splitlines(True)
+    # Normalisasi: buang acl/use/backend panel lama (port bisa
+    # basi) dari baris nyata; komentar dibiarkan dan tidak
+    # dihitung sebagai routing. Idempoten.
+    buang = set()
+    for jenis, nama, awal, akhir in _seksi_haproxy(lines):
+        if jenis == "backend" and nama == "panel_backend":
+            buang.update(range(awal, akhir))
+    for idx, ln in enumerate(lines):
+        isi = ln.strip()
+        if not isi or isi.startswith("#"):
+            continue
+        if re.match(r"acl\s+is_panel\s+.*path(_beg)?\s+/panel\b",
+                    isi) or re.match(
+                        r"use_backend\s+panel_backend\b", isi):
+            buang.add(idx)
+    bersih = [ln for idx, ln in enumerate(lines) if idx not in buang]
+    # Frontend target: rz_frontend bahan, atau yang default-nya
+    # nginx_backend, atau satu-satunya frontend ber-default.
+    # Banyak kandidat ambigu = gagal jujur, jangan pasang ACL ke
+    # frontend salah (panel 404 / trafik lain nyasar).
+    kandidat = []
+    for jenis, nama, awal, akhir in _seksi_haproxy(bersih):
+        if jenis not in ("frontend", "listen"):
+            continue
+        for idx in range(awal, akhir):
+            m = re.match(r"^(\s*)default_backend\s+(\S+)",
+                         bersih[idx])
+            if m and not bersih[idx].lstrip().startswith("#"):
+                kandidat.append((nama, idx, m.group(1),
+                                 m.group(2)))
+                break
+    target = None
+    for nama, idx, indent, tujuan in kandidat:
+        if nama == "rz_frontend" or tujuan == "nginx_backend":
+            target = (nama, idx, indent)
+            break
+    if target is None and len(kandidat) == 1:
+        target = kandidat[0][:3]
+    if target is None:
+        print("Frontend HAProxy target routing panel tidak "
+              "jelas (kandidat: %s) — ACL /panel tidak dipasang "
+              "ke frontend tebakan, panel bisa 404."
+              % (", ".join(n or "?" for n, _i, _d, _t in kandidat)
+                 or "tidak ada default_backend"))
+        return 1
+    _nama, idx_default, indent = target
+    acl = "%sacl is_panel path_beg /panel\n" % indent
+    use = "%suse_backend panel_backend if is_panel\n" % indent
     backend = ("\nbackend panel_backend\n"
                "    mode http\n"
                "    server rz_panel 127.0.0.1:%d check\n" % port)
-    new = re.sub(r"(?m)^(\s*default_backend\b.*)$",
-                 acl + use + r"\1", stripped, count=1)
-    new = new.rstrip("\n") + "\n" + backend
+    baru = (bersih[:idx_default] + [acl, use]
+            + bersih[idx_default:])
+    new = "".join(baru).rstrip("\n") + "\n" + backend
+    # Verifikasi hasil: tepat satu acl/use di frontend target +
+    # backend panel port benar, sebelum file disentuh.
+    nlines = new.splitlines(True)
+    nseksi = _seksi_haproxy(nlines)
+    acl_di_target = use_di_target = 0
+    backend_benar = False
+    for jenis, nama, awal, akhir in nseksi:
+        isi_seksi = "".join(
+            ln for ln in nlines[awal:akhir]
+            if not ln.lstrip().startswith("#"))
+        if jenis in ("frontend", "listen") and nama == _nama:
+            acl_di_target += len(re.findall(
+                r"(?m)^\s*acl\s+is_panel\s+.*path_beg\s+/panel\b",
+                isi_seksi))
+            use_di_target += len(re.findall(
+                r"(?m)^\s*use_backend\s+panel_backend\b",
+                isi_seksi))
+        if jenis == "backend" and nama == "panel_backend":
+            backend_benar = bool(re.search(
+                r"(?m)^\s*server\s+\S+\s+127\.0\.0\.1:%d\b"
+                % port, isi_seksi))
+    if acl_di_target != 1 or use_di_target != 1 or not backend_benar:
+        print("Verifikasi routing HAProxy hasil gagal "
+              "(acl=%d use=%d backend=%s) — config tidak "
+              "disentuh." % (acl_di_target, use_di_target,
+                             backend_benar))
+        return 1
     backup = None
     if new != text:
-        backup = _backup(CFG)
-        _write(CFG, new)
+        try:
+            backup = _backup(CFG)
+            _write(CFG, new)
+        except OSError as e:
+            print("Gagal menulis haproxy.cfg: %s" % e)
+            return 1
     if shutil.which("haproxy"):
         try:
             r = run_pg(["haproxy", "-c", "-f", CFG], timeout=30)
@@ -378,8 +605,14 @@ def apply_haproxy_panel(port):
     if not reload_service("haproxy"):
         if backup:
             shutil.copy2(backup, CFG)
-            reload_service("haproxy")
-            print("Reload HAProxy gagal, config dikembalikan (rollback).")
+            if not reload_service("haproxy"):
+                print("Reload HAProxy gagal dan reload sesudah "
+                      "rollback juga gagal — config lama sudah "
+                      "dikembalikan di file, service belum tentu "
+                      "memakainya.")
+            else:
+                print("Reload HAProxy gagal, config dikembalikan "
+                      "(rollback).")
         return 1
     print("Routing HAProxy /panel/ terpasang%s."
           % ((" (backup: %s)" % backup) if backup else " (sudah ada)"))
@@ -388,15 +621,55 @@ def apply_haproxy_panel(port):
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    # Argumen tidak dikenal (typo --keep-bootstrap) TIDAK boleh
+    # jatuh ke mode default yang menutup bootstrap + restart
+    # panel; mode bertentangan juga ditolak jujur.
+    tidak_dikenal = [a for a in argv
+                     if a not in ("--keep-bootstrap",
+                                  "--no-restart")]
+    if tidak_dikenal or len(argv) != len(set(argv)) or (
+            "--keep-bootstrap" in argv and "--no-restart" in argv):
+        print("Argumen routing tidak valid: %s. Pakai tanpa "
+              "argumen, --keep-bootstrap, atau --no-restart."
+              % " ".join(argv))
+        return 2
     keep_bootstrap = "--keep-bootstrap" in argv
     no_restart = "--no-restart" in argv
     port = effective_port()
+    # Dua file routing satu kesatuan: snapshot dulu, satu gagal
+    # = file lain yang sempat berubah dikembalikan + di-reload,
+    # bukan routing setengah terpasang.
+    snapshot = {}
+    for path in (CFG, NGINX_CFG):
+        try:
+            snapshot[path] = open(path, encoding="utf-8",
+                                  errors="replace").read()
+        except OSError:
+            snapshot[path] = None
     rc = 0
     if apply_haproxy_panel(port):
         rc = 1
     if apply_nginx_panel(port):
         rc = 1
     if rc:
+        for path, svc in ((CFG, "haproxy"), (NGINX_CFG, "nginx")):
+            lama = snapshot[path]
+            try:
+                sekarang = open(path, encoding="utf-8",
+                                errors="replace").read()
+            except OSError:
+                sekarang = None
+            if lama is not None and sekarang != lama:
+                try:
+                    _write(path, lama)
+                    if not reload_service(svc):
+                        print("Rollback %s: file dikembalikan "
+                              "tapi reload %s gagal." % (path, svc))
+                    else:
+                        print("Rollback %s ke config sebelum "
+                              "routing ini." % path)
+                except OSError as e:
+                    print("Rollback %s gagal: %s" % (path, e))
         print("Routing panel BELUM LENGKAP — bind bootstrap tidak "
               "ditutup.")
         return 1
