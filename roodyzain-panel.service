@@ -1,6 +1,7 @@
 [Unit]
 Description=ROODYZAIN Mode Panel
 After=network.target
+StartLimitIntervalSec=0
 
 [Service]
 KillMode=process
@@ -11,6 +12,7 @@ Environment=HOME=/root USER=root LOGNAME=root
 ExecStart=/usr/bin/python3 /opt/roodyzain-panel/panel.py
 Restart=always
 RestartSec=3
+TimeoutStopSec=15
 
 [Install]
 WantedBy=multi-user.target

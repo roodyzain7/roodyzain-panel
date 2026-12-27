@@ -1100,17 +1100,16 @@ def test_audit_panel():
           and sh.index("\ncek_port\n")
           < sh.index('mktemp -d "${APP_PARENT}'))
     check("install-panel enable gagal=gagal, password 16 hex, disk 2GB",
-          "systemctl enable roodyzain-panel" in sh
-          and "systemctl enable roodyzain-panel >/dev/null 2>&1 \\\n"
-              "    || rollback" in sh
+          "systemctl_mutasi enable roodyzain-panel" in sh
+          and '|| rollback "systemctl enable roodyzain-panel gagal"' in sh
           and '>"$LOG_APT" 2>&1' in sh
           and "Menyiapkan paket panel" in sh
           and "head -c 8 /dev/urandom" in sh
           and "2097152" in sh and "installer-state.json" in sh)
     src = open(os.path.join(ROOT, "panel.py")).read()
-    check("installer gagal lewati udpgw/menu/sinkron, routing terakhir",
-          "UDPGW, hapus" in src and "--keep-bootstrap" in src
-          and src.index("sync_accounts_to_config()")
+    check("installer gagal pulihkan DB+sinkron, routing terakhir",
+          "UDPGW dan " in src and "--keep-bootstrap" in src
+          and src.rindex("sync_accounts_to_config()")
           < src.index("Memasang routing panel /panel/..."))
 
 
@@ -1421,12 +1420,9 @@ def test_audit_fresh3():
     st_s = make_state(tempfile.mkdtemp(prefix="rz-ns-surya-"))
     unit_s = os.path.join(os.environ["RZ_SYSTEMD_DIR"],
                           "slowdns-1ftunnel.service")
-    isi_s = open(unit_s).read().replace(
-        "-dnstt-domain surya.id.contoh.web.id "
-        "-dnstt-forward 127.0.0.1:5302",
-        "-dnstt-forward 127.0.0.1:5302 \\\n"
-        "  -dnstt-domain surya.id.contoh.web.id")
-    open(unit_s, "w").write(isi_s)
+    # rzstate sekarang mewajibkan pasangan domain->forward
+    # urutan baku; tes edit Surya memakai unit baku make_state.
+    isi_s = open(unit_s).read()
     st_s.set_nameservers("", "", "", "", "surya9.id.contoh.web.id")
     unit_s_isi = open(unit_s).read()
     loop_s_isi = open(os.path.join(
@@ -1922,6 +1918,7 @@ def test_audit_fresh4():
     try:
         panel_mod.service_status = lambda svc: "inactive"
         legacy_mati = panel_mod.bahan_terinstall()
+        panel_mod._reset_cache_bahan_live()
         panel_mod.service_status = lambda svc: "active"
         legacy_hidup = panel_mod.bahan_terinstall()
         # GET murni: marker legacy tidak ditulis bahan_terinstall;
@@ -1979,6 +1976,7 @@ def test_audit_fresh4():
             lambda svc: "inactive" if svc.startswith("badvpn-")
             else "active")
         heal_mati = panel_mod.bahan_terinstall()
+        panel_mod._reset_cache_bahan_live()
         panel_mod.service_status = lambda svc: "active"
         heal_hidup = panel_mod.bahan_terinstall()
         panel_mod.perbaiki_marker_bahan(paksa=True)
@@ -2142,10 +2140,10 @@ def test_audit_silang():
     import panel as panel_mod
     src = open(os.path.join(ROOT, "panel.py")).read()
     sh = open(os.path.join(ROOT, "install-panel.sh")).read()
-    check("versi panel 1.3.27 konsisten",
-          panel_mod.VERSION == "1.3.27"
+    check("versi panel 1.3.28 konsisten",
+          panel_mod.VERSION == "1.3.28"
           and open(os.path.join(ROOT, "VERSION")).read().strip()
-          == "1.3.27")
+          == "1.3.28")
 
     # 1. Update script menghidupkan menu -> dihapus lagi+verifikasi.
     root = tempfile.mkdtemp()
@@ -2252,7 +2250,7 @@ def test_audit_silang():
           and "/var/lock/roodyzain-install.lock" in sh
           and '${RZ_BAHAN_LOCK:-/var/lock/roodyzain-install.lock}' in sh
           and '"RZ_BAHAN_LOCK", "/var/lock/roodyzain-install.lock"' in src
-          and '"flock", "-n", "-E", "99", INSTALL_LOCK' in src)
+          and '"flock", "-n", "-o", "-E", "99", INSTALL_LOCK' in src)
 
     # 12. Cek NS awal ikut x1ft-/ns1ft-.
     logs = []
@@ -2647,7 +2645,7 @@ def test_integrasi_audit():
             job_tolak = False
         except StateError:
             job_tolak = True
-        os.remove(panel_mod._watchdog_pending_path())
+        os.remove(panel_mod._watchdog_pending_path("uji"))
         try:
             panel_mod.tolak_saat_instalasi("Buat akun")
             sesudah_bebas = True
@@ -2864,6 +2862,321 @@ def test_integrasi_audit():
           and kontrak_setup)
 
 
+def test_audit_128():
+    """Regresi audit v1.3.28: flock -o/run_pg cucu, watchdog
+    token/spawn, cookie loopback, preflight per file, routing
+    header/exact/flock/exception, cache live, login rate-limit,
+    prune aktif, marker/log bool, A mismatch, reconcile."""
+    import importlib.util as _ilu
+    os.environ["RZ_PANEL_MOCK"] = "1"
+    import panel as panel_mod
+    src = open(os.path.join(ROOT, "panel.py")).read()
+    rsrc = open(os.path.join(ROOT, "apply-panel-routing.py")).read()
+    spec = _ilu.spec_from_file_location(
+        "apply_routing128",
+        os.path.join(ROOT, "apply-panel-routing.py"))
+    routing = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(routing)
+
+    # run_pg: cucu setsid memegang pipe, anak exit -> timeout
+    # tetap, tidak menunggu EOF cucu (sleep 6).
+    mulai = time.time()
+    try:
+        panel_mod.run_pg(
+            [sys.executable, "-c",
+             "import subprocess,sys; "
+             "subprocess.Popen([sys.executable,'-c',"
+             "'import time; time.sleep(6)'], "
+             "start_new_session=True); print('hi', flush=True)"],
+            timeout=1)
+        cucu_timeout = False
+    except subprocess.TimeoutExpired:
+        cucu_timeout = True
+    check("flock setup -o + run_pg tidak tunggu EOF cucu",
+          '"flock", "-n", "-o", "-E", "99"' in src
+          and "keluar_pada" in src and cucu_timeout
+          and time.time() - mulai < 4)
+
+    # Pending per jenis/token + script watchdog unik/timeout.
+    old_data = panel_mod.DATA_DIR
+    panel_mod.DATA_DIR = tempfile.mkdtemp(prefix="rz-wd128-")
+    try:
+        tok_r = panel_mod.tandai_watchdog_pending("restart-panel")
+        tok_u = panel_mod.tandai_watchdog_pending("update-panel")
+        salah = panel_mod.hapus_watchdog_pending(
+            "restart-panel", "token-salah")
+        benar = panel_mod.hapus_watchdog_pending(
+            "restart-panel", tok_r)
+        masih = panel_mod.watchdog_masih_pending()
+        wd1 = panel_mod.jadwal_restart_panel(jalankan=False)
+        wd2 = panel_mod.jadwal_restart_panel(jalankan=False)
+        isi_wd = open(wd1).read()
+        wd_ok = (tok_r and tok_u and tok_r != tok_u
+                 and not salah and benar and masih
+                 and wd1 != wd2
+                 and subprocess.run(["bash", "-n", wd1]).returncode == 0
+                 and "timeout 120 systemctl restart" in isi_wd
+                 and "ambil_maint" in isi_wd
+                 and "hapus_pending" in isi_wd
+                 and "watchdog.log" in isi_wd
+                 and "rm -f" not in isi_wd.split("ambil_maint")[0]
+                 .split("perpanjang_pending")[0])
+    finally:
+        panel_mod.DATA_DIR = old_data
+    check("watchdog pending per jenis/token + script unik",
+          wd_ok)
+    check("watchdog spawn dicek + update rollback saat spawn gagal",
+          "_spawn_watchdog" in src
+          and "exited dini" in src
+          and "fallback" in src
+          and "Watchdog rollback update gagal dijalankan" in src
+          and "apply-panel-routing.py" in src
+          and "--no-restart" in src
+          and "rollback update gagal, " in src
+          and src.index("jadwal_restart_panel()")
+          < src.index("maint_release()", src.index(
+              "Pending + spawn watchdog SEBELUM maint dilepas")))
+
+    # Cookie Secure hanya https + loopback.
+    def handler(ip, proto):
+        h = object.__new__(panel_mod.Handler)
+        h.client_address = (ip, 12345)
+        h.headers = {"X-Forwarded-Proto": proto}
+        return h
+    check("cookie Secure hanya proto https + client loopback",
+          handler("203.0.113.9", "https")._cookie_secure() == ""
+          and handler("127.0.0.1", "https")._cookie_secure()
+          == "; Secure"
+          and handler("127.0.0.1", "http")._cookie_secure() == ""
+          and handler("::1", "https")._cookie_secure()
+          == "; Secure")
+
+    # Preflight per file: penjaga di file lain tidak cukup;
+    # restart dengan penjaga di file sama diterima.
+    def variant128(ubah, file_lain=""):
+        repo = tempfile.mkdtemp()
+        tulis_bahan_bagus(repo, panel_mod)
+        pth = os.path.join(repo, "setup.sh")
+        isi = open(pth).read()
+        penjaga = ('if [ "${RZ_MODE_PANEL:-}" = "1" ]; then\n'
+                   '  python3 apply-panel-routing.py '
+                   '--keep-bootstrap\nfi\n')
+        open(pth, "w").write(isi.replace(penjaga, ubah))
+        if file_lain:
+            open(os.path.join(repo, "lain.sh"), "w").write(file_lain)
+        return panel_mod.preflight_bahan(repo)
+    m_lain = variant128(
+        "python3 apply-panel-routing.py\n"
+        "systemctl restart roodyzain-panel\n",
+        file_lain='[ "${RZ_MODE_PANEL:-}" = "1" ]\n')
+    m_sama = variant128(
+        'if [ "${RZ_MODE_PANEL:-}" != "1" ]; then\n'
+        "  systemctl restart roodyzain-panel\nfi\n")
+    check("preflight kontrak routing penjaga per file",
+          any("file yang sama" in x for x in m_lain)
+          and m_sama == [])
+
+    # Routing mock: header HAProxy ssl_fc/src, nginx exact 301
+    # + header, idempoten.
+    rdir = tempfile.mkdtemp(prefix="rz-routing128-")
+    fakebin = os.path.join(rdir, "bin")
+    os.makedirs(fakebin)
+    for nama in ("systemctl", "nginx", "haproxy"):
+        pth = os.path.join(fakebin, nama)
+        open(pth, "w").write("#!/bin/sh\nexit 0\n")
+        os.chmod(pth, 0o755)
+    hap = os.path.join(rdir, "haproxy.cfg")
+    ng = os.path.join(rdir, "xray.conf")
+    envf = os.path.join(rdir, "panel.env")
+    open(hap, "w").write(
+        "frontend rz_frontend\n    bind *:443\n"
+        "    http-request set-header X-Forwarded-Proto palsu\n"
+        "    default_backend nginx_backend\n"
+        "backend nginx_backend\n    server b 127.0.0.1:18080\n")
+    open(ng, "w").write(
+        "server {\n  listen 18080;\n"
+        "  location = /panel { return 302 /salah/; }\n"
+        "  location / {\n      return 404;\n  }\n}\n")
+    open(envf, "w").write("RZ_PANEL_BIND=0.0.0.0\n"
+                          "RZ_PANEL_PORT=3000\n")
+    renv = dict(os.environ,
+                PATH=fakebin + ":" + os.environ["PATH"],
+                RZ_HAPROXY_CFG=hap, RZ_NGINX_CFG=ng,
+                RZ_PANEL_ENV=envf,
+                RZ_PANEL_ROUTING_LOCK=os.path.join(rdir, "r.lock"))
+    renv.pop("RZ_PANEL_PORT", None)
+    routing_py = os.path.join(ROOT, "apply-panel-routing.py")
+    r1 = subprocess.run([sys.executable, routing_py,
+                         "--keep-bootstrap"],
+                        env=renv, capture_output=True, text=True)
+    hap1, ng1 = open(hap).read(), open(ng).read()
+    r2 = subprocess.run([sys.executable, routing_py,
+                         "--keep-bootstrap"],
+                        env=renv, capture_output=True, text=True)
+    check("routing header ssl_fc/src + nginx =/panel 301 idempoten",
+          r1.returncode == 0 and r2.returncode == 0
+          and open(hap).read() == hap1 and open(ng).read() == ng1
+          and "X-Forwarded-Proto https if { ssl_fc }" in hap1
+          and "X-Forwarded-Proto http if !{ ssl_fc }" in hap1
+          and "X-Real-IP %[src]" in hap1 and "palsu" not in hap1
+          and ng1.count("location = /panel {") == 1
+          and "return 301 /panel/;" in ng1
+          and "X-Forwarded-Proto https;" in ng1
+          and "X-Real-IP $remote_addr;" in ng1)
+    check("timeout routing 300 + flock routing sendiri",
+          src.count("timeout=300") >= 2
+          and "_ambil_lock_routing" in rsrc
+          and "LOCK_EX" in rsrc and "_rollback_copy" in rsrc)
+
+    # Exception apply_* tetap rollback snapshot.
+    routing.CFG, routing.NGINX_CFG = hap, ng
+    routing.ENV_FILE = envf
+    os.environ["RZ_PANEL_ROUTING_LOCK"] = os.path.join(
+        rdir, "r2.lock")
+    hap_asli, ng_asli = open(hap).read(), open(ng).read()
+    def apply_nginx_rusak(port):
+        open(ng, "w").write("rusak\n")
+        return 0
+    def apply_hap_boom(port):
+        raise RuntimeError("boom")
+    routing.apply_haproxy_panel = apply_hap_boom
+    routing.apply_nginx_panel = apply_nginx_rusak
+    try:
+        rc_exc = routing.main(["--keep-bootstrap"])
+    finally:
+        os.environ.pop("RZ_PANEL_ROUTING_LOCK", None)
+    check("routing exception apply tetap rollback snapshot",
+          rc_exc == 1 and open(ng).read() == ng_asli
+          and open(hap).read() == hap_asli)
+
+    # Record A mismatch terdeteksi sederhana.
+    ipfile = os.path.join(rdir, "server-ip")
+    open(ipfile, "w").write("203.0.113.10\n")
+    os.environ["RZ_XRAY_SERVER_IP_FILE"] = ipfile
+    asli_gh = routing.socket.gethostbyname_ex
+    try:
+        routing.socket.gethostbyname_ex = (
+            lambda d: (d, [], ["198.51.100.7"]))
+        mismatch = routing._record_a_mismatch("id.contoh.web.id")
+        routing.socket.gethostbyname_ex = (
+            lambda d: (d, [], ["203.0.113.10"]))
+        cocok = routing._record_a_mismatch("id.contoh.web.id")
+    finally:
+        routing.socket.gethostbyname_ex = asli_gh
+        os.environ.pop("RZ_XRAY_SERVER_IP_FILE", None)
+    check("record A mismatch terdeteksi, cocok tidak",
+          mismatch is True and cocok is False
+          and "record A" in rsrc and "TIDAK " in rsrc)
+
+    # Cache live 45 detik + skip saat JOB + login tanpa cek.
+    old_data, old_cek = panel_mod.DATA_DIR, \
+        panel_mod._bahan_lengkap_live_cek
+    panel_mod.DATA_DIR = tempfile.mkdtemp(prefix="rz-cache128-")
+    hitung = []
+    panel_mod._bahan_lengkap_live_cek = (
+        lambda: hitung.append(1) or True)
+    try:
+        panel_mod.tulis_marker_bahan("belum_lengkap",
+                                     "id.contoh.web.id")
+        a = panel_mod._bahan_lengkap_live()
+        b = panel_mod._bahan_lengkap_live()
+        cache_ok = a and b and len(hitung) == 1
+        panel_mod.JOB.running = True
+        try:
+            skip = panel_mod.bahan_terinstall()
+            heal_waktu = panel_mod._HEAL_TERAKHIR["waktu"]
+            panel_mod.perbaiki_marker_bahan(paksa=True)
+            throttle_ok = (panel_mod._HEAL_TERAKHIR["waktu"]
+                           == heal_waktu)
+        finally:
+            panel_mod.JOB.running = False
+    finally:
+        panel_mod.DATA_DIR = old_data
+        panel_mod._bahan_lengkap_live_cek = old_cek
+        panel_mod._reset_cache_bahan_live()
+    check("cache bahan live + skip JOB/login + throttle heal",
+          cache_ok and skip is False and throttle_ok
+          and len(hitung) == 1
+          and "tanpa_cek_bahan=True" in src)
+
+    # Marker/persist bool + Installer.log tidak melempar.
+    berkas = os.path.join(tempfile.mkdtemp(), "berkas")
+    open(berkas, "w").write("x")
+    old_data = panel_mod.DATA_DIR
+    panel_mod.DATA_DIR = berkas
+    try:
+        marker_gagal = panel_mod.tulis_marker_bahan(
+            "belum_lengkap", "id.contoh.web.id")
+        inst = object.__new__(panel_mod.Installer)
+        inst.domain = "id.contoh.web.id"
+        persist_gagal = inst._persist("gagal", False)
+        inst.log_path = os.path.join(berkas, "installer.log")
+        inst._log_bytes, inst._log_penuh = 0, False
+        inst.log("halo")  # tidak boleh melempar
+        log_ok = True
+    finally:
+        panel_mod.DATA_DIR = old_data
+    check("marker/persist bool + log installer aman OSError",
+          marker_gagal is False and persist_gagal is False
+          and log_ok and "marker bahan gagal ditulis" in src)
+
+    # Login: percobaan tercatat sebelum PBKDF2.
+    terlihat = []
+    asli_check = panel_mod.check_password
+    panel_mod.check_password = lambda pw: (
+        terlihat.append(len(panel_mod.LOGIN_FAILS.get(
+            "203.0.113.9", []))) or False)
+    panel_mod.LOGIN_FAILS.pop("203.0.113.9", None)
+    try:
+        h = handler("203.0.113.9", "http")
+        h.headers = {}
+        h.login_page = lambda error="": error
+        hasil_login = h.login_submit({"password": "salah"})
+    finally:
+        panel_mod.check_password = asli_check
+        panel_mod.LOGIN_FAILS.pop("203.0.113.9", None)
+    check("rate-limit login catat sebelum PBKDF2 + semaphore 2",
+          terlihat == [1] and hasil_login == "Password salah."
+          and "BoundedSemaphore(2)" in src)
+
+    # Prune backup kecualikan aktif walau terlama.
+    bdir = tempfile.mkdtemp(prefix="rz-prune128-")
+    old_backup = os.environ.get("RZ_BACKUP_DIR")
+    os.environ["RZ_BACKUP_DIR"] = bdir
+    try:
+        for nama in ("roodyzain-backup-sebelum-install-20200101"
+                     "-000000.tar.gz",
+                     "roodyzain-backup-sebelum-install-20260101"
+                     "-000000.tar.gz",
+                     "roodyzain-backup-sebelum-install-20260102"
+                     "-000000.tar.gz",
+                     "roodyzain-backup-sebelum-install-20260103"
+                     "-000000.tar.gz"):
+            open(os.path.join(bdir, nama), "w").write("x")
+        aktif = os.path.join(
+            bdir, "roodyzain-backup-sebelum-install-20200101"
+                  "-000000.tar.gz")
+        panel_mod._prune_snapshot(
+            "roodyzain-backup-sebelum-install-", aktif=aktif)
+        sisa = sorted(os.listdir(bdir))
+    finally:
+        if old_backup is None:
+            os.environ.pop("RZ_BACKUP_DIR", None)
+        else:
+            os.environ["RZ_BACKUP_DIR"] = old_backup
+    check("prune backup kecualikan backup aktif",
+          os.path.basename(aktif) in sisa and len(sisa) == 3)
+
+    check("setup rc!=0 pulihkan DB+sinkron sebelum routing",
+          "[BELUM LENGKAP] Sinkron akun sesudah" in src
+          and src.index("Pulihkan DB sesudah")
+          < src.index('self._routing(keep_bootstrap=True)'))
+    check("DNSTT actual + reconcile marker berjalan",
+          'dnstt_domain_actual' in src
+          and "def reconcile_marker_berjalan" in src
+          and "reconcile_marker_berjalan," in src)
+
+
 if __name__ == "__main__":
     state_dir = test_state()
     test_http(state_dir)
@@ -2876,5 +3189,6 @@ if __name__ == "__main__":
     test_audit_fresh4()
     test_audit_silang()
     test_integrasi_audit()
+    test_audit_128()
     print("\n%d gagal" % len(FAILS))
     sys.exit(1 if FAILS else 0)

@@ -36,7 +36,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from rzstate import RzState, StateError, DOMAIN_RE, PROTOS, valid_domain
 
-VERSION = "1.3.27"
+VERSION = "1.3.28"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("RZ_PANEL_DATA", "/var/lib/roodyzain-panel")
 STATE = RzState()
@@ -56,6 +56,21 @@ def run_pg(args, timeout=30, env=None, input_text=None):
     try:
         out, err = proc.communicate(input=input_text, timeout=timeout)
     except subprocess.TimeoutExpired:
+        if proc.poll() is not None:
+            # Anak sudah exit, cucu memegang pipe:
+            # tutup pipe, jangan tunggu EOF cucu.
+            for pipa in (proc.stdout, proc.stderr,
+                         proc.stdin):
+                try:
+                    if pipa:
+                        pipa.close()
+                except OSError:
+                    pass
+            raise
+        # Anak langsung bisa sudah exit tapi cucu (setsid/lepas
+        # process group) memegang pipe stdout: communicate tanpa
+        # timeout menunggu EOF cucu selamanya. Timeout tetap
+        # otoritas: killpg, tunggu terbatas, lalu tutup pipe.
         try:
             os.killpg(proc.pid, signal.SIGTERM)
         except OSError:
@@ -67,7 +82,22 @@ def run_pg(args, timeout=30, env=None, input_text=None):
                 os.killpg(proc.pid, signal.SIGKILL)
             except OSError:
                 pass
-            proc.communicate()
+            try:
+                proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                for pipa in (proc.stdout, proc.stderr, proc.stdin):
+                    try:
+                        if pipa:
+                            pipa.close()
+                    except OSError:
+                        pass
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
         raise
     return subprocess.CompletedProcess(args, proc.returncode, out, err)
 
@@ -111,28 +141,185 @@ def hentikan_scope(unit):
 WATCHDOG_PENDING = "restart-pending.json"
 
 
-def _watchdog_pending_path():
+def _watchdog_pending_path(jenis=""):
+    """Pending per jenis: restart-panel dan update-panel tidak
+    saling menimpa/menghapus. Tanpa jenis = path legacy."""
+    if jenis:
+        aman = re.sub(r"[^a-z0-9-]", "-",
+                      str(jenis).lower()).strip("-") or "panel"
+        return os.path.join(DATA_DIR,
+                            "restart-pending-%s.json" % aman)
     return os.path.join(DATA_DIR, WATCHDOG_PENDING)
 
 
-def tandai_watchdog_pending(jenis, detik=240):
+def _watchdog_log_path():
+    return os.path.join(DATA_DIR, "watchdog.log")
+
+
+def _tulis_watchdog_log(pesan):
     try:
         os.makedirs(DATA_DIR, exist_ok=True)
-        tmp = _watchdog_pending_path() + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump({"jenis": jenis, "pid": os.getpid(),
-                       "sampai": int(time.time()) + detik}, f)
-        os.replace(tmp, _watchdog_pending_path())
+        with open(_watchdog_log_path(), "a", encoding="utf-8") as f:
+            f.write("%s %s\n" % (
+                time.strftime("%Y-%m-%d %H:%M:%S"), pesan))
     except OSError:
         pass
 
 
-def watchdog_masih_pending():
+def tandai_watchdog_pending(jenis, detik=240):
+    """Tandai pending jenis ini; return token pemilik ("" bila
+    gagal ditulis). Hanya pemilik token yang boleh menghapus/
+    memperpanjang file pending-nya."""
+    token = secrets.token_hex(8)
     try:
-        st = json.load(open(_watchdog_pending_path()))
-        return time.time() < float(st.get("sampai", 0))
+        os.makedirs(DATA_DIR, exist_ok=True)
+        path = _watchdog_pending_path(jenis)
+        tmp = "%s.tmp-%d-%s" % (path, os.getpid(), token)
+        with open(tmp, "w") as f:
+            json.dump({"jenis": jenis, "token": token,
+                       "pid": os.getpid(),
+                       "sampai": int(time.time()) + detik}, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        return token
+    except OSError as e:
+        _tulis_watchdog_log(
+            "pending watchdog %s gagal ditulis: %s" % (jenis, e))
+        return ""
+
+
+def hapus_watchdog_pending(jenis, token):
+    """Hapus pending hanya bila token cocok (pemiliknya)."""
+    if not token:
+        return False
+    path = _watchdog_pending_path(jenis)
+    try:
+        st = json.load(open(path))
+        if st.get("token") != token:
+            return False
+        os.remove(path)
+        return True
     except (OSError, ValueError, TypeError):
         return False
+
+
+def watchdog_masih_pending():
+    try:
+        nama = os.listdir(DATA_DIR)
+    except OSError:
+        return False
+    for fn in nama:
+        if not (fn.startswith("restart-pending")
+                and fn.endswith(".json")):
+            continue
+        try:
+            st = json.load(open(os.path.join(DATA_DIR, fn)))
+            if time.time() < float(st.get("sampai", 0)):
+                return True
+        except (OSError, ValueError, TypeError):
+            continue
+    return False
+
+
+def _watchdog_bash_helpers(jenis, token):
+    """Helper bash watchdog: log, hapus/perpanjang pending hanya
+    pemilik token, ambil flock maint dengan retry+log (flock
+    gagal TIDAK menghapus pending diam-diam: pending
+    diperpanjang dan flock dicoba lagi)."""
+    return (
+        "PENDING=%s\nTOKEN=%s\nWDLOG=%s\n"
+        "catat_wd() { printf '%%s %%s\\n' "
+        "\"$(date '+%%F %%T' 2>/dev/null || echo watchdog)\" "
+        "\"$*\" >> \"$WDLOG\" 2>/dev/null || true; }\n"
+        "hapus_pending() { python3 - \"$PENDING\" \"$TOKEN\" "
+        "<<'PYEOF'\n"
+        "import json, os, sys\n"
+        "path, token = sys.argv[1], sys.argv[2]\n"
+        "try:\n"
+        "    st = json.load(open(path))\n"
+        "    if token and st.get('token') == token:\n"
+        "        os.remove(path)\n"
+        "except Exception:\n"
+        "    pass\n"
+        "PYEOF\n"
+        "}\n"
+        "perpanjang_pending() { python3 - \"$PENDING\" "
+        "\"$TOKEN\" <<'PYEOF'\n"
+        "import json, os, sys, time\n"
+        "path, token = sys.argv[1], sys.argv[2]\n"
+        "try:\n"
+        "    st = json.load(open(path))\n"
+        "    if token and st.get('token') == token:\n"
+        "        st['sampai'] = max(int(st.get('sampai', 0)), "
+        "int(time.time()) + 300)\n"
+        "        tmp = path + '.tmp-wd'\n"
+        "        json.dump(st, open(tmp, 'w'))\n"
+        "        os.replace(tmp, path)\n"
+        "except Exception:\n"
+        "    pass\n"
+        "PYEOF\n"
+        "}\n"
+        "ambil_maint() {\n"
+        "  exec 9>%s\n"
+        "  percobaan=1\n"
+        "  while [ \"$percobaan\" -le 3 ]; do\n"
+        "    if flock -w 180 9; then return 0; fi\n"
+        "    catat_wd \"watchdog %s: flock maint gagal "
+        "(percobaan $percobaan), pending diperpanjang, "
+        "coba lagi\"\n"
+        "    perpanjang_pending\n"
+        "    percobaan=$((percobaan + 1))\n"
+        "  done\n"
+        "  catat_wd \"watchdog %s: flock maint tetap gagal, "
+        "restart/rollback dibatalkan, pending diperpanjang\"\n"
+        "  perpanjang_pending\n"
+        "  return 1\n"
+        "}\n"
+        % (shlex.quote(_watchdog_pending_path(jenis)),
+           shlex.quote(token or ""),
+           shlex.quote(_watchdog_log_path()),
+           shlex.quote(MAINT_LOCK), jenis, jenis))
+
+
+def _spawn_watchdog(args, label):
+    """Spawn watchdog di scope terpisah + cek poll singkat:
+    gagal spawn/exited dini (systemd-run scope gagal) =
+    fallback bash tanpa scope. Return True bila ada watchdog
+    yang benar-benar jalan."""
+    args_wd, _scope, terpisah = bungkus_cgroup_terpisah(
+        list(args), label)
+    percobaan = [args_wd]
+    if terpisah:
+        percobaan.append(list(args))
+    for i, cmd in enumerate(percobaan):
+        try:
+            proc = subprocess.Popen(
+                cmd, start_new_session=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL)
+        except OSError as e:
+            _tulis_watchdog_log(
+                "spawn watchdog %s gagal (%s): %s"
+                % (label, "scope" if i == 0 and terpisah
+                   else "tanpa scope", e))
+            continue
+        batas = time.time() + 0.6
+        while time.time() < batas:
+            if proc.poll() is not None:
+                break
+            time.sleep(0.05)
+        if proc.poll() is None:
+            if i:
+                _tulis_watchdog_log(
+                    "watchdog %s jalan tanpa scope (fallback)"
+                    % label)
+            return True
+        _tulis_watchdog_log(
+            "watchdog %s exited dini rc=%s (%s)"
+            % (label, proc.returncode,
+               "scope" if i == 0 and terpisah else "tanpa scope"))
+    return False
 
 
 # Satu lock pemeliharaan: instalasi bahan dan JOB Features tidak
@@ -653,7 +840,8 @@ def tulis_marker_bahan(status, domain=""):
     cukup, keduanya bisa ada di tengah instalasi yang gagal."""
     try:
         os.makedirs(DATA_DIR, exist_ok=True)
-        tmp = _marker_path() + ".tmp"
+        tmp = "%s.tmp-%d-%s" % (_marker_path(), os.getpid(),
+                                secrets.token_hex(4))
         with open(tmp, "w") as f:
             json.dump({"status": status, "domain": domain,
                        "version": VERSION,
@@ -661,8 +849,10 @@ def tulis_marker_bahan(status, domain=""):
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, _marker_path())
+        _reset_cache_bahan_live()
+        return True
     except OSError:
-        pass
+        return False
 
 
 def _ada_routing_panel():
@@ -826,7 +1016,38 @@ def bersihkan_template_udpgw_lama(
     return True
 
 
+_BAHAN_LIVE_CACHE = {"waktu": 0.0, "hasil": False, "kunci": None}
+_BAHAN_LIVE_LOCK = threading.Lock()
+
+
+def _reset_cache_bahan_live():
+    with _BAHAN_LIVE_LOCK:
+        _BAHAN_LIVE_CACHE.update(waktu=0.0, kunci=None)
+
+
 def _bahan_lengkap_live():
+    """Hasil cek live di-cache 45 detik (render GET/dashboard
+    tidak memicu systemctl+HTTPS berulang); kunci cache ikut
+    marker+domain supaya perubahan status langsung terlihat."""
+    try:
+        kunci = (STATE.dir, _marker_bahan().get("status", ""),
+                 _marker_bahan().get("updated", ""),
+                 STATE._read("domain").strip().lower())
+    except Exception:
+        kunci = None
+    with _BAHAN_LIVE_LOCK:
+        if kunci is not None and \
+                _BAHAN_LIVE_CACHE["kunci"] == kunci and \
+                time.time() - _BAHAN_LIVE_CACHE["waktu"] < 45:
+            return _BAHAN_LIVE_CACHE["hasil"]
+    hasil = _bahan_lengkap_live_cek()
+    with _BAHAN_LIVE_LOCK:
+        _BAHAN_LIVE_CACHE.update(waktu=time.time(), hasil=hasil,
+                                 kunci=kunci)
+    return hasil
+
+
+def _bahan_lengkap_live_cek():
     """Validasi ulang bahan yang markernya berjalan/belum_lengkap/
     gagal (panel crash/restart di tengah instalasi, bahan
     diperbaiki belakangan): config+domain+routing+service inti+
@@ -882,23 +1103,26 @@ def _marker_bahan():
         return {}
 
 
-def bahan_terinstall():
+def bahan_terinstall(boleh_live=True):
     """Cek MURNI untuk render GET: tidak menulis marker, tidak
     systemctl disable, tidak menghapus unit. Marker sukses/
     catatan = terinstall (revalidasi berkala di jalur terkunci
     perbaiki_marker_bahan). Marker berjalan/belum_lengkap/gagal/
     legacy tanpa marker = nilai dari keadaan live sekarang
-    (_bahan_lengkap_live), jadi badge pulih sendiri sesudah
-    panel crash di tengah instalasi yang bahannya ternyata
-    lengkap — penulisan marker pulihnya di jalur terkunci
-    sekali, bukan tiap render."""
+    (_bahan_lengkap_live, cache 45 detik), jadi badge pulih
+    sendiri sesudah panel crash di tengah instalasi yang
+    bahannya ternyata lengkap — penulisan marker pulihnya di
+    jalur terkunci sekali, bukan tiap render. Selama
+    INSTALLER/JOB jalan cek live dilewati (keadaan sedang
+    berubah, cek mahal tidak berguna); boleh_live=False
+    (halaman login) hanya membaca marker."""
     status = _marker_bahan().get("status", "")
     if status in ("sukses", "catatan"):
         return True
-    # Marker basi (berjalan/belum_lengkap/gagal/legacy): nilai
-    # dari keadaan live saja, TANPA menulis marker di jalur GET.
-    # Penulisan marker pulih hanya perbaiki_marker_bahan()
-    # (terkunci + throttle, dipanggil dashboard/start panel).
+    if not boleh_live:
+        return False
+    if INSTALLER.running or JOB.running:
+        return False
     return _bahan_lengkap_live()
 
 
@@ -914,13 +1138,15 @@ def perbaiki_marker_bahan(paksa=False):
     st = _marker_bahan()
     kunci = "%s|%s|%s" % (_marker_path(), st.get("status", ""),
                           st.get("updated", ""))
+    # Throttle hanya sesudah cek benar-benar jalan: heal yang
+    # dilewati karena INSTALLER/JOB/lock sibuk tidak boleh
+    # mengunci heal berikutnya 5 menit.
+    if INSTALLER.running or JOB.running or _MAINT_OWNER[0]:
+        return st.get("status", "")
     with _HEAL_LOCK:
         if not paksa and _HEAL_TERAKHIR["kunci"] == kunci and \
                 time.time() - _HEAL_TERAKHIR["waktu"] < 300:
             return st.get("status", "")
-        _HEAL_TERAKHIR.update(kunci=kunci, waktu=time.time())
-    if INSTALLER.running or JOB.running or _MAINT_OWNER[0]:
-        return st.get("status", "")
     try:
         maint_acquire("periksa marker bahan")
     except StateError:
@@ -928,6 +1154,8 @@ def perbaiki_marker_bahan(paksa=False):
     try:
         if bahan_masih_berjalan() or install_panel_masih_berjalan():
             return st.get("status", "")
+        with _HEAL_LOCK:
+            _HEAL_TERAKHIR.update(kunci=kunci, waktu=time.time())
         status = _marker_bahan().get("status", "")
         if status in ("sukses", "catatan"):
             rusak = (not _ada_routing_panel()
@@ -1950,14 +2178,16 @@ def _tanpa_komentar_shell(teks, fn):
 
 
 def _masalah_kontrak_routing_bahan(repo):
-    """Kontrak mode panel: setup bahan TIDAK boleh memanggil
-    apply-panel-routing.py default (tanpa --keep-bootstrap/
-    --no-restart) atau merestart roodyzain-panel di tengah Start
-    Installation — routing+restart akhir tanggung jawab panel.
-    Panggilan berbahaya hanya diterima bila bahan mengenal
-    penanda mode panel RZ_MODE_PANEL di kode (bukan komentar)
-    sebagai penjaga. Return daftar masalah."""
-    panggilan, ada_penjaga = [], False
+    """Kontrak mode panel per FILE: setup bahan TIDAK boleh
+    memanggil apply-panel-routing.py default (tanpa
+    --keep-bootstrap/--no-restart) atau merestart
+    roodyzain-panel di tengah Start Installation — routing+
+    restart akhir tanggung jawab panel. Panggilan berbahaya
+    hanya diterima bila file YANG SAMA mengenal penanda mode
+    panel RZ_MODE_PANEL di kode (bukan komentar) sebagai
+    penjaga; penjaga di file lain tidak membuktikan file ini
+    terjaga. Return daftar masalah."""
+    masalah = []
     for akar, dirs, files in os.walk(repo):
         dirs[:] = [d for d in dirs if d not in (".git", "__pycache__")]
         for fn in files:
@@ -1972,30 +2202,31 @@ def _masalah_kontrak_routing_bahan(repo):
             if "\x00" in teks:
                 continue
             bersih = _tanpa_komentar_shell(teks, fn)
-            if "RZ_MODE_PANEL" in bersih:
-                ada_penjaga = True
+            ada_penjaga = "RZ_MODE_PANEL" in bersih
             # Gabung baris lanjutan backslash sebelum menilai flag.
             logis = bersih.replace("\\\n", " ")
+            panggilan = []
             for ln in logis.splitlines():
                 if "apply-panel-routing" in ln and \
                         "--keep-bootstrap" not in ln and \
                         "--no-restart" not in ln and \
                         re.search(r"(python3?|bash|sh|exec|\./|\$)",
                                   ln):
-                    panggilan.append(
-                        "%s: %s" % (fn, ln.strip()[:120]))
+                    panggilan.append(ln.strip()[:120])
                 if re.search(r"systemctl\s+(restart|try-restart)\s+"
                              r"roodyzain-panel\b", ln) or \
                         re.search(r"service\s+roodyzain-panel\s+"
                                   r"restart\b", ln):
-                    panggilan.append(
-                        "%s: %s" % (fn, ln.strip()[:120]))
-    if panggilan and not ada_penjaga:
-        return ["setup bahan memanggil routing/restart panel "
-                "default tanpa --keep-bootstrap/--no-restart dan "
-                "tanpa penjaga RZ_MODE_PANEL (routing akhir "
-                "tanggung jawab panel): " + "; ".join(panggilan[:3])]
-    return []
+                    panggilan.append(ln.strip()[:120])
+            if panggilan and not ada_penjaga:
+                masalah.append(
+                    "setup bahan %s memanggil routing/restart "
+                    "panel default tanpa --keep-bootstrap/"
+                    "--no-restart dan tanpa penjaga RZ_MODE_PANEL "
+                    "di file yang sama (routing akhir tanggung "
+                    "jawab panel): %s"
+                    % (fn, "; ".join(panggilan[:3])))
+    return masalah
 
 
 def preflight_bahan(repo):
@@ -2196,7 +2427,9 @@ class Installer:
     def _persist(self, result, running):
         try:
             os.makedirs(DATA_DIR, exist_ok=True)
-            tmp = self._state_path() + ".tmp"
+            tmp = "%s.tmp-%d-%s" % (self._state_path(),
+                                    os.getpid(),
+                                    secrets.token_hex(4))
             with open(tmp, "w") as f:
                 json.dump({"running": running, "result": result,
                            "domain": self.domain, "pid": os.getpid(),
@@ -2205,8 +2438,9 @@ class Installer:
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp, self._state_path())
+            return True
         except OSError:
-            pass
+            return False
 
     def log(self, text, force=False):
         text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", str(text))
@@ -2223,8 +2457,13 @@ class Installer:
             text = ("[LOG DIPOTONG] Log instalasi melebihi 8 MB, "
                     "baris berikutnya tidak ditulis.")
         baris = text if text.endswith("\n") else text + "\n"
-        with open(self.log_path, "a", encoding="utf-8") as f:
-            f.write(baris)
+        try:
+            with open(self.log_path, "a", encoding="utf-8") as f:
+                f.write(baris)
+        except OSError:
+            # Log gagal ditulis (disk penuh/izin) tidak boleh
+            # membunuh instalasi/thread di tengah.
+            return
         self._log_bytes += len(baris.encode())
 
     def read_log(self, offset):
@@ -2334,15 +2573,23 @@ class Installer:
             self.final_result = self.result
             self.running = False
             # Result persisten DULU, restart panel paling akhir.
-            self._persist(self.result, False)
+            if not self._persist(self.result, False):
+                self.log("[BELUM LENGKAP] Result instalasi gagal "
+                         "ditulis persisten.", force=True)
             if self._work:
                 # Folder unduhan bahan unik per instalasi dibersihkan:
                 # tarball/repo basi tidak tertinggal di /tmp.
                 shutil.rmtree(self._work, ignore_errors=True)
                 self._work = ""
-            maint_release()
-            if restart_panel:
-                jadwal_restart_panel()
+            try:
+                # Pending + spawn watchdog SEBELUM maint dilepas:
+                # tidak ada jendela pekerjaan baru mulai di
+                # antara maint lepas dan watchdog pending.
+                # Watchdog sendiri menunggu flock maint.
+                if restart_panel:
+                    jadwal_restart_panel()
+            finally:
+                maint_release()
 
     def _snapshot_akun(self):
         """Snapshot akun/limitip/kuota SEBELUM setup bahan jalan.
@@ -2383,7 +2630,7 @@ class Installer:
                 "Snapshot akun sebelum instalasi gagal ditulis "
                 "(%s) — instalasi dihentikan sebelum ada yang "
                 "diubah." % e)
-        _prune_snapshot("roodyzain-backup-sebelum-install-")
+        _prune_snapshot("roodyzain-backup-sebelum-install-", aktif=path)
         self.log("Snapshot %d akun sebelum instalasi: %s"
                  % (len(akun), path))
         return akun, limitip, kuota
@@ -2448,7 +2695,7 @@ class Installer:
             # bootstrap ditutup padahal https 404).
             env["RZ_PANEL_REQUIRE_HTTPS_CHECK"] = "1"
         try:
-            r = run_pg(args, timeout=120, env=env)
+            r = run_pg(args, timeout=300, env=env)
             self.log((r.stdout + r.stderr).strip() or "routing selesai")
             return r.returncode == 0, \
                 "Bind panel dikembalikan" in (r.stdout + r.stderr)
@@ -2463,9 +2710,14 @@ class Installer:
         # Form instalasi cukup domain utama: nameserver DNSTT
         # diturunkan/dijaga custom lama di sini, ganti nameserver
         # sesudah instalasi lewat Edit Nameserver.
+        try:
+            dnstt_lama = (STATE.slowdns_info().get(
+                "dnstt_domain_actual")
+                or STATE._read("dnstt-domain"))
+        except Exception:
+            dnstt_lama = STATE._read("dnstt-domain")
         domain_dnstt = domain_dnstt_instalasi(
-            domain, STATE._read("domain"),
-            STATE._read("dnstt-domain"))
+            domain, STATE._read("domain"), dnstt_lama)
         if not valid_domain(domain_dnstt):
             raise StateError("Format domain DNSTT tidak valid "
                              "(IP literal tidak boleh).")
@@ -2628,7 +2880,7 @@ class Installer:
         # Setup anak di scope systemd terpisah (bukan cgroup
         # panel): restart panel di tengah tidak membunuh setup.
         args_setup, scope_setup, terpisah = bungkus_cgroup_terpisah(
-            ["flock", "-n", "-E", "99", INSTALL_LOCK,
+            ["flock", "-n", "-o", "-E", "99", INSTALL_LOCK,
              "bash", setup, "--background-run"], "setup-bahan")
         if terpisah:
             self.log("Setup bahan jalan di scope terpisah %s "
@@ -2647,7 +2899,18 @@ class Installer:
         import select as _select
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
         sisa_teks = ""
+        keluar_pada = None
         while True:
+            # Cek exit tiap iterasi: cucu setup yang memegang
+            # stdout (flock -o menutup fd lock di anak, tapi
+            # pipe bisa dipegang cucu) tidak boleh menahan loop
+            # sampai deadline 60 menit. Sesudah exit, drain
+            # output maks 2 detik lalu break.
+            if proc.poll() is not None:
+                if keluar_pada is None:
+                    keluar_pada = time.time()
+                elif time.time() - keluar_pada > 2:
+                    break
             sisa = deadline - time.time()
             if sisa <= 0:
                 hentikan_scope(scope_setup)
@@ -2666,8 +2929,9 @@ class Installer:
                 raise StateError(
                     "Installer bahan timeout 60 menit, process group "
                     "dimatikan.")
-            rlist, _, _ = _select.select([proc.stdout], [], [],
-                                         min(sisa, 5))
+            rlist, _, _ = _select.select(
+                [proc.stdout], [], [],
+                min(sisa, 0.5 if keluar_pada is not None else 5))
             if rlist:
                 chunk = os.read(proc.stdout.fileno(), 65536)
                 if not chunk:
@@ -2683,7 +2947,7 @@ class Installer:
                     if "BELUM LENGKAP" in ln or "BELUM AKTIF" in ln:
                         belum_lengkap = True
                     self.log(ln.rstrip("\r"))
-            elif proc.poll() is not None:
+            elif keluar_pada is not None:
                 break
         if sisa_teks.strip():
             if "BELUM LENGKAP" in sisa_teks or \
@@ -2721,8 +2985,15 @@ class Installer:
                 if marker_lama is None:
                     os.remove(_marker_path())
                 else:
-                    with open(_marker_path(), "wb") as fh:
+                    tmp_marker = "%s.tmp-%d-%s" % (
+                        _marker_path(), os.getpid(),
+                        secrets.token_hex(4))
+                    with open(tmp_marker, "wb") as fh:
                         fh.write(marker_lama)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    os.replace(tmp_marker, _marker_path())
+                    _reset_cache_bahan_live()
             except OSError:
                 pass
             raise StateError(
@@ -2734,8 +3005,24 @@ class Installer:
             # log bisa dibuka lewat https (config haproxy/nginx
             # mungkin sudah tertimpa bahan), tanpa menutup bind
             # dan tanpa restart panel.
-            self.log("Installer bahan gagal (rc=%d): UDPGW, hapus "
-                     "menu, dan sinkron akun dilewati." % rc)
+            self.log("Installer bahan gagal (rc=%d): UDPGW dan "
+                     "hapus menu dilewati, tapi DB akun yang "
+                     "hilang ditimpa setup tetap dipulihkan + "
+                     "disinkron sebelum routing." % rc)
+            for m in self._pulihkan_db_hilang(
+                    akun_lama, limitip_lama, kuota_lama):
+                self.log("[BELUM LENGKAP] Pulihkan DB sesudah "
+                         "setup gagal: %s" % m)
+            try:
+                laporan_gagal = STATE.sync_accounts_to_config()
+                for baris in _baris_laporan_sinkron(laporan_gagal):
+                    self.log(baris)
+                if not laporan_gagal.get("complete"):
+                    self.log("[BELUM LENGKAP] Sinkron akun sesudah "
+                             "setup gagal belum lengkap.")
+            except Exception as e:
+                self.log("[BELUM LENGKAP] Sinkron akun sesudah "
+                         "setup gagal error: %s" % e)
             self.log("Memasang routing panel /panel/ "
                      "(bootstrap tetap terbuka)...")
             self._routing(keep_bootstrap=True)
@@ -2853,22 +3140,37 @@ class Installer:
             result = "sukses"
         # Result persisten sebelum routing/restart.
         self.result = result
-        self._persist(result, True)
+        if not self._persist(result, True):
+            catatan_belum.append(
+                "result instalasi gagal ditulis persisten")
+            self.log("[BELUM LENGKAP] Result instalasi gagal "
+                     "ditulis persisten.")
+            result = "selesai dengan catatan (belum lengkap)"
+            self.result = result
         # Routing + restart panel PALING AKHIR.
         self.log("Memasang routing panel /panel/...")
         routing_ok, perlu_restart = self._routing()
         if not routing_ok:
-            tulis_marker_bahan("belum_lengkap", domain)
+            marker_ok = tulis_marker_bahan("belum_lengkap", domain)
             self._penutup(
                 "⚠️ BAHAN TERPASANG, ROUTING PANEL GAGAL",
                 "Panel bisa 404 lewat domain; bootstrap tidak "
                 "ditutup, buka panel lewat IP:port dan perbaiki "
-                "routing. Lihat log di atas.")
+                "routing. Lihat log di atas.%s"
+                % ("" if marker_ok else
+                   " Marker belum_lengkap juga gagal ditulis."))
             return "gagal (routing panel)", False
         # Marker selesai hanya sesudah sukses penuh routing+healthz;
-        # belum lengkap dicatat apa adanya, bukan sukses.
+        # belum lengkap dicatat apa adanya, bukan sukses. Marker
+        # gagal ditulis = belum lengkap, banner tidak boleh hijau.
+        status_marker = ("belum_lengkap" if catatan_belum else
+                         "catatan" if catatan_ns else "sukses")
+        if not tulis_marker_bahan(status_marker, domain):
+            catatan_belum.append("marker bahan gagal ditulis")
+            result = "selesai dengan catatan (belum lengkap)"
+            self.result = result
+            self._persist(result, True)
         if catatan_belum:
-            tulis_marker_bahan("belum_lengkap", domain)
             self._penutup(
                 "⚠️ INSTALASI SELESAI DENGAN CATATAN (BELUM LENGKAP)",
                 "Belum lengkap: %s.%s Panel: https://%s/panel/"
@@ -2876,13 +3178,11 @@ class Installer:
                    (" Catatan: %s." % "; ".join(catatan_ns))
                    if catatan_ns else "", panel_domain))
         elif catatan_ns:
-            tulis_marker_bahan("catatan", domain)
             self._penutup(
                 "⚠️ INSTALASI SELESAI DENGAN CATATAN",
                 "Catatan: %s. Panel: https://%s/panel/"
                 % ("; ".join(catatan_ns), panel_domain))
         else:
-            tulis_marker_bahan("sukses", domain)
             self._penutup("✅ INSTALASI SELESAI",
                           "Panel: https://%s/panel/" % panel_domain)
         # Restart panel selalu sesudah routing sukses: bind env
@@ -2890,6 +3190,75 @@ class Installer:
         # yang jalan (env bisa sudah 127.0.0.1 tapi proses lama
         # masih bind 0.0.0.0 — bootstrap terbuka diam-diam).
         return result, True
+
+
+def reconcile_marker_berjalan(tunggu_detik=1800):
+    """Panel restart di tengah Start Installation (marker
+    berjalan, thread Installer mati): tunggu bahan/install-
+    panel/watchdog bebas, ambil maint, hapus menu terminal,
+    pasang routing --no-restart, lalu marker jujur dari cek
+    live (catatan bila lengkap, belum_lengkap bila tidak).
+    Routing sukses + bahan lengkap = restart panel watchdog
+    supaya bind bootstrap benar-benar tertutup di proses baru.
+    Return True bila reconcile jalan."""
+    if DRY_RUN or STATE.mock:
+        return False
+    if _marker_bahan().get("status") != "berjalan":
+        return False
+    batas = time.time() + tunggu_detik
+    while time.time() < batas:
+        if not (bahan_masih_berjalan()
+                or install_panel_masih_berjalan()
+                or watchdog_masih_pending()
+                or INSTALLER.running or JOB.running):
+            break
+        time.sleep(10)
+    else:
+        _tulis_watchdog_log(
+            "reconcile marker berjalan: bahan/watchdog tidak "
+            "bebas, dilewati")
+        return False
+    try:
+        maint_acquire("reconcile marker berjalan")
+    except StateError:
+        return False
+    restart = False
+    try:
+        if _marker_bahan().get("status") != "berjalan":
+            return False
+        if bahan_masih_berjalan() or \
+                install_panel_masih_berjalan():
+            return False
+        hapus_menu_terminal()
+        routing = os.path.join(BASE_DIR, "apply-panel-routing.py")
+        routing_ok = False
+        if os.path.isfile(routing):
+            env = _env_tanpa_secret()
+            for kunci in ("RZ_PANEL_HEALTHZ_URL",
+                          "RZ_PANEL_HTTPS_HEALTHZ_URL",
+                          "RZ_PANEL_SKIP_HTTPS_CHECK"):
+                env.pop(kunci, None)
+            env["RZ_PANEL_REQUIRE_HTTPS_CHECK"] = "1"
+            try:
+                r = run_pg(["python3", routing, "--no-restart"],
+                           timeout=300, env=env)
+                routing_ok = r.returncode == 0
+            except Exception as e:
+                _tulis_watchdog_log(
+                    "reconcile routing gagal: %s" % e)
+        _reset_cache_bahan_live()
+        lengkap = routing_ok and _bahan_lengkap_live()
+        tulis_marker_bahan(
+            "catatan" if lengkap else "belum_lengkap",
+            STATE._read("domain").strip().lower())
+        restart = lengkap
+        return True
+    finally:
+        try:
+            if restart:
+                jadwal_restart_panel()
+        finally:
+            maint_release()
 
 
 def _baris_laporan_sinkron(laporan):
@@ -2945,7 +3314,13 @@ def jadwal_restart_panel(jalankan=True):
     MainPID harus berubah (healthz proses lama yang gagal
     direstart tidak membuktikan bind bootstrap sudah tertutup);
     gagal = bind env dikembalikan 0.0.0.0 + restart lagi supaya
-    panel tetap bisa dibuka lewat IP:port untuk memperbaiki."""
+    panel tetap bisa dibuka lewat IP:port untuk memperbaiki.
+    Pending per jenis+token ditandai dan watchdog di-spawn
+    (dicek poll, fallback tanpa scope) oleh pemanggil SEBELUM
+    maint dilepas. Script unik per spawn, systemctl timeout
+    120, flock maint gagal = log watchdog.log + pending
+    diperpanjang + retry, bukan hapus pending diam-diam.
+    Return path script, atau False bila spawn gagal total."""
     try:
         port = int(os.environ.get("RZ_PANEL_PORT", "3000"))
         if not 1 <= port <= 65535:
@@ -2954,35 +3329,38 @@ def jadwal_restart_panel(jalankan=True):
         port = 3000
     env_file = os.environ.get("RZ_PANEL_ENV",
                               "/etc/roodyzain-panel/panel.env")
-    watchdog = os.path.join(DATA_DIR, "restart-watchdog.sh")
+    token = tandai_watchdog_pending("restart-panel") \
+        if jalankan else secrets.token_hex(8)
+    watchdog = os.path.join(
+        DATA_DIR, "restart-watchdog-%s.sh" % (token or "tanpa-token"))
     try:
         os.makedirs(DATA_DIR, exist_ok=True)
         with open(watchdog, "w") as f:
             f.write(
                 "#!/bin/bash\n"
-                # Pegang flock pemeliharaan selama restart/
-                # rollback: pekerjaan baru tidak ditimpa di
-                # tengah; gagal dapat lock 3 menit = batal,
-                # jangan restart di tengah pekerjaan orang.
-                "exec 9>%s\n"
-                "if ! flock -w 180 9; then rm -f %s; exit 1; fi\n"
-                "pid_lama=$(systemctl show -p MainPID --value "
-                "roodyzain-panel 2>/dev/null || echo 0)\n"
+                + _watchdog_bash_helpers("restart-panel", token)
+                + "if ! ambil_maint; then exit 1; fi\n"
+                "pid_lama=$(timeout 120 systemctl show -p MainPID "
+                "--value roodyzain-panel 2>/dev/null || echo 0)\n"
                 "sleep 3\n"
-                "systemctl restart roodyzain-panel\n"
+                "timeout 120 systemctl restart roodyzain-panel\n"
                 "for i in $(seq 1 15); do\n"
                 "  body=$(curl -fsS --max-time 3 "
                 "\"http://127.0.0.1:%d/panel/healthz\" "
                 "2>/dev/null || true)\n"
-                "  pid_baru=$(systemctl show -p MainPID --value "
-                "roodyzain-panel 2>/dev/null || echo 0)\n"
+                "  pid_baru=$(timeout 120 systemctl show -p "
+                "MainPID --value roodyzain-panel 2>/dev/null "
+                "|| echo 0)\n"
                 "  case \"$body\" in ok|\"ok \"*)\n"
-                "    if [ -n \"$pid_baru\" ] && [ \"$pid_baru\" != \"0\" ]"
-                " && [ \"$pid_baru\" != \"$pid_lama\" ]; "
-                "then rm -f %s; exit 0; fi;;\n"
+                "    if [ -n \"$pid_baru\" ] && "
+                "[ \"$pid_baru\" != \"0\" ] && "
+                "[ \"$pid_baru\" != \"$pid_lama\" ]; "
+                "then hapus_pending; exit 0; fi;;\n"
                 "  esac\n"
                 "  sleep 2\n"
                 "done\n"
+                "catat_wd \"panel tidak menjawab sesudah restart, "
+                "bootstrap dibuka lagi\"\n"
                 "# Panel tidak menjawab sesudah restart: buka lagi\n"
                 "# bootstrap supaya admin tidak terkunci di luar.\n"
                 "python3 - %s <<'PYEOF'\n"
@@ -3008,36 +3386,33 @@ def jadwal_restart_panel(jalankan=True):
                 "os.chmod(tmp, 0o600)\n"
                 "os.replace(tmp, path)\n"
                 "PYEOF\n"
-                "systemctl restart roodyzain-panel\n"
-                "rm -f %s\n"
-                % (shlex.quote(MAINT_LOCK),
-                   shlex.quote(_watchdog_pending_path()), port,
-                   shlex.quote(_watchdog_pending_path()),
-                   shlex.quote(env_file),
-                   shlex.quote(_watchdog_pending_path())))
-        if jalankan:
-            tandai_watchdog_pending("restart-panel")
-            # Scope terpisah: restart panel tidak membunuh
-            # watchdog rollback-nya sendiri.
-            args_wd, _scope, _terpisah = bungkus_cgroup_terpisah(
-                ["bash", watchdog], "restart-watchdog")
-            subprocess.Popen(args_wd,
-                             start_new_session=True,
-                             stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL)
-        return watchdog
-    except OSError:
+                "timeout 120 systemctl restart roodyzain-panel\n"
+                "hapus_pending\n"
+                % (port, shlex.quote(env_file)))
+        if not jalankan:
+            return watchdog
+        if _spawn_watchdog(["bash", watchdog], "restart-watchdog"):
+            return watchdog
+        _tulis_watchdog_log(
+            "watchdog restart-panel gagal spawn total, pending "
+            "dihapus pemiliknya")
+        hapus_watchdog_pending("restart-panel", token)
+        return False
+    except OSError as e:
         if not jalankan:
             raise
-        tandai_watchdog_pending("restart-panel")
-        args_wd, _scope, _terpisah = bungkus_cgroup_terpisah(
-            ["bash", "-c", "sleep 3; systemctl restart "
-             "roodyzain-panel; rm -f "
-             + shlex.quote(_watchdog_pending_path())],
-            "restart-watchdog")
-        subprocess.Popen(
-            args_wd, start_new_session=True,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _tulis_watchdog_log(
+            "script watchdog restart gagal ditulis (%s), "
+            "fallback restart langsung" % e)
+        fallback = (
+            _watchdog_bash_helpers("restart-panel", token)
+            + "sleep 3; timeout 120 systemctl restart "
+              "roodyzain-panel; hapus_pending")
+        if _spawn_watchdog(["bash", "-c", fallback],
+                           "restart-watchdog"):
+            return watchdog
+        hapus_watchdog_pending("restart-panel", token)
+        return False
 
 
 def isi_unit_panel(teks, app_dir, env_dir):
@@ -3143,11 +3518,14 @@ class Job:
             self.log("[GAGAL] %s" % e)
         finally:
             self.running = False
-            maint_release()
-            # Restart panel (update/restore) paling akhir, sesudah
-            # log hasil tertulis — tidak memotong log di tengah.
-            if restart_panel:
-                jadwal_restart_panel()
+            try:
+                # Pending + spawn watchdog SEBELUM maint dilepas
+                # (race pekerjaan baru); restart paling akhir
+                # sesudah log hasil tertulis.
+                if restart_panel:
+                    jadwal_restart_panel()
+            finally:
+                maint_release()
 
     def log(self, text):
         text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", str(text))
@@ -3156,10 +3534,11 @@ class Job:
         try:
             if os.path.getsize(self.log_path) > 2 * 1024 * 1024:
                 return
+            with open(self.log_path, "a", encoding="utf-8") as f:
+                f.write(text if text.endswith("\n")
+                        else text + "\n")
         except OSError:
             pass
-        with open(self.log_path, "a", encoding="utf-8") as f:
-            f.write(text if text.endswith("\n") else text + "\n")
 
     def read(self):
         try:
@@ -3359,14 +3738,22 @@ def backup_dir():
     return os.environ.get("RZ_BACKUP_DIR", "/root")
 
 
-def _prune_snapshot(prefix, keep=3):
+def _prune_snapshot(prefix, keep=3, aktif=None):
     """Snapshot otomatis tidak menumpuk sampai disk penuh:
-    simpan `keep` terbaru per prefix."""
+    simpan `keep` terbaru per prefix. Backup aktif (yang baru
+    dibuat/dipakai rollback) tidak pernah ikut ter-prune walau
+    namanya terlama (jam server mundur)."""
     try:
         files = sorted(
             f for f in os.listdir(backup_dir())
             if f.startswith(prefix) and f.endswith(".tar.gz"))
-        for f in files[:-keep] if len(files) > keep else []:
+        nama_aktif = os.path.basename(aktif) if aktif else ""
+        lain = [f for f in files if f != nama_aktif]
+        simpan_lain = max(0, keep - (1 if nama_aktif in files
+                                     else 0))
+        for f in lain[:-simpan_lain] if simpan_lain \
+                and len(lain) > simpan_lain else \
+                (lain if not simpan_lain else []):
             try:
                 os.remove(os.path.join(backup_dir(), f))
             except OSError:
@@ -3472,7 +3859,7 @@ def restore_backup_file(path, root="/", routing=True, sync_fn=None,
             raise StateError(
                 "Snapshot sebelum restore gagal ditulis (%s) — "
                 "restore dibatalkan sebelum ada yang diubah." % e)
-        _prune_snapshot("roodyzain-backup-sebelum-restore-")
+        _prune_snapshot("roodyzain-backup-sebelum-restore-", aktif=snap)
     state_dest = STATE.dir if root == "/" else os.path.join(
         root, "etc", "xray")
     terpasang = ekstrak_tar_aman(
@@ -3578,7 +3965,7 @@ def restore_backup_file(path, root="/", routing=True, sync_fn=None,
                               "RZ_PANEL_SKIP_HTTPS_CHECK"):
                     env_routing.pop(kunci, None)
                 r = run_pg(["python3", routing_py, "--no-restart"],
-                           timeout=120, env=env_routing)
+                           timeout=300, env=env_routing)
                 hasil.append((r.stdout + r.stderr).strip()
                              or "routing selesai")
                 if r.returncode != 0:
@@ -3698,6 +4085,10 @@ def _scheduler():
         time.sleep(3600)
 
 LOGIN_FAILS = {}
+LOGIN_LOCK = threading.Lock()
+# Maks 2 verifikasi password (PBKDF2) bersamaan: banjir login
+# tidak menghabiskan CPU panel 1 core.
+LOGIN_SEMAPHORE = threading.BoundedSemaphore(2)
 
 
 # ---------------------------------------------------------------- halaman
@@ -3781,7 +4172,8 @@ def esc(s):
     return html.escape(str(s), quote=True)
 
 
-def page(title, body, active="", flash="", flash_err=False):
+def page(title, body, active="", flash="", flash_err=False,
+         tanpa_cek_bahan=False):
     nav_items = [("", "⌂", "Dashboard"), ("buat", "＋", "Buat"),
                  ("akun", "☰", "Akun"), ("slowdns", "◉", "SlowDNS"),
                  ("features", "✦", "Features"),
@@ -3803,8 +4195,9 @@ def page(title, body, active="", flash="", flash_err=False):
             % (esc(title), THEME_CSS.get(STATE.theme_get(),
                                          THEME_CSS["kotak-teal"]),
                CSS, esc(STATE.domain()),
-               "Bahan terinstall" if bahan_terinstall()
-               else "Belum install bahan — Start Installation",
+               "Login panel" if tanpa_cek_bahan else
+               ("Bahan terinstall" if bahan_terinstall()
+                else "Belum install bahan — Start Installation"),
                flash_html, body, nav))
 
 
@@ -4054,7 +4447,15 @@ class Handler(BaseHTTPRequestHandler):
     def check_csrf(self, sid, form):
         return hmac.compare_digest(form.get("csrf", ""), csrf_token(sid))
 
+    def _client_loopback(self):
+        return self.client_address[0] in ("127.0.0.1", "::1")
+
     def _proto_proxy(self):
+        # X-Forwarded-Proto hanya dipercaya dari proxy loopback
+        # (HAProxy/Nginx lokal); klien publik bootstrap bisa
+        # memalsukan header ini.
+        if not self._client_loopback():
+            return ""
         return (self.headers.get("X-Forwarded-Proto") or "") \
             .split(",")[0].strip().lower()
 
@@ -4063,16 +4464,12 @@ class Handler(BaseHTTPRequestHandler):
             .strip().lower()
 
     def _https_diketahui(self):
-        """HTTPS terbukti untuk request ini: proxy menyatakan
-        https, atau bahan sudah sukses/catatan dan Host adalah
-        domain utama/kedua (bootstrap IP:3000 sebelum bahan
-        sukses tetap HTTP supaya admin tidak terkunci)."""
-        if self._proto_proxy() == "https":
-            return True
-        if _marker_bahan().get("status") in ("sukses", "catatan"):
-            return self._host() in (STATE.domain(),
-                                    STATE.domain2())
-        return False
+        """HTTPS terbukti HANYA bila proxy loopback menyatakan
+        proto https. Host/marker saja tidak cukup: cookie
+        Secure di koneksi HTTP bootstrap membuat admin
+        terkunci, header palsu dari publik tidak dipercaya."""
+        return self._client_loopback() and \
+            self._proto_proxy() == "https"
 
     def _cookie_secure(self):
         return "; Secure" if self._https_diketahui() else ""
@@ -4421,30 +4818,47 @@ IP tidak ditampilkan. Isi halaman HTTPS tidak tercatat (terenkripsi).</p></secti
 <p class="mut" style="margin-top:10px">Password saja, tanpa username</p>
 </section>""" % (('<div class="flash err">%s</div>' % esc(error))
                  if error else "")
-        self.send_html(page("Login", body))
+        self.send_html(page("Login", body, tanpa_cek_bahan=True))
 
     def login_submit(self, form):
         ip = self.client_address[0]
         if ip in ("127.0.0.1", "::1"):
             # Di belakang HAProxy/Nginx semua klien terbaca
-            # 127.0.0.1: pakai X-Real-IP dari nginx supaya satu
-            # penyerang tidak mengunci login admin.
+            # 127.0.0.1: pakai X-Real-IP dari proxy loopback
+            # supaya satu penyerang tidak mengunci login admin.
             real = (self.headers.get("X-Real-IP") or "").strip()
             if re.match(r"^[0-9a-fA-F:.]+$", real):
                 ip = real
         now = time.time()
-        fails = [t for t in LOGIN_FAILS.get(ip, []) if now - t < 300]
-        if len(fails) >= 10:
-            return self.login_page("Terlalu banyak gagal. Tunggu 5 menit.")
-        if check_password(form.get("password", "")):
-            LOGIN_FAILS.pop(ip, None)
-            cookie = ("rz_session=%s; Path=/panel; Max-Age=%d; HttpOnly; "
-                      "SameSite=Lax%s" % (make_session(),
-                                          7 * 24 * 3600,
-                                          self._cookie_secure()))
+        # Percobaan dicatat SEBELUM PBKDF2 (di bawah lock):
+        # banjir paralel tidak bisa melewati rate-limit dengan
+        # semua request membaca hitungan lama bersamaan.
+        with LOGIN_LOCK:
+            fails = [t for t in LOGIN_FAILS.get(ip, [])
+                     if now - t < 300]
+            fails.append(now)
+            LOGIN_FAILS[ip] = fails
+            terlalu_banyak = len(fails) > 10
+        if terlalu_banyak:
+            return self.login_page(
+                "Terlalu banyak gagal. Tunggu 5 menit.")
+        if not LOGIN_SEMAPHORE.acquire(blocking=False):
+            return self.login_page(
+                "Terlalu banyak percobaan login bersamaan. "
+                "Coba lagi sebentar.")
+        try:
+            password_benar = check_password(
+                form.get("password", ""))
+        finally:
+            LOGIN_SEMAPHORE.release()
+        if password_benar:
+            with LOGIN_LOCK:
+                LOGIN_FAILS.pop(ip, None)
+            cookie = ("rz_session=%s; Path=/panel; Max-Age=%d; "
+                      "HttpOnly; SameSite=Lax%s"
+                      % (make_session(), 7 * 24 * 3600,
+                         self._cookie_secure()))
             return self.redirect("/panel/", {"Set-Cookie": cookie})
-        fails.append(now)
-        LOGIN_FAILS[ip] = fails
         return self.login_page("Password salah.")
 
     def dashboard(self, flash=""):
@@ -4743,10 +5157,10 @@ document.querySelectorAll('[data-copy]').forEach(function(b){
         # hanya terisi bila pasangan forward :5353 + inbound
         # vless-dnstt lengkap; kosong = jangan tampilkan domain
         # basi/file state, jelaskan kenapa outputnya tidak ada.
-        if sd.get("dnstt_ready") and sd["dnstt_domain"]:
+        if sd.get("dnstt_ready") and dnstt_ns:
             rows.append('<div class="row"><span>DNSTT DeemXray</span>'
                         '<span class="mut">%s • type CAA</span></div>'
-                        % esc(sd["dnstt_domain"]))
+                        % esc(dnstt_ns))
         else:
             rows.append('<div class="row"><span>DNSTT DeemXray</span>'
                         '<span class="bad">● forward :5353 / inbound '
@@ -4775,8 +5189,7 @@ document.querySelectorAll('[data-copy]').forEach(function(b){
             '<div class="row"><span>NS %s</span><span class="mut">'
             '→ %s</span></div>' % (esc(n), esc(dom))
             for n in (hc_ns, x1ft_ns, ns1ft_ns,
-                      sd["dnstt_domain"] if sd.get("dnstt_ready")
-                      else "",
+                      dnstt_ns,
                       surya_ns if sd.get("surya_loopback")
                       else "") if n)
         edit = ""
@@ -5171,7 +5584,16 @@ port 7100-7600. Output akun SSH menampilkan UDPGW.</p>
         bind = os.environ.get("RZ_PANEL_BIND", "127.0.0.1")
         host = "127.0.0.1" if bind in ("0.0.0.0", "::", "") else bind
         port = os.environ.get("RZ_PANEL_PORT", "3000")
-        watchdog = os.path.join(DATA_DIR, "update-watchdog.sh")
+        # Pending per jenis+token ditandai sebelum swap (JOB
+        # memegang maint; spawn watchdog sesudah swap juga
+        # sebelum maint dilepas Job). Script unik per spawn.
+        token_update = tandai_watchdog_pending(
+            "update-panel", detik=300)
+        watchdog = os.path.join(
+            DATA_DIR, "update-watchdog-%s.sh"
+            % (token_update or "tanpa-token"))
+        env_file_wd = os.environ.get(
+            "RZ_PANEL_ENV", "/etc/roodyzain-panel/panel.env")
         try:
             for fn in files:
                 shutil.copy2(os.path.join(src, fn),
@@ -5186,51 +5608,118 @@ port 7100-7600. Output akun SSH menampilkan UDPGW.</p>
             with open(os.path.join(staging, "unit-baru.service"),
                       "w", encoding="utf-8") as f:
                 f.write(unit_baru)
-            # Watchdog rollback siap sebelum swap: pegang flock
-            # maint, healthz versi baru harus menjawab sesudah
-            # restart; gagal = file+unit lama dikembalikan +
-            # daemon-reload + restart lagi.
+            # Watchdog rollback siap sebelum swap: healthz versi
+            # baru harus menjawab sesudah restart; gagal =
+            # file+unit lama dikembalikan, healthz versi lama
+            # diverifikasi, routing --no-restart + restart sekali
+            # lagi menutup bootstrap; bind dibuka HANYA bila
+            # rollback itu gagal. systemctl timeout 120.
             with open(watchdog, "w") as f:
                 f.write(
                     "#!/bin/bash\n"
-                    # Lock diambil hanya sebelum rollback, bukan
-                    # selama menunggu: watchdog restart panel
-                    # harus bisa restart dulu supaya healthz
-                    # versi baru menjawab.
-                    "sleep 15\n"
-                    "for i in $(seq 1 15); do\n"
-                    "  body=$(curl -fsS --max-time 3 "
-                    "\"http://%s:%s/panel/healthz\" 2>/dev/null || true)\n"
-                    "  if [ \"$body\" = \"ok v%s\" ]; then "
-                    "rm -f %s; exit 0; fi\n"
-                    "  sleep 2\n"
-                    "done\n"
-                    "exec 9>%s\n"
-                    "if ! flock -w 180 9; then rm -f %s; exit 1; fi\n"
-                    "body=$(curl -fsS --max-time 3 "
-                    "\"http://%s:%s/panel/healthz\" 2>/dev/null || true)\n"
-                    "if [ \"$body\" = \"ok v%s\" ]; then "
-                    "rm -f %s; exit 0; fi\n"
-                    "for fn in panel.py rzstate.py "
-                    "apply-panel-routing.py install-panel.sh "
-                    "roodyzain-panel.service VERSION README.md; do\n"
-                    "  [ -f \"%s/$fn\" ] && cp \"%s/$fn\" \"%s/$fn\"\n"
-                    "done\n"
-                    "if [ -f \"%s/unit-lama.service\" ]; then "
-                    "cp \"%s/unit-lama.service\" \"%s\"; "
-                    "else rm -f \"%s\"; fi\n"
-                    "systemctl daemon-reload 2>/dev/null || true\n"
-                    "systemctl restart roodyzain-panel\n"
-                    "rm -f %s\n"
-                    % (host, port, versi_baru,
-                       shlex.quote(_watchdog_pending_path()),
-                       shlex.quote(MAINT_LOCK),
-                       shlex.quote(_watchdog_pending_path()),
-                       host, port, versi_baru,
-                       shlex.quote(_watchdog_pending_path()),
-                       backup, backup, BASE_DIR,
-                       backup, backup, unit_dest, unit_dest,
-                       shlex.quote(_watchdog_pending_path())))
+                    + _watchdog_bash_helpers("update-panel",
+                                             token_update)
+                    + "APP_DIR=%s\nBACKUP_DIR=%s\n"
+                      "UNIT_DEST=%s\nENV_FILE_WD=%s\n"
+                      "healthz_versi() {\n"
+                      "  body=$(curl -fsS --max-time 3 "
+                      "\"http://%s:%s/panel/healthz\" "
+                      "2>/dev/null || true)\n"
+                      "  [ \"$body\" = \"ok v$1\" ]\n"
+                      "}\n"
+                      "sleep 15\n"
+                      "for i in $(seq 1 15); do\n"
+                      "  if healthz_versi %s; then "
+                      "hapus_pending; exit 0; fi\n"
+                      "  sleep 2\n"
+                      "done\n"
+                      "if ! ambil_maint; then exit 1; fi\n"
+                      "if healthz_versi %s; then "
+                      "hapus_pending; exit 0; fi\n"
+                      "catat_wd \"update panel healthz versi baru "
+                      "gagal, rollback ke backup\"\n"
+                      "for fn in panel.py rzstate.py "
+                      "apply-panel-routing.py install-panel.sh "
+                      "roodyzain-panel.service VERSION README.md; "
+                      "do\n"
+                      "  [ -f \"$BACKUP_DIR/$fn\" ] && "
+                      "cp \"$BACKUP_DIR/$fn\" \"$APP_DIR/$fn\"\n"
+                      "done\n"
+                      "if [ -f \"$BACKUP_DIR/unit-lama.service\" ]; "
+                      "then cp \"$BACKUP_DIR/unit-lama.service\" "
+                      "\"$UNIT_DEST\"; "
+                      "else rm -f \"$UNIT_DEST\"; fi\n"
+                      "timeout 120 systemctl daemon-reload "
+                      "2>/dev/null || true\n"
+                      "timeout 120 systemctl restart "
+                      "roodyzain-panel\n"
+                      "versi_lama=$(cat \"$BACKUP_DIR/VERSION\" "
+                      "2>/dev/null || echo \"\")\n"
+                      "rollback_ok=0\n"
+                      "for i in $(seq 1 15); do\n"
+                      "  if healthz_versi \"$versi_lama\"; then "
+                      "rollback_ok=1; break; fi\n"
+                      "  sleep 2\n"
+                      "done\n"
+                      "if [ \"$rollback_ok\" = \"1\" ]; then\n"
+                      "  # Versi lama sehat: routing menutup bind "
+                      "bootstrap, restart sekali lagi supaya "
+                      "efektif di proses jalan.\n"
+                      "  if timeout 300 python3 "
+                      "\"$APP_DIR/apply-panel-routing.py\" "
+                      "--no-restart >>\"$WDLOG\" 2>&1; then\n"
+                      "    timeout 120 systemctl restart "
+                      "roodyzain-panel\n"
+                      "    rollback_ok=0\n"
+                      "    for i in $(seq 1 15); do\n"
+                      "      if healthz_versi \"$versi_lama\"; "
+                      "then rollback_ok=1; break; fi\n"
+                      "      sleep 2\n"
+                      "    done\n"
+                      "  else\n"
+                      "    rollback_ok=0\n"
+                      "    catat_wd \"rollback update: routing "
+                      "--no-restart gagal\"\n"
+                      "  fi\n"
+                      "fi\n"
+                      "if [ \"$rollback_ok\" != \"1\" ]; then\n"
+                      "  catat_wd \"rollback update gagal, "
+                      "bootstrap dibuka lagi\"\n"
+                      "  python3 - \"$ENV_FILE_WD\" <<'PYEOF'\n"
+                      "import os, sys\n"
+                      "path = sys.argv[1]\n"
+                      "try:\n"
+                      "    lines = open(path).read()"
+                      ".splitlines(True)\n"
+                      "except OSError:\n"
+                      "    lines = []\n"
+                      "out, seen = [], False\n"
+                      "for ln in lines:\n"
+                      "    if ln.strip().startswith("
+                      "'RZ_PANEL_BIND='):\n"
+                      "        if not seen:\n"
+                      "            out.append("
+                      "'RZ_PANEL_BIND=0.0.0.0\\n')\n"
+                      "            seen = True\n"
+                      "    else:\n"
+                      "        out.append(ln)\n"
+                      "if not seen:\n"
+                      "    out.append('RZ_PANEL_BIND=0.0.0.0\\n')\n"
+                      "tmp = path + '.tmp-watchdog'\n"
+                      "with open(tmp, 'w') as fh:\n"
+                      "    fh.write(''.join(out))\n"
+                      "os.chmod(tmp, 0o600)\n"
+                      "os.replace(tmp, path)\n"
+                      "PYEOF\n"
+                      "  timeout 120 systemctl restart "
+                      "roodyzain-panel\n"
+                      "fi\n"
+                      "hapus_pending\n"
+                    % (shlex.quote(BASE_DIR), shlex.quote(backup),
+                       shlex.quote(unit_dest),
+                       shlex.quote(env_file_wd), host, port,
+                       shlex.quote(versi_baru),
+                       shlex.quote(versi_baru)))
             r = run_pg(["bash", "-n", watchdog], timeout=30)
             if r.returncode != 0:
                 raise StateError("Watchdog rollback update tidak "
@@ -5238,6 +5727,7 @@ port 7100-7600. Output akun SSH menampilkan UDPGW.</p>
                                  "swap.")
         except BaseException:
             shutil.rmtree(staging, ignore_errors=True)
+            hapus_watchdog_pending("update-panel", token_update)
             raise
 
         def _rollback_swap():
@@ -5280,28 +5770,35 @@ port 7100-7600. Output akun SSH menampilkan UDPGW.</p>
         except BaseException as e:
             _rollback_swap()
             shutil.rmtree(staging, ignore_errors=True)
+            hapus_watchdog_pending("update-panel", token_update)
             if isinstance(e, StateError):
                 raise
             raise StateError(
                 "Swap update panel gagal (%s), sudah di-rollback "
                 "penuh ke versi lama." % e)
         shutil.rmtree(staging, ignore_errors=True)
-        # Watchdog (sudah siap sebelum swap) jalan di scope
-        # terpisah + pending: restart panel tidak membunuhnya,
-        # pekerjaan baru ditolak selama jendela rollback.
-        tandai_watchdog_pending("update-panel", detik=300)
-        args_wd, _scope, _terpisah = bungkus_cgroup_terpisah(
-            ["bash", watchdog], "update-watchdog")
-        subprocess.Popen(args_wd, start_new_session=True,
-                         stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL)
-        # Backup update lama tidak menumpuk: simpan 3 terbaru
-        # (yang barusan dibuat untuk watchdog termasuk di dalamnya).
+        # Watchdog spawn dicek (poll singkat + fallback tanpa
+        # scope) sebelum maint Job dilepas. Spawn gagal total =
+        # rollback swap saat itu juga + pending dihapus
+        # pemiliknya, jangan tinggalkan versi baru tanpa
+        # watchdog rollback.
+        if not _spawn_watchdog(["bash", watchdog],
+                               "update-watchdog"):
+            _rollback_swap()
+            hapus_watchdog_pending("update-panel", token_update)
+            raise StateError(
+                "Watchdog rollback update gagal dijalankan — "
+                "update di-rollback penuh ke versi lama saat itu "
+                "juga.")
+        # Backup update lama tidak menumpuk: simpan 3 terbaru,
+        # backup aktif watchdog ini tidak pernah ter-prune.
         try:
             lama = sorted(
                 d for d in os.listdir(DATA_DIR)
                 if d.startswith("backup-panel-"))
-            for d in lama[:-3] if len(lama) > 3 else []:
+            nama_aktif = os.path.basename(backup)
+            lain = [d for d in lama if d != nama_aktif]
+            for d in lain[:-2] if len(lain) > 2 else []:
                 shutil.rmtree(os.path.join(DATA_DIR, d),
                               ignore_errors=True)
         except OSError:
@@ -5537,6 +6034,8 @@ def main():
     # lewat jalur terkunci: badge dan port tidak menunggu login
     # pertama sesudah update panel.
     threading.Thread(target=perbaiki_marker_bahan,
+                     daemon=True).start()
+    threading.Thread(target=reconcile_marker_berjalan,
                      daemon=True).start()
     threading.Thread(target=_update_watcher, daemon=True).start()
     threading.Thread(target=_scheduler, daemon=True).start()

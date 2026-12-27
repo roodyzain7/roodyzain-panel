@@ -23,6 +23,8 @@ import signal
 import string
 import subprocess
 import tempfile
+import threading
+import time
 import uuid
 from datetime import date, timedelta
 
@@ -55,6 +57,8 @@ def valid_domain(domain):
     """Domain sah dan BUKAN IP literal (1.2.3.4 lolos DOMAIN_RE
     padahal sertifikat/NS untuk IP pasti gagal — audit panel)."""
     domain = (domain or "").strip().lower()
+    if len(domain) > 253:
+        return False
     if not DOMAIN_RE.match(domain):
         return False
     labels = domain.split(".")
@@ -104,6 +108,168 @@ class RzState:
             "RZ_XRAY_CONFIG", os.path.join(self.dir, "config.json"))
         # Mock: jangan sentuh user sistem / systemctl (tes lokal).
         self.mock = mock or os.environ.get("RZ_PANEL_MOCK") == "1"
+
+    # Lock installer bahan terminal (setup.sh): sinkron akun dan
+    # edit nameserver tidak boleh jalan bersamaan instalasi bahan
+    # yang menimpa config/unit. Dipegang non-blocking selama
+    # pekerjaan; gagal = pekerjaan ditolak/belum lengkap, bukan
+    # jalan tanpa lock. Reentrant untuk thread yang sama (panel
+    # bisa memanggil sync dari dalam pekerjaan yang sudah
+    # memegang lock ini lewat konteks yang sama), dan pemanggil
+    # yang memegang flock-nya sendiri di proses lain/fd lain
+    # wajib menyatakan install_lock_held=True pada pemanggilan —
+    # flock fd kedua di proses yang sama tetap bentrok walau
+    # pemiliknya proses itu sendiri.
+    _install_lock_registry = {}
+    _install_lock_guard = threading.Lock()
+
+    @staticmethod
+    def _install_lock_path():
+        return (os.environ.get("RZ_BAHAN_LOCK")
+                or os.environ.get("RZ_INSTALL_LOCK")
+                or "/var/lock/roodyzain-install.lock")
+
+    @contextlib.contextmanager
+    def _install_lock(self, already_held=False):
+        if already_held:
+            yield
+            return
+        path = self._install_lock_path()
+        ident = threading.get_ident()
+        with RzState._install_lock_guard:
+            entry = RzState._install_lock_registry.get(path)
+            if entry is not None and entry[1] == ident:
+                entry[2] += 1
+                reentrant = True
+            else:
+                reentrant = False
+        if reentrant:
+            try:
+                yield
+            finally:
+                with RzState._install_lock_guard:
+                    entry = RzState._install_lock_registry.get(path)
+                    if entry is not None and entry[2] > 0:
+                        entry[2] -= 1
+            return
+        fd = None
+        try:
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as e:
+            if fd is not None:
+                os.close(fd)
+            raise StateError(
+                "Instalasi bahan sedang berjalan (lock %s tidak "
+                "bisa dipegang: %s) — tunggu instalasi selesai "
+                "dulu, pekerjaan ini tidak dijalankan tanpa lock."
+                % (path, e))
+        with RzState._install_lock_guard:
+            RzState._install_lock_registry[path] = [fd, ident, 1]
+        try:
+            yield
+        finally:
+            with RzState._install_lock_guard:
+                RzState._install_lock_registry.pop(path, None)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(fd)
+
+    def _ssh_locked_users(self):
+        """User SSH terkunci manual (ssh/.lock.db, satu per baris,
+        pola lockssh/rzlib)."""
+        out = set()
+        try:
+            lines = open(os.path.join(
+                self.dir, "ssh", ".lock.db")).read().splitlines()
+        except OSError:
+            return out
+        for ln in lines:
+            user = ln.strip()
+            if USER_RE.match(user):
+                out.add(user)
+        return out
+
+    def _trial_accounts(self):
+        """(akun_trial, problems): baca .trial.db per protokol
+        (### <user> <epoch> <id>). Baris ### yang tidak terparse /
+        epoch tidak wajar masuk problems (incomplete), tidak
+        diam-diam dilewati dan kredensialnya tidak dilaporkan."""
+        akun, problems = [], []
+        for proto in PROTOS:
+            path = os.path.join(self.dir, proto, ".trial.db")
+            try:
+                lines = open(path).read().splitlines()
+            except OSError:
+                continue
+            for ln in lines:
+                if not ln.lstrip().startswith("###"):
+                    continue
+                m = re.match(r"^###\s+(\S+)\s+(\S+)\s+(\S+)\s*$",
+                             ln)
+                user = m.group(1) if m else ""
+                epoch = None
+                if m and USER_RE.match(user) and m.group(2).isdigit():
+                    epoch = int(m.group(2))
+                    if not (1577836800 <= epoch < 4102444800):
+                        epoch = None
+                if epoch is None:
+                    problems.append({
+                        "proto": proto,
+                        "user": user if USER_RE.match(user) else "",
+                        "inbound": "",
+                        "masalah": "baris trial tidak terparse"})
+                    continue
+                akun.append({"proto": proto, "user": user,
+                             "exp": date.fromtimestamp(epoch)
+                             .isoformat(),
+                             "id": m.group(3),
+                             "trial_epoch": epoch})
+        return akun, problems
+
+    def _db_unparsed_problems(self):
+        """Baris ### DB utama yang tidak terparse: akunnya tidak
+        bisa dibuktikan tersinkron, jadi incomplete."""
+        problems = []
+        for proto in PROTOS:
+            try:
+                lines = open(self.db_file(proto)).read().splitlines()
+            except OSError:
+                continue
+            for ln in lines:
+                if not ln.lstrip().startswith("###"):
+                    continue
+                m = re.match(r"^###\s+(\S+)\s+(\S+)\s+(\S+)\s*$",
+                             ln)
+                if not m or not USER_RE.match(m.group(1)):
+                    user = m.group(1) if m else ""
+                    problems.append({
+                        "proto": proto,
+                        "user": user if USER_RE.match(user) else "",
+                        "inbound": "",
+                        "masalah": "baris DB tidak terparse"})
+        return problems
+
+    def _semua_akun_sinkron(self):
+        """DB utama + trial digabung per (proto,user,id): trial
+        SSH/Hysteria2 juga tercatat di DB utama, epoch trial yang
+        menentukan kedaluwarsa; trial Xray hanya ada di .trial.db
+        dan tetap wajib disisipkan selama belum lewat."""
+        utama = self.accounts()
+        trial, problems = self._trial_accounts()
+        problems = self._db_unparsed_problems() + problems
+        kunci = {(a["proto"], a["user"], a["id"]): a for a in utama}
+        for t in trial:
+            k = (t["proto"], t["user"], t["id"])
+            if k in kunci:
+                kunci[k]["trial_epoch"] = t["trial_epoch"]
+            else:
+                utama.append(t)
+                kunci[k] = t
+        return utama, problems
 
     # ---------- file dasar ----------
     def _read(self, name, default=""):
@@ -502,7 +668,7 @@ class RzState:
         return tags
 
     def _purge_client_text(self, text, proto, user, cid,
-                           lindungi_tags=None):
+                           lindungi_tags=None, purge_email=True):
         """Hapus client berkredensial `cid` dari SEMUA inbound dan
         client beremail `user` dari inbound protokolnya (akun
         expired/terkunci yang ter-merge restore tidak boleh tetap
@@ -528,7 +694,7 @@ class RzState:
                     c = json.loads(teks_obj)
                 except ValueError:
                     c = {}
-                cocok = (tag in expected
+                cocok = (purge_email and tag in expected
                          and str(c.get("email", "")) == user) or \
                     (tag not in lindungi
                      and (str(c.get("id", "")) == cid
@@ -561,7 +727,7 @@ class RzState:
                         {"proto": proto, "user": user, "inbound": tag,
                          "masalah": masalah})
                 continue
-            if any((tag in expected
+            if any((purge_email and tag in expected
                     and str(c.get("email", "")) == user)
                    or (tag not in lindungi
                        and (str(c.get("id", "")) == cid
@@ -700,13 +866,25 @@ class RzState:
                     "tidak disentuh" % pw.pw_shell)
             # Sudah ada: samakan tanggal expired saja, password yang
             # mungkin sudah diganti pemilik tidak ditimpa DB lama.
-            r = run_pg(["chage", "-E", a["exp"], a["user"]], timeout=15)
+            # Trial: expiry shadow = tanggal epoch + 1 hari (sshd
+            # menolak login bila expiry == hari ini; penghapusan
+            # utama tetap epoch .trial.db lewat exp/sinkron).
+            exp_efektif = a["exp"]
+            if a.get("trial_epoch"):
+                exp_efektif = (date.fromtimestamp(a["trial_epoch"])
+                               + timedelta(days=1)).isoformat()
+            r = run_pg(["chage", "-E", exp_efektif, a["user"]],
+                       timeout=15)
             if r.returncode != 0:
                 raise StateError("chage gagal (rc=%d)" % r.returncode)
             return False
         if not (1 <= len(a["id"]) <= 32):
             raise StateError("password SSH di DB tidak valid")
-        self._ssh_create_system(a["user"], a["id"], a["exp"])
+        exp_efektif = a["exp"]
+        if a.get("trial_epoch"):
+            exp_efektif = (date.fromtimestamp(a["trial_epoch"])
+                           + timedelta(days=1)).isoformat()
+        self._ssh_create_system(a["user"], a["id"], exp_efektif)
         return True
 
     def _sync_hy2_account(self, a):
@@ -769,6 +947,46 @@ class RzState:
                 "sesudah dihapus")
         return True
 
+    def _ssh_system_locked(self, user):
+        """True/False dari passwd -S (status L), None bila user
+        sistem tidak ada / tidak bisa dibuktikan."""
+        try:
+            r = run_pg(["passwd", "-S", user], timeout=15)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        parts = r.stdout.split()
+        if r.returncode != 0 or len(parts) < 2:
+            return None
+        return parts[1].upper().startswith("L")
+
+    def _lock_ssh_account(self, a):
+        """Akun SSH terkunci (.lock.db): JANGAN dibuat aktif.
+        User sistem yang sudah ada dikunci passwd -l lalu
+        diverifikasi statusnya L; yang belum ada dilewati (tidak
+        dibuat, pemanggil menghitung skipped_locked) supaya
+        restore/reinstall tidak menghidupkan akun terkunci.
+        User sistem/login biasa bernama sama tidak disentuh."""
+        if self.mock:
+            return
+        import pwd
+        try:
+            pw = pwd.getpwnam(a["user"])
+        except KeyError:
+            return
+        if pw.pw_uid < 1000 or not self._ssh_shell_akun(pw.pw_shell):
+            raise StateError(
+                "nama bentrok user sistem/login biasa, tidak "
+                "disentuh untuk dikunci")
+        if self._ssh_system_locked(a["user"]) is not True:
+            r = run_pg(["passwd", "-l", a["user"]], timeout=15)
+            if r.returncode != 0:
+                raise StateError("passwd -l gagal (rc=%d)"
+                                 % r.returncode)
+        if self._ssh_system_locked(a["user"]) is not True:
+            raise StateError(
+                "user SSH terkunci tidak terbukti terkunci "
+                "sesudah passwd -l")
+
     def _expire_ssh_account(self, a):
         """Akun SSH expired: user sistem akun jualan yang masih ada
         disamakan tanggal expired-nya ke DB (sudah lewat), tidak
@@ -806,7 +1024,30 @@ class RzState:
             return False
         return False
 
-    def sync_accounts_to_config(self):
+    def sync_accounts_to_config(self, install_lock_held=False):
+        """Sinkron akun di bawah lock installer bahan non-blocking.
+
+        Lock gagal dipegang = laporan incomplete dan TIDAK ada
+        yang disinkron/direstart (instalasi bahan yang sedang
+        jalan tidak ditimpa). Pemanggil yang sudah memegang flock
+        /var/lock/roodyzain-install.lock sendiri wajib mengoper
+        install_lock_held=True; panggilan bersarang dari thread
+        yang sama lewat konteks lock ini reentrant."""
+        try:
+            with self._install_lock(
+                    already_held=install_lock_held):
+                return self._sync_accounts_to_config_locked()
+        except StateError as e:
+            return {"synced": 0, "ok": 0, "skipped_expired": 0,
+                    "skipped_locked": 0, "removed_expired": 0,
+                    "removed_locked": 0,
+                    "failed": ["lock/: %s" % e],
+                    "incomplete": [{"proto": "lock", "user": "",
+                                     "inbound": "",
+                                     "masalah": str(e)}],
+                    "xray_active": False, "complete": False}
+
+    def _sync_accounts_to_config_locked(self):
         """Sisip ulang akun DB yang hilang sesudah Start Installation
         ulang / restore (config Xray tertimpa template, user sistem
         SSH terhapus, userpass Hysteria2 tertimpa).
@@ -850,8 +1091,12 @@ class RzState:
             return report
         today = date.today()
         locked = self.locked_users()
+        ssh_locked = self._ssh_locked_users()
         ada_hy2 = False
-        semua_akun = self.accounts()
+        semua_akun, masalah_db = self._semua_akun_sinkron()
+        for masalah in masalah_db:
+            gagal(masalah["proto"], masalah["user"],
+                  masalah["masalah"], [masalah])
         terhitung = {}
         for a in semua_akun:
             try:
@@ -860,9 +1105,14 @@ class RzState:
                 except ValueError:
                     raise StateError("tanggal exp tidak valid: %s"
                                      % a["exp"])
-                expired = exp < today
-                terkunci = a["proto"] in XRAY_PROTOS and \
-                    a["user"] in locked
+                if a.get("trial_epoch"):
+                    expired = a["trial_epoch"] <= time.time()
+                else:
+                    expired = exp < today
+                terkunci = (a["proto"] in XRAY_PROTOS and
+                            a["user"] in locked) or \
+                    (a["proto"] == "ssh" and
+                     a["user"] in ssh_locked)
                 if expired or terkunci:
                     if expired:
                         report["skipped_expired"] += 1
@@ -874,29 +1124,40 @@ class RzState:
                         # protokol lain tidak ikut terhapus dari
                         # inbound protokol itu.
                         lindungi = set()
+                        email_aktif_lain = False
                         for lain in semua_akun:
-                            if lain is a or lain["id"] != a["id"] \
-                                    or lain["proto"] not in \
-                                    XRAY_PROTOS:
+                            if lain is a or \
+                                    lain["proto"] not in XRAY_PROTOS:
                                 continue
                             try:
                                 lain_exp = date.fromisoformat(
                                     lain["exp"])
                             except ValueError:
                                 continue
-                            if lain_exp >= today and \
-                                    lain["user"] not in locked:
+                            lain_aktif = (
+                                lain["trial_epoch"] > time.time()
+                                if lain.get("trial_epoch")
+                                else lain_exp >= today) and \
+                                lain["user"] not in locked
+                            if not lain_aktif:
+                                continue
+                            if lain["id"] == a["id"]:
                                 lindungi.update(
                                     self.expected_tags(
                                         lain["proto"]))
+                            if lain["proto"] == a["proto"] and \
+                                    lain["user"] == a["user"]:
+                                email_aktif_lain = True
 
                         def fn_purge(text, a=a, hasil=hasil,
-                                     lindungi=lindungi):
+                                     lindungi=lindungi,
+                                     purge_email=not email_aktif_lain):
                             baru, terhapus, sisa = \
                                 self._purge_client_text(
                                     text, a["proto"], a["user"],
                                     a["id"],
-                                    lindungi_tags=lindungi)
+                                    lindungi_tags=lindungi,
+                                    purge_email=purge_email)
                             hasil["terhapus"] = terhapus
                             hasil["sisa"] = sisa
                             return baru
@@ -918,8 +1179,11 @@ class RzState:
                         if self._purge_hy2_account(a):
                             ada_hy2 = True
                             report["removed_expired"] += 1
-                    elif a["proto"] == "ssh" and expired:
-                        self._expire_ssh_account(a)
+                    elif a["proto"] == "ssh":
+                        if expired:
+                            self._expire_ssh_account(a)
+                        if terkunci:
+                            self._lock_ssh_account(a)
                     continue
                 if a["proto"] == "ssh":
                     if self._sync_ssh_account(a):
@@ -990,22 +1254,109 @@ class RzState:
                         kunci_hitung
             except Exception as e:
                 gagal(a["proto"], a["user"], str(e))
-        # Verifikasi akhir semua akun Xray aktif: purge/repair
-        # akun lain di putaran yang sama tidak boleh membuat
-        # akun yang tadi ok jadi hilang tanpa incomplete.
+        # Verifikasi akhir: DB + trial + locked DIBACA ULANG dulu
+        # (akun/kunci bisa berubah selama sinkron; purge/repair
+        # akun lain juga tidak boleh membuat akun yang tadi ok
+        # jadi hilang tanpa incomplete). Akun aktif wajib lengkap
+        # exact, akun expired/terkunci wajib bersih dari config,
+        # SSH terkunci wajib terbukti terkunci/tidak dibuat.
         try:
+            today = date.today()
+            locked = self.locked_users()
+            ssh_locked = self._ssh_locked_users()
+            semua_akun, masalah_db = self._semua_akun_sinkron()
+            for masalah in masalah_db:
+                if not any(q["proto"] == masalah["proto"]
+                           and q["user"] == masalah["user"]
+                           and q["masalah"] == masalah["masalah"]
+                           for q in report["incomplete"]):
+                    gagal(masalah["proto"], masalah["user"],
+                          masalah["masalah"], [masalah])
             cfg = self._config_text()
-            for a in semua_akun:
-                if a["proto"] not in XRAY_PROTOS or \
-                        a["user"] in locked:
-                    continue
+
+            def _aktif(a):
                 try:
-                    if date.fromisoformat(a["exp"]) < today:
-                        continue
+                    exp_a = date.fromisoformat(a["exp"])
                 except ValueError:
+                    return False
+                if a.get("trial_epoch"):
+                    if a["trial_epoch"] <= time.time():
+                        return False
+                elif exp_a < today:
+                    return False
+                if a["proto"] in XRAY_PROTOS and \
+                        a["user"] in locked:
+                    return False
+                if a["proto"] == "ssh" and a["user"] in ssh_locked:
+                    return False
+                return True
+
+            for a in semua_akun:
+                if a["proto"] == "hysteria2":
+                    ada_hy2 = True
+                if a["proto"] == "ssh":
+                    if a["user"] in ssh_locked and not self.mock:
+                        import pwd
+                        try:
+                            pw = pwd.getpwnam(a["user"])
+                        except KeyError:
+                            pw = None
+                        if pw is not None and pw.pw_uid >= 1000 and \
+                                self._ssh_shell_akun(pw.pw_shell) and \
+                                self._ssh_system_locked(
+                                    a["user"]) is not True:
+                            gagal(a["proto"], a["user"],
+                                  "user SSH terkunci masih aktif "
+                                  "(verifikasi akhir)")
                     continue
-                problems, _ = self._client_problems(
-                    cfg, a["proto"], a["user"], a["id"])
+                if a["proto"] == "hysteria2":
+                    if not _aktif(a) and \
+                            os.path.isfile(self._hy2_config()):
+                        try:
+                            import yaml
+                            with open(self._hy2_config()) as f:
+                                data = yaml.safe_load(f) or {}
+                            up = (data.get("auth") or {}).get(
+                                "userpass") or {}
+                            if a["user"] in up:
+                                gagal(a["proto"], a["user"],
+                                      "akun Hysteria2 expired "
+                                      "masih ada di config "
+                                      "(verifikasi akhir)")
+                        except Exception as e:
+                            gagal(a["proto"], a["user"], str(e))
+                    continue
+                if a["proto"] not in XRAY_PROTOS:
+                    continue
+                if _aktif(a):
+                    problems, _ = self._client_problems(
+                        cfg, a["proto"], a["user"], a["id"])
+                else:
+                    email_lain = any(
+                        lain is not a and _aktif(lain)
+                        and lain["proto"] == a["proto"]
+                        and lain["user"] == a["user"]
+                        for lain in semua_akun)
+                    problems = []
+                    for tag in self._all_config_tags(cfg):
+                        clients, masalah = \
+                            self._clients_in_inbound(cfg, tag)
+                        if masalah:
+                            continue
+                        if any(str(c.get("id", "")) == a["id"]
+                               or str(c.get("password", ""))
+                               == a["id"]
+                               or (not email_lain
+                                   and tag in self.expected_tags(
+                                       a["proto"])
+                                   and str(c.get("email", ""))
+                                   == a["user"])
+                               for c in clients):
+                            problems.append({
+                                "proto": a["proto"],
+                                "user": a["user"], "inbound": tag,
+                                "masalah": "client expired/"
+                                           "terkunci masih ada"})
                 baru = [p for p in problems if not any(
                     q["proto"] == p["proto"]
                     and q["user"] == p["user"]
@@ -1475,8 +1826,10 @@ class RzState:
         Urutan pasangan dan urutan flag dalam pasangan bebas;
         pemasangan rakus kiri-ke-kanan + hanya flag bersebelahan
         supaya domain tidak tertukar pasangan sebelahnya."""
-        svc_pair = (svc or "").replace("\\\r\n", " ") \
-            .replace("\\\n", " ")
+        m_exec = re.search(r"(?m)^ExecStart=.*(?:\\\r?\n.*)*",
+                           svc or "")
+        svc_pair = (m_exec.group(0) if m_exec else "") \
+            .replace("\\\r\n", " ").replace("\\\n", " ")
         flag = list(re.finditer(
             r"-(dnstt-domain|dnstt-forward)[\s=]+(\S+)", svc_pair))
         pasangan = []
@@ -1493,6 +1846,137 @@ class RzState:
             else:
                 i += 1
         return pasangan
+
+    @staticmethod
+    def _exec_token_spans(text):
+        """[(token_bersih, awal, akhir)] token ExecStart saja
+        (baris continuation ikut), offset terhadap text utuh.
+        Komentar/baris lain unit tidak pernah ikut terbaca."""
+        m = re.search(r"(?m)^ExecStart=.*(?:\\\r?\n.*)*",
+                      text or "")
+        if not m:
+            return [], None
+        seg = m.group(0)
+        toks = []
+        for tm in re.finditer(r"\S+", seg):
+            tok = tm.group(0)
+            if tok == "\\":
+                continue
+            toks.append((tok.strip("\"'"),
+                         m.start() + tm.start(),
+                         m.start() + tm.end()))
+        return toks, m
+
+    @classmethod
+    def _ns1ft_dari_unit(cls, svc):
+        """Domain positional ns1ft sebelum 127.0.0.1:2222 di
+        ExecStart, TANPA syarat ada pasangan DNSTT :5353 di
+        depannya: bentuk template `-dnstt-forward 127.0.0.1:5353
+        <ns1ft> 127.0.0.1:2222`, bentuk tanpa DNSTT `<ns1ft>
+        127.0.0.1:2222`, dan bentuk lama `-dnstt-forward x
+        <ns1ft> 127.0.0.1:2222` semuanya dikenali. Nilai flag
+        -hc-domain/-xray-domain/-dnstt-domain/-hc-upstream yang
+        kebetulan sebelum 2222 bukan ns1ft. Positional terakhir
+        yang menang (custom operator ditempel sesudah turunan)."""
+        toks, _m = cls._exec_token_spans(svc)
+        nilai = [t[0] for t in toks]
+        hasil = ""
+        for i, tok in enumerate(nilai):
+            if tok != "127.0.0.1:2222" or i < 1:
+                continue
+            dom = nilai[i - 1]
+            if not valid_domain(dom):
+                continue
+            sebelum = nilai[i - 2] if i >= 2 else ""
+            if sebelum in ("-hc-domain", "-xray-domain",
+                           "-dnstt-domain", "-dnstt-forward",
+                           "-hc-upstream", "-hc-forward"):
+                continue
+            hasil = dom
+        return hasil
+
+    @classmethod
+    def _ganti_ns1ft_unit(cls, text, baru):
+        """Ganti token positional ns1ft di ExecStart saja.
+        Return text baru, atau None bila pola tidak ditemukan."""
+        toks, _m = cls._exec_token_spans(text)
+        nilai = [t[0] for t in toks]
+        target = None
+        for i, tok in enumerate(nilai):
+            if tok != "127.0.0.1:2222" or i < 1:
+                continue
+            dom = nilai[i - 1]
+            if not valid_domain(dom):
+                continue
+            sebelum = nilai[i - 2] if i >= 2 else ""
+            if sebelum in ("-hc-domain", "-xray-domain",
+                           "-dnstt-domain", "-dnstt-forward",
+                           "-hc-upstream", "-hc-forward"):
+                continue
+            target = toks[i - 1]
+        if target is None:
+            return None
+        _dom, awal, akhir = target
+        lama = text[awal:akhir]
+        if len(lama) >= 2 and lama[0] in "\"'" and \
+                lama[-1] == lama[0]:
+            return text[:awal + 1] + baru + text[akhir - 1:]
+        return text[:awal] + baru + text[akhir:]
+
+    @classmethod
+    def _ganti_pasangan_forward(cls, text, port, baru):
+        """Ganti domain pasangan -dnstt-domain/-dnstt-forward
+        yang forward-nya berakhir :<port>, HANYA di ExecStart
+        (5353 DNSTT, 5302 Surya; urutan flag dalam pasangan dan
+        bentuk -flag nilai / -flag=nilai bebas, continuation
+        ikut). Pasangan port lain dan -dnstt-domain di komentar
+        tidak disentuh. Return text baru / None bila pasangan
+        tidak ditemukan."""
+        toks, _m = cls._exec_token_spans(text)
+        nilai = [t[0] for t in toks]
+
+        def flag_nilai(i, nama):
+            """(nilai, indeks_token_nilai, awalan_=) bila token i
+            flag `nama` bentuk spasi maupun =."""
+            if i >= len(nilai):
+                return None
+            if nilai[i] == nama and i + 1 < len(nilai):
+                return nilai[i + 1], i + 1, ""
+            if nilai[i].startswith(nama + "="):
+                return nilai[i][len(nama) + 1:], i, nama + "="
+            return None
+
+        i = 0
+        while i < len(nilai):
+            dom = flag_nilai(i, "-dnstt-domain")
+            fwd = flag_nilai(i, "-dnstt-forward")
+            pasangan = None
+            if dom:
+                j = dom[1] + 1
+                fwd2 = flag_nilai(j, "-dnstt-forward")
+                if fwd2 and fwd2[0].endswith(":%d" % port):
+                    pasangan = dom
+            elif fwd and fwd[0].endswith(":%d" % port):
+                j = fwd[1] + 1
+                dom2 = flag_nilai(j, "-dnstt-domain")
+                if dom2:
+                    pasangan = dom2
+            if pasangan:
+                _v, idx, awalan = pasangan
+                _tok, awal, akhir = toks[idx]
+                lama = text[awal:akhir]
+                if awalan:
+                    # -dnstt-domain=<lama>: ganti sesudah '='.
+                    pos = lama.find("=")
+                    return (text[:awal + pos + 1] + baru
+                            + text[akhir:])
+                if len(lama) >= 2 and lama[0] in "\"'" and \
+                        lama[-1] == lama[0]:
+                    return (text[:awal + 1] + baru
+                            + text[akhir - 1:])
+                return text[:awal] + baru + text[akhir:]
+            i += 1
+        return None
 
     def slowdns_info(self):
         """Baca domain+pubkey SlowDNS (HC + Surya + 1FTunnel + DNSTT).
@@ -1529,9 +2013,7 @@ class RzState:
 
         x1ft_flag = flag_domain("-xray-domain")
         hc_flag = flag_domain("-hc-domain")
-        m = re.search(r"-dnstt-forward[\s=]+\S+\s+(\S+)"
-                      r"\s+127\.0\.0\.1:2222", svc)
-        ns1ft_flag = m.group(1).strip("\"'") if m else ""
+        ns1ft_flag = self._ns1ft_dari_unit(svc)
         x1ft = x1ft_flag or self._read("slowdns-x1ft-domain")
         hc = hc_flag or self._read("slowdns-domain")
         # Aktual custom existing, bukan turunan x1ft->ns1ft:
@@ -2067,7 +2549,18 @@ class RzState:
                 for n in nama)
         return True
 
-    def set_nameservers(self, hc, x1ft, ns1ft, dnstt, surya=""):
+    def set_nameservers(self, hc, x1ft, ns1ft, dnstt, surya="",
+                        install_lock_held=False):
+        """Edit nameserver di bawah lock installer bahan
+        non-blocking: instalasi bahan yang sedang jalan tidak
+        ditimpa unit/state-nya. Pemanggil yang sudah memegang
+        flock bahan sendiri wajib install_lock_held=True."""
+        with self._install_lock(already_held=install_lock_held):
+            return self._set_nameservers_locked(
+                hc, x1ft, ns1ft, dnstt, surya)
+
+    def _set_nameservers_locked(self, hc, x1ft, ns1ft, dnstt,
+                                surya=""):
         """Edit nameserver SlowDNS (HC/1FTunnel Xray/1FTunnel SSH/
         DNSTT/Surya Tunnel): tulis file state + unit
         slowdns-1ftunnel (+hc/surya-loopback) + domain inbound
@@ -2112,6 +2605,11 @@ class RzState:
             raise StateError(
                 "Nameserver tidak boleh sama dengan domain utama "
                 "(%s)." % self.domain())
+        domain2 = self._read("domain2").strip().lower().rstrip(".")
+        if domain2 and domain2 in vals.values():
+            raise StateError(
+                "Nameserver tidak boleh sama dengan domain kedua "
+                "(%s)." % domain2)
         unit = self._unit_path("RZ_SLOWDNS_1FT_SERVICE",
                                "slowdns-1ftunnel.service")
         hc_unit = self._unit_path("RZ_SLOWDNS_HC_SERVICE",
@@ -2150,28 +2648,11 @@ class RzState:
             text = orig
             for flag, kunci, sekarang in (
                     ("-hc-domain", "hc", aktual["hc"]),
-                    ("-xray-domain", "x1ft", aktual["x1ft"]),
-                    ("-dnstt-domain", "dnstt", aktual["dnstt"])):
+                    ("-xray-domain", "x1ft", aktual["x1ft"])):
                 if not vals[kunci]:
                     continue
                 pat = re.compile(r"(%s[\s=]+)(\S+)" % re.escape(flag))
-                # -dnstt-domain muncul juga untuk Surya: utamakan
-                # kemunculan yang nilainya domain DNSTT sekarang
-                # (pasangan :5353 dari slowdns_info), jangan timpa
-                # pasangan Surya / domain -dnstt-domain lain.
-                pilihan = None
-                for mm in pat.finditer(text):
-                    nilai = mm.group(2).strip("\"'")
-                    if kunci == "dnstt" and (
-                            nilai == sd.get("surya_domain")
-                            or nilai.startswith("surya.")):
-                        continue
-                    if pilihan is None:
-                        pilihan = mm
-                    if kunci != "dnstt" or \
-                            nilai == aktual["dnstt"]:
-                        pilihan = mm
-                        break
+                pilihan = pat.search(text)
                 if pilihan is None:
                     if vals[kunci] != sekarang:
                         raise StateError(
@@ -2182,42 +2663,44 @@ class RzState:
                     continue
                 text = (text[:pilihan.start(2)] + vals[kunci]
                         + text[pilihan.end(2):])
+            if vals["dnstt"]:
+                # DNSTT: HANYA domain pasangan forward :5353 di
+                # ExecStart yang diganti — pasangan Surya :5302,
+                # -dnstt-domain tanpa pasangan, dan komentar unit
+                # tidak disentuh.
+                diganti = self._ganti_pasangan_forward(
+                    text, 5353, vals["dnstt"])
+                if diganti is None:
+                    if berubah["dnstt"]:
+                        raise StateError(
+                            "Pasangan nameserver DNSTT (forward "
+                            "127.0.0.1:5353) tidak ditemukan di "
+                            "ExecStart unit slowdns-1ftunnel — "
+                            "nameserver DNSTT tidak bisa diganti "
+                            "dari panel, belum ada yang diubah.")
+                else:
+                    text = diganti
             if vals["ns1ft"]:
-                pat_ns = re.compile(
-                    r"(-dnstt-forward[\s=]+\S+\s+)\S+"
-                    r"(\s+127\.0\.0\.1:2222)")
-                if not pat_ns.search(text):
+                diganti = self._ganti_ns1ft_unit(text, vals["ns1ft"])
+                if diganti is None:
                     if vals["ns1ft"] != aktual["ns1ft"]:
                         raise StateError(
-                            "Pola nameserver SSH (-dnstt-forward "
-                            "... 127.0.0.1:2222) tidak ditemukan di "
-                            "unit slowdns-1ftunnel — belum ada yang "
+                            "Pola nameserver SSH (positional "
+                            "<domain> 127.0.0.1:2222 di ExecStart) "
+                            "tidak ditemukan di unit "
+                            "slowdns-1ftunnel — belum ada yang "
                             "diubah.")
                 else:
-                    text = pat_ns.sub(r"\g<1>" + vals["ns1ft"]
-                                      + r"\g<2>", text, count=1)
+                    text = diganti
             if vals["surya"]:
-                # Surya: HANYA domain pasangan forward :5302 yang
-                # diganti (urutan flag dalam pasangan bebas, boleh
-                # beda baris continuation) — pasangan DNSTT :5353
+                # Surya: HANYA domain pasangan forward :5302 di
+                # ExecStart yang diganti — pasangan DNSTT :5353
                 # dan -dnstt-domain lain tidak disentuh.
-                pisah = r"(?:\s|\\\r?\n)+"
-                pat_surya = (
-                    re.compile(
-                        r"(-dnstt-domain[\s=]+)(\S+)"
-                        r"(" + pisah +
-                        r"-dnstt-forward[\s=]+\S*:5302(?![0-9]))"),
-                    re.compile(
-                        r"(-dnstt-forward[\s=]+\S*:5302(?![0-9])"
-                        + pisah + r"-dnstt-domain[\s=]+)(\S+)"))
-                cocok = None
-                for pat_s in pat_surya:
-                    cocok = pat_s.search(text)
-                    if cocok:
-                        text = (text[:cocok.start(2)] + vals["surya"]
-                                + text[cocok.end(2):])
-                        break
-                if cocok is None and berubah["surya"]:
+                diganti = self._ganti_pasangan_forward(
+                    text, 5302, vals["surya"])
+                if diganti is not None:
+                    text = diganti
+                if diganti is None and berubah["surya"]:
                     raise StateError(
                         "Pasangan nameserver Surya (forward "
                         "127.0.0.1:5302) tidak ditemukan di unit "
@@ -2379,12 +2862,33 @@ class RzState:
                                       os.stat(path).st_mode & 0o7777)
             except OSError:
                 snapshot[path] = None
-        layanan = ["slowdns-1ftunnel"]
-        if os.path.isfile(hc_unit):
+        # Restart HANYA service yang unit/config-nya benar-benar
+        # berubah: edit Surya tidak memutus sesi 1FTunnel/Xray,
+        # edit tanpa perubahan tidak merestart apa pun.
+        xray_berubah = False
+        if vals["dnstt"] and os.path.isfile(self.config):
+            try:
+                cfg_awal = self._config_text()
+                b_awal = self._inbound_bounds(cfg_awal,
+                                              "vless-dnstt")
+                if b_awal:
+                    dm_awal = re.search(
+                        r'"domain"\s*:\s*"([^"]*)"',
+                        cfg_awal[b_awal[0]:b_awal[1]])
+                    xray_berubah = not dm_awal or \
+                        dm_awal.group(1).strip().lower() != \
+                        vals["dnstt"]
+            except StateError:
+                xray_berubah = berubah["dnstt"]
+        layanan = []
+        if unit_baru:
+            layanan.append("slowdns-1ftunnel")
+        if hc_unit_baru:
             layanan.append("slowdns-hc-loopback")
-        if os.path.isfile(surya_unit):
+        if surya_unit_baru:
             layanan.append("slowdns-surya-loopback")
-        layanan.append("xray")
+        if xray_berubah:
+            layanan.append("xray")
         restart_dimulai = False
         try:
             if unit_baru:
@@ -2412,20 +2916,21 @@ class RzState:
                                   seg, count=1)
                     return text[:b[0]] + seg2 + text[b[1]:]
                 self._locked_config_edit(fn)
-            if not self.mock:
-                # Restart eksplisit SEMUA service terkait, termasuk
-                # slowdns-hc/surya-loopback, rc + active
-                # diverifikasi. Gagal = rollback di bawah.
+            if not self.mock and layanan:
+                # Restart eksplisit hanya service berubah di atas,
+                # rc + active diverifikasi. Gagal = rollback.
                 restart_dimulai = True
                 gagal = []
-                try:
-                    r = run_pg(["systemctl", "daemon-reload"],
-                               timeout=60)
-                    if r.returncode != 0:
-                        gagal.append("daemon-reload rc=%d"
-                                     % r.returncode)
-                except (OSError, subprocess.TimeoutExpired) as e:
-                    gagal.append("daemon-reload: %s" % e)
+                if unit_baru or hc_unit_baru or surya_unit_baru:
+                    try:
+                        r = run_pg(["systemctl", "daemon-reload"],
+                                   timeout=60)
+                        if r.returncode != 0:
+                            gagal.append("daemon-reload rc=%d"
+                                         % r.returncode)
+                    except (OSError,
+                            subprocess.TimeoutExpired) as e:
+                        gagal.append("daemon-reload: %s" % e)
                 for svc in layanan:
                     try:
                         r = run_pg(["systemctl", "restart", svc],
@@ -2449,6 +2954,59 @@ class RzState:
                         "restart service gagal: %s. Periksa "
                         "journalctl service itu."
                         % "; ".join(gagal))
+            # Verifikasi domain EFEKTIF + listen sesudah restart:
+            # state/unit tertulis belum membuktikan binary
+            # melayani nameserver baru. Gagal = rollback di bawah.
+            sd_baru = self.slowdns_info()
+            efektif = {
+                "hc": sd_baru.get("hc_domain_actual",
+                                  sd_baru["hc_domain"]),
+                "x1ft": sd_baru.get("x1ft_domain_actual",
+                                    sd_baru["x1ft_domain"]),
+                "ns1ft": sd_baru.get("ns1ft_domain_actual",
+                                     sd_baru["ns1ft_domain"]),
+                "dnstt": sd_baru.get("dnstt_domain_actual",
+                                     sd_baru["dnstt_domain"]),
+                "surya": sd_baru.get("surya_domain_actual",
+                                     sd_baru.get("surya_domain",
+                                                 ""))}
+            masalah_verif = []
+            for kunci in vals:
+                if berubah[kunci] and vals[kunci] and \
+                        (efektif[kunci] or "").strip().lower() != \
+                        vals[kunci]:
+                    masalah_verif.append(
+                        "nameserver %s efektif %s, bukan %s"
+                        % (kunci, efektif[kunci] or "(kosong)",
+                           vals[kunci]))
+            if berubah["hc"] and vals["hc"] and \
+                    os.path.isfile(hc_unit) and not \
+                    self._domain_di_exec(
+                        self._unit_text(hc_unit), vals["hc"]):
+                masalah_verif.append(
+                    "domain HC tidak ada di ExecStart loopback")
+            if berubah["surya"] and vals["surya"] and \
+                    os.path.isfile(surya_unit) and not \
+                    self._domain_di_exec(
+                        self._unit_text(surya_unit), vals["surya"]):
+                masalah_verif.append(
+                    "domain Surya tidak ada di ExecStart loopback")
+            if "slowdns-1ftunnel" in layanan and not \
+                    self._port_listen(53, udp_only=True):
+                masalah_verif.append("UDP 53 tidak listen")
+            if "slowdns-hc-loopback" in layanan and not \
+                    self._port_listen(5301):
+                masalah_verif.append("port 5301 HC tidak listen")
+            if "slowdns-surya-loopback" in layanan and not \
+                    self._port_listen(5302):
+                masalah_verif.append("port 5302 Surya tidak listen")
+            if "xray" in layanan and berubah["dnstt"] and not \
+                    self._port_listen(5353):
+                masalah_verif.append("port 5353 DNSTT tidak listen")
+            if masalah_verif:
+                raise StateError(
+                    "verifikasi nameserver sesudah restart gagal: "
+                    "%s" % "; ".join(masalah_verif))
         except BaseException as e:
             # Rollback snapshot; file yang tadinya tidak ada
             # dihapus lagi. Error rollback dilaporkan apa adanya,
@@ -2489,8 +3047,9 @@ class RzState:
                     rb_gagal.append("%s: %s" % (path, rb_e))
             if restart_dimulai and berubah_file and not self.mock:
                 try:
-                    run_pg(["systemctl", "daemon-reload"],
-                           timeout=60)
+                    if unit_baru or hc_unit_baru or surya_unit_baru:
+                        run_pg(["systemctl", "daemon-reload"],
+                               timeout=60)
                     for svc in layanan:
                         r = run_pg(["systemctl", "restart", svc],
                                    timeout=60)
