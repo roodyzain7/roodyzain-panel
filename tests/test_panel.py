@@ -2,6 +2,7 @@
 """Tes mock panel ROODYZAIN: state contoh + HTTP lokal + installer dry-run.
 Jalankan: python3 tests/test_panel.py  (tidak menyentuh VPS/sistem)."""
 import base64
+import hashlib as _hl
 import http.cookiejar
 import json
 import os
@@ -88,8 +89,11 @@ def tulis_bahan_bagus(repo, panel_mod, tags=None):
     tags = panel_mod.KNOWN_INBOUND_TAGS if tags is None else tags
     inb = []
     for tag in tags:
-        inb.append('{"tag":"%s","settings":{"clients":[\n'
-                   '  // __RZ_CLIENTS__\n]}}' % tag)
+        ekstra = (',"port":5353,"streamSettings":{"network":"dnstt",'
+                  '"dnsttSettings":{"domain":"dnstt.invalid"}}'
+                  if tag == "vless-dnstt" else "")
+        inb.append('{"tag":"%s"%s,"settings":{"clients":[\n'
+                   '  // __RZ_CLIENTS__\n]}}' % (tag, ekstra))
     open(os.path.join(repo, "config.json"), "w").write(
         '{"inbounds":[' + ",".join(inb) + "]}")
     # Penanda WAJIB di kode/heredoc nyata, bukan komentar:
@@ -106,11 +110,31 @@ def tulis_bahan_bagus(repo, panel_mod, tags=None):
         "x1ft-contoh -dnstt-domain dnstt.contoh "
         "-dnstt-forward 127.0.0.1:5353 "
         "-dnstt-forward x ns1ft-contoh 127.0.0.1:2222\n"
+        "forward 127.0.0.1:5302\n"
+        "slowdns-hc-loopback slowdns-surya-loopback "
+        "slowdns-surya.b64.part \"$RZ_SURYA_DOMAIN\"\n"
         "badvpn-udpgw badvpn-$port.service \"$RZ_INSTALL_BADVPN\" "
         "\"$RZ_DOMAIN\" \"$RZ_DOMAIN_DNSTT\" --background-run\n"
         "if [ \"${RZ_MODE_PANEL:-}\" = \"1\" ]; then\n"
         "  python3 apply-panel-routing.py --keep-bootstrap\n"
-        "fi\n")
+        "fi\n"
+        + "".join("SHA_%s=%s\n" % (i, _hl.sha256(
+            ("dummy-" + rel).encode()).hexdigest())
+            for i, rel in enumerate((
+                "xray-dnstt", "dnstt-server", "slowdns",
+                "slowdns-surya", "slowdns-roodyzain"))))
+    # Bundel binary dummy: part00 base64 isi dummy-<nama>, SHA-nya
+    # dicatat di setup.sh mock di atas (preflight v1.3.29).
+    import base64 as _b64
+    for rel in ("fodder/xray/xray-dnstt",
+                "fodder/slowdns-1ftunnel/dnstt-server",
+                "fodder/slowdns-1ftunnel/slowdns",
+                "fodder/slowdns-1ftunnel/slowdns-surya",
+                "fodder/slowdns-1ftunnel/slowdns-roodyzain"):
+        path = os.path.join(repo, rel + ".b64.part00")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        open(path, "wb").write(_b64.b64encode(
+            ("dummy-" + os.path.basename(rel)).encode()))
 
 
 def test_state():
@@ -1470,7 +1494,8 @@ def test_audit_fresh3():
               "surya.id.contoh.web.id")
           == "dnstt.id.contoh.web.id")
 
-    # NS aktual: salah target/belum ada/loopback absen = catatan.
+    # NS aktual: salah target/belum ada = catatan; loopback
+    # HC/Surya absen = belum lengkap (dibundel, fresh wajib ada).
     logs = []
     sd = {"hc_domain": "slow.id.contoh.web.id", "hc_pubkey": "b" * 64,
           "hc_loopback": False, "hc_ready": False,
@@ -1488,10 +1513,11 @@ def test_audit_fresh3():
                    "x1ft-id.contoh.web.id": {"id.contoh.web.id"},
                    "ns1ft-id.contoh.web.id": set(),
                    "dnstt.id.contoh.web.id": None})
-    check("cek NS aktual salah target/belum ada/loopback catatan",
-          not belum and len(catatan) >= 4
+    check("cek NS aktual salah target/belum ada/loopback belum",
+          len(catatan) >= 3
           and any("menunjuk ke lain" in c for c in catatan)
-          and any("loopback SlowDNS HC" in c for c in catatan))
+          and any("loopback SlowDNS HC" in c for c in belum)
+          and any("loopback SlowDNS Surya" in c for c in belum))
     catatan2 = panel_mod.cek_siap_install(
         "id.contoh.web.id", logs.append, ip_publik="203.0.113.10",
         record=({"203.0.113.10"}, False), bebas_disk=5_000_000_000,
@@ -2140,10 +2166,10 @@ def test_audit_silang():
     import panel as panel_mod
     src = open(os.path.join(ROOT, "panel.py")).read()
     sh = open(os.path.join(ROOT, "install-panel.sh")).read()
-    check("versi panel 1.3.28 konsisten",
-          panel_mod.VERSION == "1.3.28"
+    check("versi panel 1.3.29 konsisten",
+          panel_mod.VERSION == "1.3.29"
           and open(os.path.join(ROOT, "VERSION")).read().strip()
-          == "1.3.28")
+          == "1.3.29")
 
     # 1. Update script menghidupkan menu -> dihapus lagi+verifikasi.
     root = tempfile.mkdtemp()
@@ -2767,7 +2793,7 @@ def test_integrasi_audit():
     finally:
         panel_mod.STATE = old_state
     check("cek NS nameserver custom aktual",
-          not belum
+          any("loopback SlowDNS HC" in c for c in belum)
           and any("hc.custom.contoh.id" in c for c in catatan)
           and any("hc.custom.contoh.id" in c
                   for c in catatan_awal)

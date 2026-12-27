@@ -2123,6 +2123,10 @@ class RzState:
                 == dnstt.strip().lower().rstrip(".")
                 and self._service_active("xray")
                 and self._port_listen(5353)),
+            "dnstt_pair": dnstt_pair,
+            "dnstt_inbound_domain": inbound_domain,
+            "xray_active": self._service_active("xray"),
+            "port_5353_listen": self._port_listen(5353),
             "ip": self._read("server-ip"),
         }
 

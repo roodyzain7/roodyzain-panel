@@ -36,7 +36,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from rzstate import RzState, StateError, DOMAIN_RE, PROTOS, valid_domain
 
-VERSION = "1.3.28"
+VERSION = "1.3.29"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("RZ_PANEL_DATA", "/var/lib/roodyzain-panel")
 STATE = RzState()
@@ -1080,12 +1080,9 @@ def _bahan_lengkap_live_cek():
     if not (sd.get("front_ok") and sd.get("x1ft_ready")
             and sd.get("dnstt_ready")):
         return False
-    # Loopback yang diklaim state harus benar-benar ready;
-    # loopback absen (binary tertutup fresh) bukan penghalang
-    # pemulihan, outputnya memang digerbang *_ready.
-    if sd.get("hc_loopback") and not sd.get("hc_ready"):
-        return False
-    if sd.get("surya_loopback") and not sd.get("surya_ready"):
+    # HC + Surya dibundel bahan (28 Des 2026): fresh wajib
+    # lengkap, loopback absen = belum lengkap, bukan catatan.
+    if not sd.get("hc_ready") or not sd.get("surya_ready"):
         return False
     if _sertifikat_kedaluwarsa():
         return False
@@ -1799,10 +1796,23 @@ def cek_ns_aktual(domain, log, sd=None, ns_record=None,
     (HC/1FTunnel Xray/SSH/DNSTT/Surya), bukan tebakan nama sebelum
     install. Return (catatan, belum_lengkap): NS belum ada/salah
     target = catatan (user pasang di DNS); loopback HC/Surya tidak
-    ada = catatan output tidak tampil (binary tertutup tidak
-    dibundel bahan fresh); loopback ada tapi service mati =
-    belum lengkap."""
+    ada / service mati = belum lengkap (binary dibundel bahan,
+    fresh wajib lengkap)."""
+    live = sd is None
     sd = STATE.slowdns_info() if sd is None else sd
+    if live:
+        # Race restart Xray panel (sinkron akun) vs bind UDP 5353:
+        # snapshot sepersekian detik sesudah restart membuat
+        # dnstt_ready/hc_ready/surya_ready false sesaat lalu banner
+        # BELUM LENGKAP permanen padahal semenit kemudian ready
+        # (noob 28 Des 2026). Tunggu sampai 20 detik.
+        _tunggu = time.time() + 20
+        while time.time() < _tunggu and not (
+                sd.get("hc_ready") and sd.get("surya_ready")
+                and sd.get("dnstt_ready")
+                and sd.get("x1ft_ready")):
+            time.sleep(2)
+            sd = STATE.slowdns_info()
     deadline = time.time() + deadline_detik
     catatan, belum = [], []
     nama_ns = []
@@ -1816,9 +1826,8 @@ def cek_ns_aktual(domain, log, sd=None, ns_record=None,
                  or sd.get("ns1ft_domain"),
                  sd.get("dnstt_domain_actual")
                  or sd.get("dnstt_domain"),
-                 (sd.get("surya_domain_actual")
-                  or sd.get("surya_domain"))
-                 if sd.get("surya_loopback") else ""):
+                 sd.get("surya_domain_actual")
+                 or sd.get("surya_domain")):
         if nama and nama not in nama_ns:
             nama_ns.append(nama)
     if nama_ns:
@@ -1862,12 +1871,13 @@ def cek_ns_aktual(domain, log, sd=None, ns_record=None,
              sd.get("surya_loopback"), "slowdns-surya-loopback",
              sd.get("surya_ready"))):
         if ada_state and not loopback:
-            catatan.append(
+            belum.append(
                 "loopback SlowDNS %s belum terpasang, output %s "
                 "tidak ditampilkan" % (label, label))
-            log("[CATATAN] Loopback SlowDNS %s belum terpasang "
-                "(binary tertutup tidak dibundel bahan) — output "
-                "%s tidak ditampilkan di akun." % (label, label))
+            log("[BELUM LENGKAP] Loopback SlowDNS %s belum "
+                "terpasang (binary %s dibundel bahan, fresh wajib "
+                "ada) — output %s tidak ditampilkan di akun."
+                % (label, label, label))
         elif loopback and not ready:
             # Loopback terpasang tapi rantai *_ready putus
             # (service mati/port tidak listen/pubkey tidak
@@ -1886,7 +1896,13 @@ def cek_ns_aktual(domain, log, sd=None, ns_record=None,
         belum.append("DNSTT DeemXray belum ready (forward "
                      ":5353/inbound vless-dnstt/port belum "
                      "lengkap), output DNSTT tidak ditampilkan")
-        log("[BELUM LENGKAP] DNSTT DeemXray belum ready.")
+        log("[BELUM LENGKAP] DNSTT DeemXray belum ready "
+            "(pair=%s inbound_domain=%s xray_active=%s "
+            "port5353=%s front_ok=%s)."
+            % (sd.get("dnstt_pair") or "-",
+               sd.get("dnstt_inbound_domain") or "-",
+               sd.get("xray_active"), sd.get("port_5353_listen"),
+               sd.get("front_ok")))
     if (sd.get("x1ft_domain_actual") or sd.get("x1ft_domain")) \
             and not sd.get("x1ft_ready"):
         belum.append("SlowDNS 1FTunnel belum ready (unit "
@@ -2146,13 +2162,22 @@ KNOWN_INBOUND_TAGS = (
 # slowdns-1ftunnel yang diparse rzstate.slowdns_info/
 # set_nameservers, skema unit UDPGW badvpn-<port> + binary-nya,
 # env/argumen yang dikirim Installer ke setup.sh. Binary loopback
-# HC/Surya TIDAK diwajibkan (tertutup, tidak dibundel bahan fresh;
-# outputnya digating rantai loopback, bukan preflight).
+# HC/Surya DIBUNDEL bahan (28 Des 2026, perintah pemilik): bahan
+# tanpa bundel/unit loopback-nya ditolak di awal, fresh tidak
+# boleh lagi selesai BELUM LENGKAP gara-gara loopback absen.
 PENANDA_BAHAN = (
     ("default_backend", "penanda routing HAProxy (default_backend)"),
     ("    location / {\n        return 404;\n    }",
      "penanda routing Nginx (location / 404 persis)"),
     ("slowdns-1ftunnel", "unit SlowDNS slowdns-1ftunnel"),
+    ("slowdns-hc-loopback", "unit loopback HC slowdns-hc-loopback"),
+    ("slowdns-surya-loopback",
+     "unit loopback Surya slowdns-surya-loopback"),
+    ("slowdns-surya.b64.part", "bundel binary Surya slowdns-surya.b64.part"),
+    ("RZ_SURYA_DOMAIN", "env bahan RZ_SURYA_DOMAIN"),
+    ("-dnstt-forward 127.0.0.1:5353",
+     "forward DNSTT persis -dnstt-forward 127.0.0.1:5353"),
+    ("127.0.0.1:5302", "forward Surya ke 127.0.0.1:5302"),
     ("-hc-domain", "flag unit SlowDNS -hc-domain"),
     ("-xray-domain", "flag unit SlowDNS -xray-domain"),
     ("-dnstt-domain", "flag unit SlowDNS -dnstt-domain"),
@@ -2344,6 +2369,77 @@ def preflight_bahan(repo):
     if not ada_rz_domain:
         masalah.append("env bahan RZ_DOMAIN tidak ditemukan di bahan")
     masalah.extend(_masalah_kontrak_routing_bahan(repo))
+    # Bundel binary wajib utuh + SHA rakitan dikenal bahan:
+    # core Xray DNSTT/HC/Surya/front/1FTunnel. Bahan tanpa bundel
+    # dulu lolos preflight lalu fresh selesai BELUM LENGKAP
+    # belasan menit kemudian (noob 28 Des 2026).
+    import base64 as _b64
+    import hashlib as _hl
+    sha_dikenal = set()
+    for akar, dirs, files in os.walk(repo):
+        dirs[:] = [d for d in dirs if d not in (".git", "__pycache__")]
+        for fn in files:
+            path = os.path.join(akar, fn)
+            try:
+                if os.path.getsize(path) > 2 * 1024 * 1024:
+                    continue
+                teks = open(path, encoding="utf-8",
+                            errors="ignore").read()
+            except OSError:
+                continue
+            if "\x00" in teks:
+                continue
+            sha_dikenal.update(re.findall(r"\b[0-9a-f]{64}\b", teks))
+    for rel, label in (
+            ("fodder/xray/xray-dnstt.b64.part", "core Xray DNSTT"),
+            ("fodder/slowdns-1ftunnel/dnstt-server.b64.part",
+             "dnstt-server 1FTunnel"),
+            ("fodder/slowdns-1ftunnel/slowdns.b64.part", "binary HC"),
+            ("fodder/slowdns-1ftunnel/slowdns-surya.b64.part",
+             "binary Surya"),
+            ("fodder/slowdns-1ftunnel/slowdns-roodyzain.b64.part",
+             "binary gabungan SlowDNS")):
+        parts = []
+        i = 0
+        while True:
+            cand = os.path.join(repo, "%s%02d" % (rel, i))
+            if not os.path.isfile(cand):
+                break
+            parts.append(cand); i += 1
+        if not parts:
+            masalah.append("bundel %s tidak ada di bahan (%s00)"
+                           % (label, rel))
+            continue
+        h = _hl.sha256(); rusak = False
+        sisa = b""
+        try:
+            for cand in parts:
+                data = sisa + open(cand, "rb").read()
+                # base64 rakitan utuh: potong kelipatan 4.
+                potong = len(data) // 4 * 4
+                h.update(_b64.b64decode(data[:potong],
+                                         validate=False))
+                sisa = data[potong:]
+            if sisa.strip():
+                h.update(_b64.b64decode(sisa, validate=False))
+        except Exception:
+            rusak = True
+        if rusak or h.hexdigest() not in sha_dikenal:
+            masalah.append(
+                "bundel %s SHA rakitan tidak cocok konstanta "
+                "bahan (bundel rusak/basi)" % label)
+    # Template vless-dnstt wajib port 5353 + placeholder domain.
+    for path, teks in file_marker:
+        m = re.search(r'"tag"\s*:\s*"vless-dnstt"', teks)
+        if m:
+            seg = teks[m.start():m.start() + 1200]
+            if not re.search(r'"port"\s*:\s*5353\b', seg):
+                masalah.append("inbound vless-dnstt template "
+                               "bukan port 5353")
+            if "dnstt.invalid" not in seg and \
+                    "dnsttSettings" not in seg:
+                masalah.append("inbound vless-dnstt template "
+                               "tanpa dnsttSettings")
     return masalah
 
 
@@ -3095,13 +3191,27 @@ class Installer:
                 "public key/unit front/port 53)")
             self.log("[BELUM LENGKAP] 1FTunnel belum ready "
                      "(x1ft_ready=False).")
-        if not sd_state.get("hc_ready") and \
-                not sd_state.get("hc_loopback"):
-            catatan_ns.append(
-                "SlowDNS HC belum aktif (loopback belum "
-                "terpasang, output HC tidak ditampilkan)")
-            self.log("[CATATAN] HC belum aktif/ready, output HC "
-                     "tidak ditampilkan.")
+        if not sd_state.get("hc_ready"):
+            catatan_belum.append(
+                "SlowDNS HC belum ready (loopback 5301/binary/"
+                "pubkey/port belum lengkap), output HC tidak "
+                "ditampilkan")
+            self.log("[BELUM LENGKAP] HC belum ready "
+                     "(hc_ready=False).")
+        if not sd_state.get("surya_ready"):
+            catatan_belum.append(
+                "SlowDNS Surya belum ready (loopback 5302/"
+                "binary/pubkey/port belum lengkap), output "
+                "Surya tidak ditampilkan")
+            self.log("[BELUM LENGKAP] Surya belum ready "
+                     "(surya_ready=False).")
+        if not sd_state.get("dnstt_ready"):
+            catatan_belum.append(
+                "DNSTT DeemXray belum ready (forward :5353/"
+                "inbound vless-dnstt/port belum lengkap), "
+                "output DNSTT tidak ditampilkan")
+            self.log("[BELUM LENGKAP] DNSTT belum ready "
+                     "(dnstt_ready=False).")
         # Sinkron akun SEBELUM routing/restart: restart panel tidak
         # boleh memotong sinkron.
         laporan = STATE.sync_accounts_to_config()
@@ -3580,8 +3690,8 @@ UNIT_DIRS = ("/etc/systemd/system", "/lib/systemd/system",
 # (sslh, loopback HC/Surya, ws-stunnel, udp-custom, openvpn,
 # fail2ban, cron, UDPGW badvpn-<port>). Unit tidak ada = bahan
 # memang tidak memasangnya, bukan kegagalan restart. Binary
-# loopback HC/Surya tidak dibundel: hanya direstart bila unitnya
-# memang terpasang di server ini.
+# loopback HC/Surya dibundel bahan: direstart bila unitnya
+# terpasang di server ini.
 SERVICE_SEMUA_INTI = ("xray", "haproxy", "nginx", "slowdns-1ftunnel",
                       "slowdns-hc-loopback", "slowdns-surya-loopback",
                       "hysteria2", "dropbear", "ssh", "sslh")
