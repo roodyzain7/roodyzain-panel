@@ -36,7 +36,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from rzstate import RzState, StateError, DOMAIN_RE, PROTOS, valid_domain
 
-VERSION = "1.3.29"
+VERSION = "1.3.30"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("RZ_PANEL_DATA", "/var/lib/roodyzain-panel")
 STATE = RzState()
@@ -1084,6 +1084,12 @@ def _bahan_lengkap_live_cek():
     # lengkap, loopback absen = belum lengkap, bukan catatan.
     if not sd.get("hc_ready") or not sd.get("surya_ready"):
         return False
+    # MaxDNS SENGAJA tidak dituntut di sini: instalasi lama
+    # (bahan sebelum MaxDNS) tidak boleh dinyatakan belum
+    # lengkap retroaktif hanya karena flag -max-domain absen.
+    # Fresh/reinstall dijaga preflight penanda -max-* bahan +
+    # verifikasi installer (max_ready) + cek_ns_aktual bila
+    # flag MaxDNS ada tapi rantainya putus.
     if _sertifikat_kedaluwarsa():
         return False
     return _https_panel_menjawab(domain)
@@ -1749,7 +1755,12 @@ def cek_siap_install(domain, log, ip_publik=None, record=None,
                  or ("ns1ft-" + domain),
                  (aktual.get("surya_domain_actual")
                   or aktual.get("surya_domain"))
-                 if aktual.get("surya_loopback") else ""):
+                 if aktual.get("surya_loopback") else "",
+                 # MaxDNS bahan baru: ns-max.<domain> turunan,
+                 # reinstall domain sama memakai aktual custom.
+                 aktual.get("max_domain_actual")
+                 or aktual.get("max_domain")
+                 or ("ns-max." + domain)):
         if nama and nama not in ns_names:
             ns_names.append(nama)
     for nama in ns_names:
@@ -1810,7 +1821,9 @@ def cek_ns_aktual(domain, log, sd=None, ns_record=None,
         while time.time() < _tunggu and not (
                 sd.get("hc_ready") and sd.get("surya_ready")
                 and sd.get("dnstt_ready")
-                and sd.get("x1ft_ready")):
+                and sd.get("x1ft_ready")
+                and (not sd.get("max_domain")
+                     or sd.get("max_ready"))):
             time.sleep(2)
             sd = STATE.slowdns_info()
     deadline = time.time() + deadline_detik
@@ -1827,7 +1840,11 @@ def cek_ns_aktual(domain, log, sd=None, ns_record=None,
                  sd.get("dnstt_domain_actual")
                  or sd.get("dnstt_domain"),
                  sd.get("surya_domain_actual")
-                 or sd.get("surya_domain")):
+                 or sd.get("surya_domain"),
+                 # MaxDNS hanya yang benar-benar berflag di unit
+                 # (max_domain); state basi tanpa flag tidak
+                 # dituntut record NS-nya.
+                 sd.get("max_domain")):
         if nama and nama not in nama_ns:
             nama_ns.append(nama)
     if nama_ns:
@@ -1908,6 +1925,22 @@ def cek_ns_aktual(domain, log, sd=None, ns_record=None,
         belum.append("SlowDNS 1FTunnel belum ready (unit "
                      "front/binary/pubkey/port 53 belum lengkap)")
         log("[BELUM LENGKAP] SlowDNS 1FTunnel belum ready.")
+    # MaxDNS: flag -max-domain ada tapi rantai putus (max.pub/
+    # privkey/upstream 443/front belum lengkap) = belum lengkap
+    # pola DNSTT. Flag absen total (instalasi lama sebelum
+    # MaxDNS) BUKAN belum lengkap retroaktif.
+    if sd.get("max_domain") and not sd.get("max_ready"):
+        belum.append("MaxDNS Shadowsocks belum ready (flag "
+                     "-max-domain/max.pub/-max-upstream "
+                     "127.0.0.1:443/front belum lengkap), output "
+                     "MaxDNS tidak ditampilkan")
+        log("[BELUM LENGKAP] MaxDNS belum ready "
+            "(max_domain=%s max_pubkey=%s max_upstream=%s "
+            "front_ok=%s)."
+            % (sd.get("max_domain") or "-",
+               "ada" if sd.get("max_pubkey") else "-",
+               sd.get("max_upstream") or "-",
+               sd.get("front_ok")))
     return catatan, belum
 
 
@@ -2182,6 +2215,11 @@ PENANDA_BAHAN = (
     ("-xray-domain", "flag unit SlowDNS -xray-domain"),
     ("-dnstt-domain", "flag unit SlowDNS -dnstt-domain"),
     ("-dnstt-forward", "flag unit SlowDNS -dnstt-forward"),
+    ("-max-domain", "flag unit SlowDNS -max-domain (MaxDNS)"),
+    ("-max-privkey-file",
+     "flag unit SlowDNS -max-privkey-file (MaxDNS)"),
+    ("-max-upstream 127.0.0.1:443",
+     "upstream MaxDNS persis -max-upstream 127.0.0.1:443"),
     ("badvpn-udpgw", "binary UDPGW badvpn-udpgw"),
     ("RZ_INSTALL_BADVPN", "env bahan RZ_INSTALL_BADVPN"),
     ("RZ_DOMAIN_DNSTT", "env bahan RZ_DOMAIN_DNSTT"),
@@ -2466,7 +2504,8 @@ def domain_dnstt_instalasi(domain, domain_lama="", dnstt_lama=""):
     domain_lama = (domain_lama or "").strip().lower()
     dnstt_lama = (dnstt_lama or "").strip().lower()
     bentrok = {domain, "slow." + domain, "surya." + domain,
-               "x1ft-" + domain, "ns1ft-" + domain}
+               "x1ft-" + domain, "ns1ft-" + domain,
+               "ns-max." + domain}
     if valid_domain(dnstt_lama) and dnstt_lama not in bentrok and \
             not (domain_lama and domain_lama != domain and
                  dnstt_lama == "dnstt." + domain_lama):
@@ -2818,7 +2857,8 @@ class Installer:
             raise StateError("Format domain DNSTT tidak valid "
                              "(IP literal tidak boleh).")
         bentrok = {domain, "slow." + domain, "surya." + domain,
-                   "x1ft-" + domain, "ns1ft-" + domain}
+                   "x1ft-" + domain, "ns1ft-" + domain,
+                   "ns-max." + domain}
         if domain_dnstt in bentrok:
             raise StateError(
                 "Domain DNSTT tidak boleh sama dengan domain utama "
@@ -3212,6 +3252,19 @@ class Installer:
                 "output DNSTT tidak ditampilkan")
             self.log("[BELUM LENGKAP] DNSTT belum ready "
                      "(dnstt_ready=False).")
+        # MaxDNS wajib di instalasi yang BARU jalan ini (bahan
+        # lolos preflight penanda -max-*): flag/max.pub/upstream
+        # absen sesudah setup = belum lengkap, bukan sukses
+        # diam-diam tanpa MaxDNS. Instalasi lama yang tidak
+        # install ulang tidak dinilai di sini.
+        if not sd_state.get("max_ready"):
+            catatan_belum.append(
+                "MaxDNS Shadowsocks belum ready (flag "
+                "-max-domain/max.pub/-max-upstream "
+                "127.0.0.1:443/front belum lengkap), output "
+                "MaxDNS tidak ditampilkan")
+            self.log("[BELUM LENGKAP] MaxDNS belum ready "
+                     "(max_ready=False).")
         # Sinkron akun SEBELUM routing/restart: restart panel tidak
         # boleh memotong sinkron.
         laporan = STATE.sync_accounts_to_config()
@@ -3235,7 +3288,8 @@ class Installer:
                        ("hc_domain_actual", "x1ft_domain_actual",
                         "ns1ft_domain_actual",
                         "dnstt_domain_actual",
-                        "surya_domain_actual")]
+                        "surya_domain_actual",
+                        "max_domain_actual")]
         catatan_ns = saring_catatan_ns_awal(catatan_ns, nama_aktual)
         for c in catatan_aktual:
             if c not in catatan_ns:
@@ -4362,6 +4416,11 @@ def saring_output_live(sections):
         elif "dnstt" in j:
             ok = aktif("slowdns-1ftunnel") and bool(
                 sd.get("dnstt_ready"))
+        elif "maxdns" in j:
+            # MaxDNS: front SlowDNS + upstream 443 (xray ss-ws)
+            # dua-duanya active + rantai max_ready rzstate.
+            ok = aktif("slowdns-1ftunnel") and aktif("xray") \
+                and bool(sd.get("max_ready"))
         elif "hysteria2" in j:
             ok = aktif("hysteria2")
         elif "ssh udpgw" in j:
@@ -4384,7 +4443,8 @@ def edit_nameserver_panel(form):
     snapshot + verifikasi sesudah + rollback bila gagal.
     Dipanggil di dalam maint_guard pemanggil."""
     vals = {k: (form.get(k, "") or "").strip().lower()
-            for k in ("hc", "x1ft", "ns1ft", "dnstt", "surya")}
+            for k in ("hc", "x1ft", "ns1ft", "dnstt", "surya",
+                      "maxdns")}
     terisi = [v for v in vals.values() if v]
     for v in terisi:
         if not valid_domain(v):
@@ -4416,7 +4476,8 @@ def edit_nameserver_panel(form):
     kandidat = [os.path.join(STATE.dir, nama) for nama in (
         "slowdns-domain", "slowdns-x1ft-domain",
         "slowdns-ns1ft-domain", "dnstt-domain",
-        "slowdns-surya-domain", "config.json")]
+        "slowdns-surya-domain", "slowdns-max-domain",
+        "config.json")]
     kandidat.extend(unit_files)
     snapshot = {}
     for path in kandidat:
@@ -4458,20 +4519,24 @@ def edit_nameserver_panel(form):
             "x1ft": sd_sebelum.get("x1ft_domain_actual"),
             "ns1ft": sd_sebelum.get("ns1ft_domain_actual"),
             "dnstt": sd_sebelum.get("dnstt_domain_actual"),
-            "surya": sd_sebelum.get("surya_domain_actual")}
+            "surya": sd_sebelum.get("surya_domain_actual"),
+            "maxdns": sd_sebelum.get("max_domain_actual")}
         STATE.set_nameservers(vals["hc"], vals["x1ft"], vals["ns1ft"],
-                              vals["dnstt"], vals["surya"])
+                              vals["dnstt"], vals["surya"],
+                              vals["maxdns"])
         sd = STATE.slowdns_info()
         cocok = {"hc": sd.get("hc_domain_actual"),
                  "x1ft": sd.get("x1ft_domain_actual"),
                  "ns1ft": sd.get("ns1ft_domain_actual"),
                  "dnstt": sd.get("dnstt_domain_actual"),
-                 "surya": sd.get("surya_domain_actual")}
+                 "surya": sd.get("surya_domain_actual"),
+                 "maxdns": sd.get("max_domain_actual")}
         siap = {"hc": sd.get("hc_ready"),
                 "x1ft": sd.get("x1ft_ready"),
                 "ns1ft": sd.get("ns1ft_ready"),
                 "dnstt": sd.get("dnstt_ready"),
-                "surya": sd.get("surya_ready")}
+                "surya": sd.get("surya_ready"),
+                "maxdns": sd.get("max_ready")}
         for k, v in vals.items():
             if v and cocok.get(k) != v:
                 raise StateError(
@@ -5222,6 +5287,8 @@ document.querySelectorAll('[data-copy]').forEach(function(b){
                     or sd.get("dnstt_domain", ""))
         surya_ns = (sd.get("surya_domain_actual")
                     or sd.get("surya_domain", ""))
+        max_ns = (sd.get("max_domain_actual")
+                  or sd.get("max_domain", ""))
         rows = [svc_row("slowdns-1ftunnel", "SlowDNS (HC+1FTunnel+DNSTT)"),
                 svc_row("xray", "Xray DNSTT")]
         if x1ft_ns:
@@ -5276,7 +5343,31 @@ document.querySelectorAll('[data-copy]').forEach(function(b){
                         '<span class="bad">● forward :5353 / inbound '
                         'vless-dnstt belum lengkap, output DNSTT '
                         'tidak ditampilkan</span></div>')
-        rows.append('<div class="row"><span>Akun online %d menit</span>'
+        # MaxDNS Shadowsocks: nameserver + pubkey tampil bila
+        # flag -max-domain ada di unit; absen (bahan lama) =
+        # dijelaskan belum terpasang, bukan domain tebakan
+        # ns-max.<domain> yang belum tentu dilayani binary.
+        if sd.get("max_domain"):
+            rows.append(
+                '<div class="row"><span>MaxDNS Shadowsocks</span>'
+                '<span class="%s">%s%s</span></div>'
+                % ("mut" if sd.get("max_ready") else "bad",
+                   esc(max_ns),
+                   "" if sd.get("max_ready")
+                   else " • belum ready, output MaxDNS tidak "
+                        "ditampilkan"))
+            if sd.get("max_pubkey"):
+                rows.append(
+                    '<div class="row"><span>Public key MaxDNS'
+                    '</span><span class="mut">%s</span></div>'
+                    % esc(sd["max_pubkey"]))
+        else:
+            rows.append('<div class="row"><span>MaxDNS '
+                        'Shadowsocks</span><span class="bad">'
+                        '● belum terpasang di unit SlowDNS '
+                        '(bahan lama), output MaxDNS tidak '
+                        'ditampilkan</span></div>')
+        rows.append('<div class="row"><span>Akun online %d menit</span>' 
                     '<b>%d</b></div>' % (STATE.online_window(),
                                          len(STATE.online_users())))
         if sd.get("pubkey"):
@@ -5301,7 +5392,12 @@ document.querySelectorAll('[data-copy]').forEach(function(b){
             for n in (hc_ns, x1ft_ns, ns1ft_ns,
                       dnstt_ns,
                       surya_ns if sd.get("surya_loopback")
-                      else "") if n)
+                      else "",
+                      # Record NS MaxDNS hanya bila flag-nya
+                      # benar-benar ada di unit (ns-max.<domain>
+                      # -> <domain> di bahan baru).
+                      max_ns if sd.get("max_domain") else "")
+            if n)
         edit = ""
         if sid:
             edit = """
@@ -5321,6 +5417,8 @@ domain utama VPS ini, kalau tidak SlowDNS tidak connect dari HP.</p>
 <input name="dnstt" value="%s" placeholder="dnstt.id.contoh.web.id">
 <label>Nameserver Surya Tunnel (type Automatic, bila loopback Surya terpasang)</label>
 <input name="surya" value="%s" placeholder="surya.id.contoh.web.id">
+<label>Nameserver MaxDNS Shadowsocks (bila flag -max-domain terpasang)</label>
+<input name="maxdns" value="%s" placeholder="ns-max.id.contoh.web.id">
 <button class="btn">Simpan Nameserver</button></form>
 <h2 style="margin-top:18px">Record DNS yang harus dipasang</h2>
 <div class="row"><span>A %s</span><span class="mut">→ %s</span></div>
@@ -5331,13 +5429,17 @@ subdomain domain lain asal record NS-nya menunjuk domain utama ini.</p>
 </section>""" % (csrf_field(sid), esc(hc_ns),
                 esc(x1ft_ns), esc(ns1ft_ns),
                 esc(dnstt_ns),
-                esc(surya_ns), esc(dom), esc(ip),
+                esc(surya_ns), esc(max_ns), esc(dom), esc(ip),
                 ns_rows)
         body = ("<h2>Status SlowDNS</h2><section class=\"card\">%s"
                 "<p class=\"mut\" style=\"margin-top:10px\">Output akun "
                 "HC + Surya (VLESS/VMess/Trojan/SSH) + 1FTunnel + "
                 "VLESS type CAA, MTU 1200 (DNSTT hanya bila forward "
-                ":5353 + inbound vless-dnstt lengkap).</p></section>"
+                ":5353 + inbound vless-dnstt lengkap) + MaxDNS "
+                "Shadowsocks (hanya bila flag -max-domain + "
+                "max.pub + upstream 127.0.0.1:443 lengkap; record "
+                "NS ns-max.&lt;domain&gt; → &lt;domain&gt; wajib "
+                "dipasang).</p></section>"
                 "%s%s"
                 % ("".join(rows), edit, trial))
         self.send_html(page("SlowDNS", body, "slowdns", flash))

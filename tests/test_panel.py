@@ -70,7 +70,11 @@ def make_state(tmp):
         "-dnstt-forward 127.0.0.1:5353 "
         "-dnstt-forward x ns1ft-id.contoh.web.id 127.0.0.1:2222 "
         "-dnstt-domain surya.id.contoh.web.id "
-        "-dnstt-forward 127.0.0.1:5302\n")
+        "-dnstt-forward 127.0.0.1:5302 "
+        "-max-domain ns-max.id.contoh.web.id "
+        "-max-privkey-file " + os.path.join(tmp, "max.key") + " "
+        "-max-upstream 127.0.0.1:443\n")
+    open(os.path.join(tmp, "max.pub"), "w").write("d" * 64 + "\n")
     for nama, dom_loop in (
             ("slowdns-hc-loopback.service", "slow.id.contoh.web.id"),
             ("slowdns-surya-loopback.service",
@@ -108,6 +112,9 @@ def tulis_bahan_bagus(repo, panel_mod, tags=None):
         "EOF\n"
         "slowdns-1ftunnel -hc-domain slow.contoh -xray-domain "
         "x1ft-contoh -dnstt-domain dnstt.contoh "
+        "-max-domain ns-max.contoh "
+        "-max-privkey-file /root/slowdns-1ftunnel/max.key "
+        "-max-upstream 127.0.0.1:443 "
         "-dnstt-forward 127.0.0.1:5353 "
         "-dnstt-forward x ns1ft-contoh 127.0.0.1:2222\n"
         "forward 127.0.0.1:5302\n"
@@ -862,7 +869,8 @@ def test_audit_panel():
         ns_record={"dnstt.id.contoh.web.id": set(),
                    "slow.id.contoh.web.id": None,
                    "x1ft-id.contoh.web.id": {"id.contoh.web.id"},
-                   "ns1ft-id.contoh.web.id": {"id.contoh.web.id"}})
+                   "ns1ft-id.contoh.web.id": {"id.contoh.web.id"},
+                   "ns-max.id.contoh.web.id": {"id.contoh.web.id"}})
     check("disk 2GB cek /, /tmp, /var + NS jadi catatan bukan gagal",
           disk_tmp_gagal and len(catatan) == 2
           and any("CATATAN" in x and "NS" in x for x in logs))
@@ -2172,10 +2180,11 @@ def test_audit_silang():
     import panel as panel_mod
     src = open(os.path.join(ROOT, "panel.py")).read()
     sh = open(os.path.join(ROOT, "install-panel.sh")).read()
-    check("versi panel 1.3.29 konsisten",
-          panel_mod.VERSION == "1.3.29"
+    check("versi panel 1.3.30 konsisten",
+          panel_mod.VERSION == "1.3.30"
           and open(os.path.join(ROOT, "VERSION")).read().strip()
-          == "1.3.29")
+          == "1.3.30"
+          and 'VERSI_SCRIPT="1.3.30"' in sh)
 
     # 1. Update script menghidupkan menu -> dihapus lagi+verifikasi.
     root = tempfile.mkdtemp()
@@ -2568,6 +2577,147 @@ def test_dnstt_gate():
           st.slowdns_info()["dnstt_domain"] == ""
           and not seksi_dnstt())
 
+
+
+
+def test_maxdns():
+    """MaxDNS Shadowsocks v1.3.30: output link persis + gerbang
+    rantai lengkap, absen != BELUM LENGKAP retroaktif, edit
+    nameserver MaxDNS, halaman SlowDNS, preflight penanda."""
+    os.environ["RZ_PANEL_MOCK"] = "1"
+    import panel as panel_mod
+    import rzstate as rz_mod
+    tmp = tempfile.mkdtemp(prefix="rz-maxdns-")
+    st = make_state(tmp)
+    ss = st.create_account("shadowsocks", "maxss01", 30, 2)
+    unit = os.path.join(os.environ["RZ_SYSTEMD_DIR"],
+                        "slowdns-1ftunnel.service")
+    unit_asli = open(unit).read()
+    sd = st.slowdns_info()
+    secs = dict(st.output_sections(ss))
+    link = ("maxdns://%s@id.contoh.web.id:53"
+            "?domain=ns-max.id.contoh.web.id&mode=max"
+            "&resolver=auto&proto=shadowsocks&password=%s"
+            "&method=aes-128-gcm&addr=id.contoh.web.id&port=443"
+            "&sni=id.contoh.web.id&path=%%2Fss-ws&net=ws&tls=1"
+            "#maxss" % ("d" * 64, ss["id"]))
+    check("keypair MaxDNS tidak merusak gerbang 1FTunnel",
+          sd["x1ft_ready"] and sd["ns1ft_ready"])
+    check("MaxDNS tampil: rantai lengkap, link persis format",
+          sd["max_ready"] and sd["max_domain"]
+          == "ns-max.id.contoh.web.id"
+          and secs.get("◇ MaxDNS Shadowsocks") == link)
+    vl = st.create_account("vless", "maxvl01", 30, 2)
+    check("MaxDNS hanya Shadowsocks",
+          not any("MaxDNS" in t for t, _ in st.output_sections(vl)))
+    # Gerbang live panel ikut max_ready.
+    state_lama = panel_mod.STATE
+    panel_mod.STATE = st
+    try:
+        tampil, sembunyi = panel_mod.saring_output_live(
+            st.output_sections(ss))
+    finally:
+        panel_mod.STATE = state_lama
+    check("MaxDNS lolos gerbang output live mock",
+          any("MaxDNS" in t for t, _ in tampil)
+          and not any("MaxDNS" in t for t in sembunyi))
+    # Halaman SlowDNS: nameserver + pubkey utuh + record NS.
+    panel_mod.STATE = st
+    try:
+        halaman = []
+        palsu = object.__new__(panel_mod.Handler)
+        palsu.send_html = lambda body, **kw: halaman.append(body)
+        panel_mod.Handler.slowdns_page(palsu, sid="tes-sid")
+    finally:
+        panel_mod.STATE = state_lama
+    check("halaman SlowDNS MaxDNS ns+pubkey+record NS+edit",
+          halaman and "ns-max.id.contoh.web.id" in halaman[0]
+          and "d" * 64 in halaman[0]
+          and "NS ns-max.id.contoh.web.id" in halaman[0]
+          and 'name="maxdns"' in halaman[0])
+    # max.pub hilang: tidak ready, output sembunyi.
+    os.remove(os.path.join(tmp, "max.pub"))
+    check("MaxDNS sembunyi: max.pub tidak terbaca",
+          not st.slowdns_info()["max_ready"]
+          and not any("MaxDNS" in t
+                      for t, _ in st.output_sections(ss)))
+    open(os.path.join(tmp, "max.pub"), "w").write("d" * 64 + "\n")
+    # Pubkey bukan 64 hex: link tidak valid, sembunyi.
+    open(os.path.join(tmp, "max.pub"), "w").write("bukan-hex\n")
+    check("MaxDNS sembunyi: max.pub bukan 64 hex",
+          not st.slowdns_info()["max_ready"]
+          and not any("MaxDNS" in t
+                      for t, _ in st.output_sections(ss)))
+    open(os.path.join(tmp, "max.pub"), "w").write("d" * 64 + "\n")
+    # Method bukan aes-128-gcm: sembunyi.
+    method_lama = rz_mod.SS_METHOD
+    rz_mod.SS_METHOD = "aes-256-gcm"
+    try:
+        tanpa_method = not any(
+            "MaxDNS" in t for t, _ in st.output_sections(ss))
+    finally:
+        rz_mod.SS_METHOD = method_lama
+    check("MaxDNS sembunyi: method bukan aes-128-gcm",
+          tanpa_method and st.slowdns_info()["max_ready"])
+    # Upstream salah: flag ada tapi rantai putus = BELUM LENGKAP.
+    open(unit, "w").write(unit_asli.replace(
+        "-max-upstream 127.0.0.1:443", "-max-upstream 127.0.0.1:80"))
+    sd_putus = st.slowdns_info()
+    _cat, belum_putus = panel_mod.cek_ns_aktual(
+        "id.contoh.web.id", lambda *a: None, sd=sd_putus,
+        ns_record={})
+    check("MaxDNS flag ada upstream salah = belum lengkap",
+          not sd_putus["max_ready"]
+          and any("MaxDNS" in b for b in belum_putus)
+          and not any("MaxDNS" in t
+                      for t, _ in st.output_sections(ss)))
+    # Edit nameserver MaxDNS: flag unit + state + output berubah.
+    open(unit, "w").write(unit_asli)
+    st.set_nameservers("", "", "", "", "",
+                       "ns-max2.id.contoh.web.id")
+    secs2 = dict(st.output_sections(ss))
+    check("edit nameserver MaxDNS mengubah unit+output",
+          "-max-domain ns-max2.id.contoh.web.id" in open(unit).read()
+          and st._read("slowdns-max-domain")
+          == "ns-max2.id.contoh.web.id"
+          and "domain=ns-max2.id.contoh.web.id"
+          in secs2.get("◇ MaxDNS Shadowsocks", ""))
+    # Bahan lama tanpa flag MaxDNS: output sembunyi, TIDAK belum
+    # lengkap retroaktif, edit ditolak sebelum mutasi.
+    tanpa_max = re.sub(r" -max-domain \S+ -max-privkey-file \S+"
+                       r" -max-upstream \S+", "", open(unit).read())
+    open(unit, "w").write(tanpa_max)
+    if os.path.isfile(os.path.join(tmp, "slowdns-max-domain")):
+        os.remove(os.path.join(tmp, "slowdns-max-domain"))
+    sd_lama = st.slowdns_info()
+    _cat2, belum_lama = panel_mod.cek_ns_aktual(
+        "id.contoh.web.id", lambda *a: None, sd=sd_lama,
+        ns_record={})
+    try:
+        st.set_nameservers("", "", "", "", "",
+                           "ns-max9.id.contoh.web.id")
+        edit_tolak = False
+    except StateError:
+        edit_tolak = True
+    check("MaxDNS absen bahan lama: sembunyi, bukan belum lengkap, "
+          "edit ditolak tanpa mutasi",
+          sd_lama["max_domain"] == "" and not sd_lama["max_ready"]
+          and not any("MaxDNS" in b for b in belum_lama)
+          and not any("MaxDNS" in t
+                      for t, _ in st.output_sections(ss))
+          and edit_tolak
+          and st._read("slowdns-max-domain") == ""
+          and "ns-max9" not in open(unit).read())
+    # Preflight bahan: penanda -max-* wajib (bahan baru).
+    repo = tempfile.mkdtemp()
+    tulis_bahan_bagus(repo, panel_mod)
+    lolos = panel_mod.preflight_bahan(repo) == []
+    p_setup = os.path.join(repo, "setup.sh")
+    open(p_setup, "w").write(open(p_setup).read().replace(
+        "-max-domain ns-max.contoh ", ""))
+    masalah = panel_mod.preflight_bahan(repo)
+    check("preflight bahan wajib penanda MaxDNS",
+          lolos and any("MaxDNS" in m for m in masalah))
 
 
 def test_integrasi_audit():
@@ -3213,6 +3363,7 @@ if __name__ == "__main__":
     state_dir = test_state()
     test_http(state_dir)
     test_dnstt_gate()
+    test_maxdns()
     test_hapus_menu()
     test_audit_fresh()
     test_audit_panel()

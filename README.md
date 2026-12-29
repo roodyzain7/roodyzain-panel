@@ -54,13 +54,18 @@ port 3000 ditutup otomatis dari luar.
   sniff-http), 1FTunnel,
   DNSTT DeemXray (VLESS saja, type DNS CAA, hanya bila pasangan
   forward `:5353` di unit SlowDNS + inbound `vless-dnstt` di config
-  Xray lengkap), SSH UDPGW 7100-7600.
+  Xray lengkap), MaxDNS Shadowsocks (link `maxdns://…#maxss`, hanya
+  bila flag `-max-domain` + `-max-privkey-file` + `-max-upstream
+  127.0.0.1:443` di unit `slowdns-1ftunnel` + file `max.pub` 64 hex
+  terbaca/cocok + method `aes-128-gcm`), SSH UDPGW 7100-7600.
   Tanpa DNSTT VMess/Trojan,
   tanpa QR.
-- **SlowDNS** — status HC/Surya/1FTunnel/DNSTT, nameserver, public key,
-  akun online, trial 1 hari, **edit nameserver** (HC, 1FTunnel Xray,
-  1FTunnel SSH, DNSTT DeemXray, Surya Tunnel) + daftar record NS yang harus
-  dipasang di DNS; output akun ikut berubah sesudah simpan.
+- **SlowDNS** — status HC/Surya/1FTunnel/DNSTT/MaxDNS, nameserver,
+  public key (MaxDNS ditampilkan utuh), akun online, trial 1 hari,
+  **edit nameserver** (HC, 1FTunnel Xray, 1FTunnel SSH, DNSTT
+  DeemXray, Surya Tunnel, MaxDNS) + daftar record NS yang harus
+  dipasang di DNS (termasuk `ns-max.<domain>` → `<domain>` bila
+  MaxDNS terpasang); output akun ikut berubah sesudah simpan.
 - **Situs Dikunjungi** — domain/subdomain saja yang dikunjungi akun
   dari access log Xray (tujuan IP tidak ditampilkan/dihitung):
   15 situs teratas total + per akun, koneksi per akun
@@ -94,6 +99,15 @@ port 3000 ditutup otomatis dari luar.
   halaman SlowDNS menjelaskan DNSTT belum lengkap, bukan
   menampilkan domain basi. 1FTunnel tampil bila nameserver + public
   key bahan terbaca.
+- Output MaxDNS Shadowsocks tampil hanya bila rantai lengkap:
+  flag `-max-domain`/`-max-privkey-file`/`-max-upstream
+  127.0.0.1:443` di unit `slowdns-1ftunnel`, `max.pub` pasangan
+  privkey terbaca 64 hex, method `aes-128-gcm`, front + Xray
+  active. Instalasi lama tanpa flag MaxDNS tidak dinyatakan
+  BELUM LENGKAP retroaktif dan outputnya disembunyikan jujur;
+  Start Installation baru mewajibkan penanda `-max-*` di bahan
+  (preflight) + `max_ready` sesudah setup, flag ada tapi rantai
+  putus = BELUM LENGKAP pola DNSTT.
 - Start Installation mengunduh bahan dari repo `roodyzain-vpn` dan
   menjalankan installer-nya mode non-interaktif dengan flock anti dobel
   dan timeout 60 menit. Password instalasi diverifikasi terhadap hash
@@ -131,6 +145,7 @@ python3 tests/test_panel.py
 - v1.3.10: audit panel — routing+restart panel paling akhir sesudah result/banner persisten; state instalasi + marker bahan selesai persisten (marker hanya sesudah sukses penuh routing+healthz); routing selalu reload + cek rc nginx/haproxy + healthz sebelum tutup bootstrap; installer gagal tidak menutup bootstrap dan melewati UDPGW/menu/sinkron; sinkron akun per inbound, satu akun gagal tidak menghentikan sisanya, xray diverifikasi active, gagal = belum lengkap; satu lock pemeliharaan (instalasi menolak JOB Features + mutasi akun + update/restart panel); blok marker auto-menu .bashrc dihapus utuh; install-panel staging + tukar atomik + rollback healthz versi, cek port sebelum mutasi, bind/port efektif dari env, enable gagal = gagal, password otomatis 16 hex; preflight tarball bahan (tag+marker per inbound, penanda routing) sebelum setup; UDPGW gagal = belum lengkap, unit lama hanya dimatikan sesudah unit baru aktif, binary dicari /usr/bin + /usr/sbin; backup/restore panel satu format (etc/xray), restore lalu routing+sinkron+verifikasi; cek NS SlowDNS/DNSTT jadi catatan, domain IP literal ditolak; disk 2 GB di /, /tmp, /var; ekstrak tar menolak link/device + batas ukuran + retry tar korup; parse env bind per baris; subprocess utf-8 errors=replace, timeout membunuh process group.
 - v1.3.14: banner SlowDNS dikembalikan ke semula (output + nama profil tanpa banner).
 - v1.3.15: link SlowDNS HC VLESS dibetulkan ke TCP 443 (mux raw), sebelumnya WS 80 tidak connect.
+- v1.3.30: MaxDNS Shadowsocks SlowDNS — output akun Shadowsocks ditambah link `maxdns://<pubkey64hex>@<domain>:53?domain=ns-max.<domain>&mode=max&resolver=auto&proto=shadowsocks&password=<password SS>&method=aes-128-gcm&addr=<domain>&port=443&sni=<domain>&path=%2Fss-ws&net=ws&tls=1#maxss` hanya bila rantai lengkap (flag `-max-domain`/`-max-privkey-file`/`-max-upstream 127.0.0.1:443` di unit `slowdns-1ftunnel` + `max.pub` terbaca/cocok + method `aes-128-gcm` + front/Xray active); halaman SlowDNS menampilkan nameserver + public key MaxDNS + record NS `ns-max.<domain>` → `<domain>`, Edit Nameserver ikut MaxDNS (validasi flag sebelum mutasi + rollback pola existing, bahan lama tanpa flag ditolak jujur); preflight bahan mewajibkan penanda `-max-*`, instalasi baru wajib `max_ready`, instalasi lama tanpa MaxDNS tidak BELUM LENGKAP retroaktif. SHA bundel gabungan tidak di-hardcode panel: preflight mencocokkan SHA rakitan bundel dengan konstanta SHA di bahan, jadi binary baru cukup dibundel + konstanta SHA-nya di bahan terminal.
 - v1.3.29: HC + Surya + DNSTT fresh lengkap — binary Surya loopback dibundel bahan `roodyzain-vpn` (base64 berpotongan + SHA-256, unit `slowdns-surya-loopback`, domain fresh `surya.<domain>`, pasangan/keypair lama di-preserve); preflight bahan mewajibkan bundel/unit HC+Surya + `RZ_SURYA_DOMAIN`; instalasi dinyatakan lengkap hanya bila `hc_ready` + `surya_ready` + `dnstt_ready` semua terbukti (loopback absen = BELUM LENGKAP, bukan catatan). Ketikan password panel di terminal `install-panel.sh` ditampilkan (echo nyala), tidak disamarkan.
 - v1.3.28: audit lanjutan panel — flock setup `-o` + loop baca setup cek exit/drain 2 detik + `run_pg` tidak menunggu EOF cucu; watchdog pending per jenis+token (script unik, `systemctl` timeout 120, flock gagal log `watchdog.log` + pending diperpanjang/retry, spawn dicek poll + fallback tanpa scope, update spawn gagal rollback swap saat itu), pending+spawn sebelum maint dilepas Installer/JOB; rollback update healthz versi lama lalu routing `--no-restart` + restart sekali lagi, bind dibuka hanya bila rollback gagal; cookie Secure hanya proto https dari proxy loopback, HAProxy set `X-Forwarded-Proto` sesuai `ssl_fc` + `X-Real-IP %[src]`, Nginx `location = /panel` 301 `/panel/` + header diverifikasi; preflight kontrak routing per file (penjaga `RZ_MODE_PANEL` wajib di file yang sama); timeout routing 300 detik, routing flock eksklusif sendiri + exception `apply_*` tetap rollback snapshot + copy rollback dijaga; cache cek bahan live 45 detik, cek live dilewati saat Installer/JOB jalan dan di halaman login, throttle heal hanya sesudah cek jalan; log installer tidak melempar OSError, marker/persist return bool dan gagalnya masuk banner belum lengkap; rate-limit login mencatat percobaan sebelum PBKDF2 + maks 2 verifikasi bersamaan; prune backup mengecualikan backup aktif; setup rc!=0 memulihkan DB hilang + sinkron sebelum routing keep-bootstrap; nameserver DNSTT memakai `dnstt_domain_actual`; reconcile marker `berjalan` sesudah panel restart (tunggu bahan bebas, hapus menu, routing, marker jujur); bootstrap tidak ditutup bila HTTPS DNS biasa gagal dan record A terbukti mismatch.
 - v1.3.27: audit instalasi ulang panel + bahan — kontrak mode panel eksplisit: panel memanggil `setup.sh` bahan dengan `RZ_MODE_PANEL=1` + `RZ_PANEL_ROUTING_AKHIR=panel`, setup hanya memasang routing `--keep-bootstrap` dan tidak merestart panel/menutup bootstrap di tengah Start Installation (routing akhir + restart tanggung jawab panel); preflight menolak bahan yang memanggil routing default/restart panel tanpa penjaga `RZ_MODE_PANEL` di kode (penanda di komentar tidak dihitung). Marker `berjalan`/`belum_lengkap`/`gagal` divalidasi live (`*_ready` SlowDNS, UDPGW listen, HTTPS panel) dan hanya dipulihkan lewat jalur terkunci, render GET murni baca. Watchdog restart pending menolak mutasi/JOB baru. Sinkron akun: locked/expired tidak dihidupkan dan client-nya dibuang dari config (`removed_locked`/`removed_expired` tampil di log installer/restore), fan-out inbound hilang = `incomplete`. Output SlowDNS digerbang `*_ready`, nameserver yang dicek/ditampilkan yang aktual custom (`*_domain_actual`, ns1ft tidak ditebak), edit nameserver tanpa unit front/loopback ditolak sebelum mutasi + verifikasi `*_ready` sesudah simpan dengan rollback. Routing HAProxy ACL hanya ke frontend target (`rz_frontend`/`nginx_backend`), strip `location /panel/` Nginx indentasi bebas + komentar tidak dihitung + `proxy_pass` diverifikasi, argumen routing typo ditolak, dua file routing rollback bersama bila satu gagal. Unit panel `KillMode=process` (template + install-panel + update panel) supaya restart panel tidak membunuh setup bahan anak. Downgrade panel ditolak `install-panel.sh` kecuali `RZ_PANEL_ALLOW_DOWNGRADE=1`.

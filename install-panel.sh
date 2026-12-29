@@ -51,7 +51,7 @@ LOG_APT=""
 ANAK_PANJANG_PID=""
 # Versi script ini sendiri (sama VERSION repo saat dirilis):
 # tarball unduhan yang lebih tua dari script ditolak (cache basi).
-VERSI_SCRIPT="1.3.29"
+VERSI_SCRIPT="1.3.30"
 ADA_APP_LAMA=0
 ADA_ENV_LAMA=0
 ADA_UNIT_LAMA=0
@@ -1023,7 +1023,8 @@ KANONIK = {"RZ_PANEL_BIND", "RZ_PANEL_PORT", "RZ_PANEL_DATA",
 BOLEH = {"RZ_ACCESS_LOG", "RZ_BACKUP_DIR", "RZ_HAPROXY_CFG",
          "RZ_HYSTERIA_CONFIG", "RZ_LIMITIP_BIN", "RZ_NGINX_CFG",
          "RZ_SLOWDNS_1FT_PUBKEY_FILE", "RZ_SLOWDNS_HC_PUBKEY_FILE",
-         "RZ_SLOWDNS_SURYA_PUBKEY_FILE", "RZ_SYSTEMD_DIR",
+         "RZ_SLOWDNS_SURYA_PUBKEY_FILE", "RZ_SLOWDNS_MAX_PUBKEY_FILE",
+         "RZ_SYSTEMD_DIR",
          "RZ_TG_CONF", "RZ_WHO_OUTPUT", "RZ_XRAY_DIR",
          "RZ_XRAY_DOMAIN_FILE", "RZ_XRAY_SERVER_IP_FILE"}
 out, secret_lama, dibuang, nilai_boleh = [], "", [], {}

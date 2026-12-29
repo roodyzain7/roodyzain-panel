@@ -1738,22 +1738,33 @@ class RzState:
                     or re.match(r"^[A-Za-z0-9+/]{43}=$", pub))
 
     @classmethod
-    def _pubkey_cocok(cls, unit_text, pub):
+    def _pubkey_cocok(cls, unit_text, pub, hanya_max=False):
         """Pubkey yang ditampilkan cocok dengan pasangan kunci di
         unit, SEJAUH bisa ditentukan: token path *.key di
         ExecStart (relatif terhadap WorkingDirectory=) yang file
         *.pub pasangannya ada harus sama persis. Tidak ada token
         kunci yang bisa ditentukan = tidak terbukti salah (panel
         tetap harus cek live), pasangan ada tapi beda = jalur
-        mati, jangan tampilkan."""
+        mati, jangan tampilkan. Unit front memuat DUA keypair
+        (1FTunnel server.key + MaxDNS -max-privkey-file max.key):
+        token sesudah -max-privkey-file hanya untuk pubkey
+        MaxDNS (hanya_max=True), jalur lain mengabaikannya —
+        kalau dicampur, pubkey 1FTunnel dinilai tidak cocok
+        gara-gara pasangan max.pub."""
         if not pub:
             return False
         m = re.search(r"(?m)^WorkingDirectory=\s*(\S+)",
                       unit_text or "")
         workdir = m.group(1).strip("\"'") if m else ""
         pasangan = set()
-        for tok in cls._exec_tokens(unit_text):
+        tokens = cls._exec_tokens(unit_text)
+        for i, tok in enumerate(tokens):
             tok = tok.strip("\"'").rstrip(",")
+            kunci_max = tok.startswith("-max-privkey-file=") or (
+                i > 0 and tokens[i - 1].strip("\"'")
+                == "-max-privkey-file")
+            if kunci_max != hanya_max:
+                continue
             if "=" in tok and tok.rsplit("=", 1)[1].endswith(
                     (".key", ".pub")):
                 tok = tok.rsplit("=", 1)[1]
@@ -1979,7 +1990,7 @@ class RzState:
         return None
 
     def slowdns_info(self):
-        """Baca domain+pubkey SlowDNS (HC + Surya + 1FTunnel + DNSTT).
+        """Baca domain+pubkey SlowDNS (HC + Surya + 1FTunnel + DNSTT + MaxDNS).
 
         Field domain lama tetap: nilai aktual dari unit/file state
         custom yang ada (BUKAN turunan nama — ns1ft tidak lagi
@@ -2013,6 +2024,14 @@ class RzState:
 
         x1ft_flag = flag_domain("-xray-domain")
         hc_flag = flag_domain("-hc-domain")
+        # MaxDNS (Shadowsocks SlowDNS): flag di unit front yang
+        # sama, keypair sendiri (max.key/max.pub), upstream
+        # loopback 443 (HAProxy -> ss-ws TLS). Absen di bahan
+        # lama = jalur tidak ada, bukan instalasi rusak.
+        max_flag = flag_domain("-max-domain")
+        max_privkey = flag_domain("-max-privkey-file")
+        max_upstream = flag_domain("-max-upstream")
+        max_actual = max_flag or self._read("slowdns-max-domain")
         ns1ft_flag = self._ns1ft_dari_unit(svc)
         x1ft = x1ft_flag or self._read("slowdns-x1ft-domain")
         hc = hc_flag or self._read("slowdns-domain")
@@ -2064,6 +2083,23 @@ class RzState:
         pub = baca_pub("RZ_SLOWDNS_1FT_PUBKEY_FILE",
                        "/root/slowdns-1ftunnel/server.pub",
                        "slowdns-1ftunnel.pub")
+        # max.pub pasangan -max-privkey-file di unit didahulukan:
+        # pubkey yang ditampilkan harus pasangan kunci yang
+        # benar-benar dipakai binary, bukan file sisa. Tanpa flag
+        # privkey, jalur baku bahan + state panel jadi cadangan.
+        max_pub = ""
+        if max_privkey:
+            pasangan_pub = (max_privkey[:-4] + ".pub"
+                            if max_privkey.endswith(".key")
+                            else max_privkey + ".pub")
+            try:
+                max_pub = open(pasangan_pub).read().strip()
+            except OSError:
+                max_pub = ""
+        if not max_pub:
+            max_pub = baca_pub("RZ_SLOWDNS_MAX_PUBKEY_FILE",
+                               "/root/slowdns-1ftunnel/max.pub",
+                               "slowdns-max.pub")
         hc_forward = bool(re.search(
             r"-hc-(?:forward|upstream)\b[^\n]*127\.0\.0\.1:5301\b",
             svc))
@@ -2125,6 +2161,25 @@ class RzState:
                 and self._port_listen(5353)),
             "dnstt_pair": dnstt_pair,
             "dnstt_inbound_domain": inbound_domain,
+            "max_domain": max_flag,
+            "max_domain_actual": max_actual,
+            "max_pubkey": max_pub,
+            "max_upstream": max_upstream,
+            # Ready MaxDNS: flag -max-domain aktual di unit front
+            # + max.pub terbaca 64 hex (format link maxdns://)
+            # dan cocok pasangan kunci unit sejauh bisa ditentukan
+            # + upstream loopback 443 persis tujuan link SS WS TLS
+            # + front live. Method aes-128-gcm dicek di output
+            # (SS_METHOD). Flag absen (bahan lama) = tidak ready
+            # tapi TIDAK belum lengkap retroaktif.
+            "max_ready": bool(
+                front_live and max_flag and max_flag == max_actual
+                and max_privkey
+                and max_upstream in ("127.0.0.1:443",
+                                     "localhost:443")
+                and re.match(r"^[0-9a-fA-F]{64}$", max_pub or "")
+                and self._pubkey_cocok(svc, max_pub,
+                                       hanya_max=True)),
             "xray_active": self._service_active("xray"),
             "port_5353_listen": self._port_listen(5353),
             "ip": self._read("server-ip"),
@@ -2133,7 +2188,7 @@ class RzState:
     def output_sections(self, acc):
         """[(judul, isi)] format ◇: WS + HC + Surya
         (VLESS/VMess/Trojan/SSH) + 1FTunnel + DNSTT DeemXray
-        (VLESS saja). Tanpa QR."""
+        (VLESS saja) + MaxDNS (Shadowsocks saja). Tanpa QR."""
         proto, user, cid = acc["proto"], acc["user"], acc["id"]
         dom = self.domain()
         sd = self.slowdns_info()
@@ -2367,6 +2422,22 @@ class RzState:
                          "&utls=none#%s-DNSTT\nType DNS : CAA\n"
                          "MTU      : 1200 (turunkan 1000/800 bila bengong)"
                          % (cid, sd["ip"] or dom, sd["dnstt_domain"], user)))
+        # MaxDNS Shadowsocks SlowDNS: hanya bila rantai lengkap
+        # (max_ready: flag -max-domain di unit front + max.pub
+        # 64 hex terbaca/cocok + upstream loopback 443 + front
+        # live) DAN method akun aes-128-gcm. Bahan lama tanpa
+        # flag MaxDNS tidak menampilkan link jalur mati.
+        if proto == "shadowsocks" and SS_METHOD == "aes-128-gcm" \
+                and sd.get("max_ready") and sd.get("max_domain") \
+                and sd.get("max_pubkey"):
+            secs.append(("◇ MaxDNS Shadowsocks",
+                         "maxdns://%s@%s:53?domain=%s&mode=max"
+                         "&resolver=auto&proto=shadowsocks"
+                         "&password=%s&method=aes-128-gcm&addr=%s"
+                         "&port=443&sni=%s&path=%%2Fss-ws&net=ws"
+                         "&tls=1#maxss"
+                         % (sd["max_pubkey"], dom, sd["max_domain"],
+                            cid, dom, dom)))
         return secs
 
 
@@ -2554,19 +2625,19 @@ class RzState:
         return True
 
     def set_nameservers(self, hc, x1ft, ns1ft, dnstt, surya="",
-                        install_lock_held=False):
+                        maxdns="", install_lock_held=False):
         """Edit nameserver di bawah lock installer bahan
         non-blocking: instalasi bahan yang sedang jalan tidak
         ditimpa unit/state-nya. Pemanggil yang sudah memegang
         flock bahan sendiri wajib install_lock_held=True."""
         with self._install_lock(already_held=install_lock_held):
             return self._set_nameservers_locked(
-                hc, x1ft, ns1ft, dnstt, surya)
+                hc, x1ft, ns1ft, dnstt, surya, maxdns)
 
     def _set_nameservers_locked(self, hc, x1ft, ns1ft, dnstt,
-                                surya=""):
+                                surya="", maxdns=""):
         """Edit nameserver SlowDNS (HC/1FTunnel Xray/1FTunnel SSH/
-        DNSTT/Surya Tunnel): tulis file state + unit
+        DNSTT/Surya Tunnel/MaxDNS): tulis file state + unit
         slowdns-1ftunnel (+hc/surya-loopback) + domain inbound
         vless-dnstt, backup unit, restart service.
         Kosong = pertahankan nilai aktual sekarang (custom
@@ -2591,12 +2662,15 @@ class RzState:
                   "dnstt": sd.get("dnstt_domain_actual",
                                   sd["dnstt_domain"]),
                   "surya": sd.get("surya_domain_actual",
-                                  sd.get("surya_domain", ""))}
+                                  sd.get("surya_domain", "")),
+                  "max": sd.get("max_domain_actual",
+                                sd.get("max_domain", ""))}
         vals = {"hc": (hc or aktual["hc"]).strip().lower(),
                 "x1ft": (x1ft or aktual["x1ft"]).strip().lower(),
                 "ns1ft": (ns1ft or aktual["ns1ft"]).strip().lower(),
                 "dnstt": (dnstt or aktual["dnstt"]).strip().lower(),
-                "surya": (surya or aktual["surya"]).strip().lower()}
+                "surya": (surya or aktual["surya"]).strip().lower(),
+                "max": (maxdns or aktual["max"]).strip().lower()}
         berubah = {k: vals[k] != (aktual[k] or "").strip().lower()
                    for k in vals}
         for k, v in vals.items():
@@ -2652,7 +2726,25 @@ class RzState:
             text = orig
             for flag, kunci, sekarang in (
                     ("-hc-domain", "hc", aktual["hc"]),
-                    ("-xray-domain", "x1ft", aktual["x1ft"])):
+                    ("-xray-domain", "x1ft", aktual["x1ft"]),
+                    ("-max-domain", "max", aktual["max"])):
+                # MaxDNS diganti hanya bila rantai flag-nya
+                # lengkap di unit: domain saja tanpa privkey/
+                # upstream 443 = link maxdns jalur mati, tolak
+                # sebelum mutasi (bahan lama belum ada MaxDNS).
+                if kunci == "max" and berubah["max"] and not (
+                        re.search(r"-max-privkey-file[\s=]+\S+",
+                                  text)
+                        and re.search(
+                            r"-max-upstream[\s=]+"
+                            r"(?:127\.0\.0\.1|localhost):443\b",
+                            text)):
+                    raise StateError(
+                        "Flag -max-privkey-file/-max-upstream "
+                        "127.0.0.1:443 tidak ditemukan di unit "
+                        "slowdns-1ftunnel — MaxDNS belum terpasang, "
+                        "nameserver MaxDNS tidak bisa diganti dari "
+                        "panel, belum ada yang diubah.")
                 if not vals[kunci]:
                     continue
                 pat = re.compile(r"(%s[\s=]+)(\S+)" % re.escape(flag))
@@ -2846,7 +2938,8 @@ class RzState:
                         ("slowdns-x1ft-domain", vals["x1ft"]),
                         ("slowdns-ns1ft-domain", vals["ns1ft"]),
                         ("dnstt-domain", vals["dnstt"]),
-                        ("slowdns-surya-domain", vals["surya"]))
+                        ("slowdns-surya-domain", vals["surya"]),
+                        ("slowdns-max-domain", vals["max"]))
                        if val]
         sentuh = []
         for path, baru in ((unit, unit_baru), (hc_unit, hc_unit_baru),
@@ -2973,7 +3066,9 @@ class RzState:
                                      sd_baru["dnstt_domain"]),
                 "surya": sd_baru.get("surya_domain_actual",
                                      sd_baru.get("surya_domain",
-                                                 ""))}
+                                                 "")),
+                "max": sd_baru.get("max_domain_actual",
+                                   sd_baru.get("max_domain", ""))}
             masalah_verif = []
             for kunci in vals:
                 if berubah[kunci] and vals[kunci] and \
