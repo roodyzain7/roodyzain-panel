@@ -36,7 +36,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from rzstate import RzState, StateError, DOMAIN_RE, PROTOS, valid_domain
 
-VERSION = "1.3.31"
+VERSION = "1.3.32"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("RZ_PANEL_DATA", "/var/lib/roodyzain-panel")
 STATE = RzState()
@@ -1078,7 +1078,12 @@ def _bahan_lengkap_live_cek():
     # port listen), bukan sekadar domain/pubkey di file state:
     # state basi tanpa rantai live tidak boleh memulihkan badge.
     if not (sd.get("front_ok") and sd.get("x1ft_ready")
+            and sd.get("ns1ft_ready")
             and sd.get("dnstt_ready")):
+        return False
+    # MaxDNS berflag tapi rantai putus = belum lengkap; flag
+    # absen total (bahan lama) tidak retroaktif (lihat bawah).
+    if sd.get("max_domain") and not sd.get("max_ready"):
         return False
     # HC + Surya dibundel bahan (28 Des 2026): fresh wajib
     # lengkap, loopback absen = belum lengkap, bukan catatan.
@@ -1129,6 +1134,27 @@ def bahan_terinstall(boleh_live=True):
     return _bahan_lengkap_live()
 
 
+def _routing_no_restart():
+    """apply-panel-routing --no-restart (tutup bind bootstrap di
+    env, restart diserahkan pemanggil). True bila rc 0."""
+    routing = os.path.join(BASE_DIR, "apply-panel-routing.py")
+    if not os.path.isfile(routing):
+        return False
+    env = _env_tanpa_secret()
+    for kunci in ("RZ_PANEL_HEALTHZ_URL",
+                  "RZ_PANEL_HTTPS_HEALTHZ_URL",
+                  "RZ_PANEL_SKIP_HTTPS_CHECK"):
+        env.pop(kunci, None)
+    env["RZ_PANEL_REQUIRE_HTTPS_CHECK"] = "1"
+    try:
+        r = run_pg(["python3", routing, "--no-restart"],
+                   timeout=300, env=env)
+        return r.returncode == 0
+    except Exception as e:
+        _tulis_watchdog_log("routing --no-restart gagal: %s" % e)
+        return False
+
+
 def perbaiki_marker_bahan(paksa=False):
     """Perbaikan marker/template UDPGW lama HANYA di jalur
     terkunci + sekali per keadaan marker (bukan tiap GET):
@@ -1154,31 +1180,84 @@ def perbaiki_marker_bahan(paksa=False):
         maint_acquire("periksa marker bahan")
     except StateError:
         return st.get("status", "")
+    restart = False
+    class _Selesai(Exception):
+        pass
+    hasil = st.get("status", "")
     try:
         if bahan_masih_berjalan() or install_panel_masih_berjalan():
-            return st.get("status", "")
+            raise _Selesai
         with _HEAL_LOCK:
             _HEAL_TERAKHIR.update(kunci=kunci, waktu=time.time())
         status = _marker_bahan().get("status", "")
+        hasil = status
         if status in ("sukses", "catatan"):
+            sd = STATE.slowdns_info()
             rusak = (not _ada_routing_panel()
-                     or _sertifikat_kedaluwarsa() or any(
+                     or _sertifikat_kedaluwarsa()
+                     or not sd.get("ns1ft_ready")
+                     or (sd.get("max_domain")
+                         and not sd.get("max_ready"))
+                     or any(
                          service_status(svc) in ("inactive", "failed")
                          for svc in ("xray", "haproxy", "nginx",
                                      "slowdns-1ftunnel")))
             if rusak and not DRY_RUN and not STATE.mock:
                 tulis_marker_bahan("belum_lengkap",
                                    STATE._read("domain"))
-                return "belum_lengkap"
+                hasil = "belum_lengkap"
+                raise _Selesai
             bersihkan_template_udpgw_lama()
-            return status
+            raise _Selesai
         if _bahan_lengkap_live():
             bersihkan_template_udpgw_lama()
+            if DRY_RUN or STATE.mock:
+                tulis_marker_bahan("catatan", STATE._read("domain"))
+                hasil = "catatan"
+                raise _Selesai
+            # Bahan terbukti lengkap SEKARANG: marker saja tidak
+            # cukup — bind bootstrap proses yang jalan bisa masih
+            # 0.0.0.0:3000 selamanya (race marker berjalan: panel
+            # crash sebelum routing/restart, reconcile menulis
+            # belum_lengkap, heal lama hanya mengganti marker).
+            # Routing menutup bind di env, restart watchdog
+            # membuatnya efektif; salah satu gagal = belum_lengkap
+            # jujur dan heal berikutnya mencoba lagi.
+            if not _routing_no_restart():
+                tulis_marker_bahan("belum_lengkap",
+                                   STATE._read("domain"))
+                _tulis_watchdog_log(
+                    "heal marker: bahan lengkap tapi routing "
+                    "gagal, bootstrap tetap terbuka")
+                hasil = "belum_lengkap"
+                raise _Selesai
+            _reset_cache_bahan_live()
+            if not _bahan_lengkap_live():
+                tulis_marker_bahan("belum_lengkap",
+                                   STATE._read("domain"))
+                hasil = "belum_lengkap"
+                raise _Selesai
             tulis_marker_bahan("catatan", STATE._read("domain"))
-            return "catatan"
-        return status
+            restart = True
+            hasil = "catatan"
+            raise _Selesai
+        raise _Selesai
+    except _Selesai:
+        pass
     finally:
-        maint_release()
+        try:
+            if restart and not jadwal_restart_panel():
+                # Spawn watchdog gagal total: jangan klaim catatan
+                # (bootstrap belum tertutup di proses jalan).
+                tulis_marker_bahan("belum_lengkap",
+                                   STATE._read("domain"))
+                _tulis_watchdog_log(
+                    "heal marker: spawn watchdog restart gagal, "
+                    "marker diturunkan belum_lengkap")
+                hasil = "belum_lengkap"
+        finally:
+            maint_release()
+    return hasil
 
 
 # ---------------------------------------------------------------- installer
@@ -1925,6 +2004,13 @@ def cek_ns_aktual(domain, log, sd=None, ns_record=None,
         belum.append("SlowDNS 1FTunnel belum ready (unit "
                      "front/binary/pubkey/port 53 belum lengkap)")
         log("[BELUM LENGKAP] SlowDNS 1FTunnel belum ready.")
+    # ns1ft (SSH 1FTunnel) ikut gerbang: dulu hanya record NS-nya
+    # dicek, positional ns1ft hilang dari unit tetap sukses palsu.
+    if not sd.get("ns1ft_ready"):
+        belum.append("SlowDNS 1FTunnel SSH (ns1ft) belum ready "
+                     "(positional ns1ft di unit front/pubkey/port "
+                     "53 belum lengkap)")
+        log("[BELUM LENGKAP] SlowDNS ns1ft belum ready.")
     # MaxDNS: flag -max-domain ada tapi rantai putus (max.pub/
     # privkey/upstream 443/front belum lengkap) = belum lengkap
     # pola DNSTT. Flag absen total (instalasi lama sebelum
@@ -2115,7 +2201,11 @@ def ekstrak_tar_aman(sumber, dest, max_total=MAX_TAR_TOTAL,
             if src is None:
                 raise StateError("Gagal membaca member tar: %s" % m.name)
             ditulis = 0
-            with src, open(target, "wb") as f:
+            # Buat file 600 dulu: private key hasil restore tidak
+            # boleh sempat terbaca user lain sebelum chmod akhir.
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT
+                         | os.O_TRUNC, 0o600)
+            with src, os.fdopen(fd, "wb") as f:
                 while True:
                     chunk = src.read(262144)
                     if not chunk:
@@ -2133,7 +2223,9 @@ def ekstrak_tar_aman(sumber, dest, max_total=MAX_TAR_TOTAL,
                 # +x-nya (tetap cap 0o755, setuid/setgid dibuang).
                 cap = 0o755
             try:
-                os.chmod(target, m.mode & cap)
+                os.chmod(target, 0o600
+                         if rel_asli.endswith(".key")
+                         else m.mode & cap)
             except OSError:
                 pass
             terpasang.append(target)
@@ -2517,6 +2609,104 @@ def domain_dnstt_instalasi(domain, domain_lama="", dnstt_lama=""):
     return "dnstt." + domain
 
 
+def _nama_belum_setup(baris_list):
+    """Nama komponen dari daftar akhir setup.sh
+    'BELUM AKTIF — pasang belakangan:' (baris '✗ <nama>')."""
+    nama, dalam = [], False
+    for ln in baris_list:
+        bersih = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", str(ln)).strip()
+        if "BELUM AKTIF" in bersih and "pasang belakangan" in bersih:
+            dalam = True
+            continue
+        if dalam:
+            m = re.match(r"[✗xX]\s+(.+)$", bersih)
+            if m:
+                nama.append(m.group(1).strip())
+            elif bersih.startswith("Port yang dipakai"):
+                dalam = False
+    return nama
+
+
+def _cert_cocok(domain):
+    """Sertifikat bahan terbukti memuat domain (SAN checkhost)."""
+    if DRY_RUN or STATE.mock or not domain:
+        return False
+    for path in ("/etc/haproxy/roodyzain.pem",
+                 os.path.join(STATE.dir, "xray.crt"),
+                 "/etc/xray/xray.crt"):
+        if not os.path.isfile(path):
+            continue
+        try:
+            r = run_pg(["openssl", "x509", "-in", path, "-noout",
+                        "-checkhost", domain], timeout=10)
+            return "does match certificate" in r.stdout
+        except Exception:
+            return False
+    return False
+
+
+def _sysctl_nilai(path):
+    try:
+        return open(path).read().strip()
+    except OSError:
+        return ""
+
+
+def _revalidasi_belum_setup(nama_list, sd, ok_udpgw=False,
+                            routing_ok=False, sinkron_ok=False,
+                            status_fn=None):
+    """Saring daftar BELUM AKTIF setup.sh dengan keadaan AKHIR:
+    catatan setup bisa basi (routing dipasang panel sesudahnya,
+    NS terbaca panel, loopback ready sesudah restart sinkron,
+    drop-in Xray resmi yang sengaja dibuang). Yang terbukti
+    beres sekarang dibuang; yang tidak bisa dibuktikan panel
+    (WARP, firewall, dll.) dipertahankan jujur."""
+    status_fn = status_fn or service_status
+    sisa = []
+    for nama in nama_list:
+        n = nama.lower()
+        beres = False
+        if "routing panel" in n or "apply-panel-routing" in n:
+            beres = routing_ok
+        elif n.startswith("record ns"):
+            # cek_ns_aktual panel adalah otoritas akhir; NS belum
+            # ada = catatan, bukan belum_lengkap dari setup.
+            beres = True
+        elif "maxdns" in n:
+            beres = bool(sd.get("max_ready"))
+        elif "surya" in n:
+            beres = bool(sd.get("surya_ready"))
+        elif "hc" in n and "udp custom" not in n:
+            beres = bool(sd.get("hc_ready"))
+        elif "dnstt" in n:
+            beres = bool(sd.get("dnstt_ready"))
+        elif "nameserver 1ftunnel" in n or "slowdns 1ftunnel" in n:
+            beres = bool(sd.get("x1ft_ready")
+                         and sd.get("ns1ft_ready"))
+        elif "badvpn" in n:
+            beres = ok_udpgw
+        elif "hysteria2" in n:
+            beres = status_fn("hysteria2") in ("active", "mock")
+        elif "udp custom" in n:
+            beres = status_fn("udp-custom") in ("active", "mock")
+        elif "openvpn" in n:
+            beres = status_fn("openvpn-server@server") in (
+                "active", "mock")
+        elif n in ("cron", "fail2ban") or "sslh" in n:
+            beres = status_fn(n.split()[0]) in ("active", "mock")
+        elif "selisih db" in n:
+            beres = sinkron_ok
+        elif "domain kedua" in n:
+            d2 = STATE._read("domain2").strip().lower()
+            beres = bool(d2) and _cert_cocok(d2)
+        elif "buffer udp" in n or n.startswith("sysctl"):
+            beres = _sysctl_nilai(
+                "/proc/sys/net/core/rmem_max") == "212992"
+        if not beres and nama not in sisa:
+            sisa.append(nama)
+    return sisa
+
+
 class Installer:
     """Start Installation: unduh bahan roodyzain-vpn, preflight,
     verifikasi password instalasi, jalankan setup non-interaktif
@@ -2725,8 +2915,24 @@ class Installer:
                 # tidak ada jendela pekerjaan baru mulai di
                 # antara maint lepas dan watchdog pending.
                 # Watchdog sendiri menunggu flock maint.
-                if restart_panel:
-                    jadwal_restart_panel()
+                if restart_panel and not jadwal_restart_panel():
+                    # Spawn watchdog gagal total TIDAK boleh jadi
+                    # banner sukses palsu: panel belum restart,
+                    # bootstrap belum tertutup di proses jalan.
+                    self.log("[BELUM LENGKAP] Watchdog restart "
+                             "panel gagal dijalankan — panel "
+                             "belum restart, bootstrap belum "
+                             "tertutup. Restart panel manual "
+                             "(systemctl restart roodyzain-panel) "
+                             "atau ulangi Start Installation.",
+                             force=True)
+                    if not self.result.startswith("gagal"):
+                        self.result = ("selesai dengan catatan "
+                                       "(belum lengkap)")
+                        self.final_result = self.result
+                        self._persist(self.result, False)
+                    if self._marker_disentuh:
+                        tulis_marker_bahan("belum_lengkap", domain)
             finally:
                 maint_release()
 
@@ -3034,7 +3240,7 @@ class Installer:
             cwd=repo, env=env, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             start_new_session=True)
-        belum_lengkap = False
+        baris_belum_setup = []
         deadline = time.time() + 3600
         import select as _select
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
@@ -3084,15 +3290,17 @@ class Installer:
                     sisa_teks = sisa_teks[65536:]
                 while "\n" in sisa_teks:
                     ln, sisa_teks = sisa_teks.split("\n", 1)
-                    if "BELUM LENGKAP" in ln or "BELUM AKTIF" in ln:
-                        belum_lengkap = True
+                    if "BELUM LENGKAP" in ln or "BELUM AKTIF" in ln \
+                            or ln.strip().startswith("✗"):
+                        baris_belum_setup.append(ln)
                     self.log(ln.rstrip("\r"))
             elif keluar_pada is not None:
                 break
         if sisa_teks.strip():
             if "BELUM LENGKAP" in sisa_teks or \
-                    "BELUM AKTIF" in sisa_teks:
-                belum_lengkap = True
+                    "BELUM AKTIF" in sisa_teks \
+                    or sisa_teks.strip().startswith("✗"):
+                baris_belum_setup.append(sisa_teks)
             self.log(sisa_teks.rstrip("\r"))
         try:
             rc = proc.wait(timeout=max(1, deadline - time.time()))
@@ -3169,8 +3377,13 @@ class Installer:
             raise StateError("Installer bahan berhenti dengan error — "
                              "lihat log di atas.")
         catatan_belum = []
-        if belum_lengkap:
-            catatan_belum.append("ada bagian bahan BELUM AKTIF")
+        # Daftar BELUM AKTIF setup TIDAK langsung jadi banner:
+        # direvalidasi terhadap keadaan akhir di bawah (routing/
+        # NS/ready sesudah sinkron) — catatan basi setup tidak
+        # boleh membuat banner BELUM LENGKAP permanen.
+        nama_belum_setup = _nama_belum_setup(baris_belum_setup)
+        if baris_belum_setup and not nama_belum_setup:
+            nama_belum_setup = ["ada bagian bahan BELUM AKTIF"]
         ok_udpgw, pesan_udpgw = pastikan_udpgw()
         self.log(pesan_udpgw)
         if not ok_udpgw:
@@ -3235,6 +3448,12 @@ class Installer:
                 "public key/unit front/port 53)")
             self.log("[BELUM LENGKAP] 1FTunnel belum ready "
                      "(x1ft_ready=False).")
+        if not sd_state.get("ns1ft_ready"):
+            catatan_belum.append(
+                "SlowDNS 1FTunnel SSH (ns1ft) belum ready "
+                "(positional ns1ft/public key/unit front/port 53)")
+            self.log("[BELUM LENGKAP] ns1ft belum ready "
+                     "(ns1ft_ready=False).")
         if not sd_state.get("hc_ready"):
             catatan_belum.append(
                 "SlowDNS HC belum ready (loopback 5301/binary/"
@@ -3299,6 +3518,24 @@ class Installer:
             if c not in catatan_ns:
                 catatan_ns.append(c)
         catatan_belum.extend(belum_aktual)
+        # Revalidasi daftar setup terhadap keadaan akhir
+        # (sd_aktual sesudah sinkron + cek NS panel). Entri
+        # routing disaring ulang sesudah routing panel di bawah.
+        sisa_setup = _revalidasi_belum_setup(
+            nama_belum_setup, sd_aktual, ok_udpgw=ok_udpgw,
+            routing_ok=False,
+            sinkron_ok=bool(laporan.get("complete")))
+        for nama in nama_belum_setup:
+            if nama not in sisa_setup:
+                self.log("Catatan setup '%s' terbukti basi "
+                         "(keadaan akhir lengkap), tidak masuk "
+                         "banner." % nama)
+        for nama in sisa_setup:
+            if "routing panel" in nama.lower() or \
+                    "apply-panel-routing" in nama.lower():
+                continue
+            catatan_belum.append(
+                "bagian bahan belum aktif: %s" % nama)
         panel_domain = domain_aktual or domain
         if catatan_belum:
             result = "selesai dengan catatan (belum lengkap)"
@@ -3423,8 +3660,13 @@ def reconcile_marker_berjalan(tunggu_detik=1800):
         return True
     finally:
         try:
-            if restart:
-                jadwal_restart_panel()
+            if restart and not jadwal_restart_panel():
+                tulis_marker_bahan(
+                    "belum_lengkap",
+                    STATE._read("domain").strip().lower())
+                _tulis_watchdog_log(
+                    "reconcile: spawn watchdog restart gagal, "
+                    "marker diturunkan belum_lengkap")
         finally:
             maint_release()
 
@@ -3690,8 +3932,11 @@ class Job:
                 # Pending + spawn watchdog SEBELUM maint dilepas
                 # (race pekerjaan baru); restart paling akhir
                 # sesudah log hasil tertulis.
-                if restart_panel:
-                    jadwal_restart_panel()
+                if restart_panel and not jadwal_restart_panel():
+                    self.log("[GAGAL] Watchdog restart panel "
+                             "gagal dijalankan — panel belum "
+                             "restart. Restart manual: systemctl "
+                             "restart roodyzain-panel")
             finally:
                 maint_release()
 
@@ -3807,6 +4052,12 @@ def cmd_status(args):
 # ---------------------------------------------------------------- update otomatis
 UPDATE_STATE_PATH = os.path.join(DATA_DIR, "update-check.json")
 
+def _versi_tuple(v):
+    """(major, minor, patch) bila format x.y.z valid, else None."""
+    m = re.match(r"^(\d+)\.(\d+)\.(\d+)$", str(v or "").strip())
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
 def update_state():
     try:
         return json.load(open(UPDATE_STATE_PATH))
@@ -3825,7 +4076,11 @@ def check_update_now():
                "roodyzain-panel/main/VERSION")
         req = urllib.request.Request(url, headers={"User-Agent": "rz-panel"})
         with urllib.request.urlopen(req, timeout=10) as r:
-            st["latest"] = r.read().decode().strip()
+            latest = r.read().decode().strip()
+            # Format rusak/downgrade dari jaringan tidak disimpan
+            # sebagai "update tersedia".
+            if _versi_tuple(latest):
+                st["latest"] = latest
     except Exception:
         pass
     st["checked"] = int(time.time())
@@ -3860,11 +4115,61 @@ def _save_sched_state(st):
         json.dump(st, f)
     os.replace(tmp, SCHED_STATE_PATH)
 
+def _file_keypair_slowdns():
+    """[(path_absolut, arcname)] keypair SlowDNS yang wajib ikut
+    backup panel: 1FTunnel/DNSTT (server.key/.pub di
+    slowdns-1ftunnel), HC (slowdns), Surya (slowdns-surya),
+    MaxDNS (max.key/.pub) + privkey MaxDNS custom dari flag
+    -max-privkey-file unit front (ExecStart saja). Tanpa ini
+    restore ke fresh membuat keypair baru dan pubkey klien
+    berubah diam-diam. Isi kunci tidak pernah dicetak."""
+    hasil, terlihat = [], set()
+
+    def tambah(path):
+        path = os.path.abspath(path)
+        if path in terlihat or not os.path.isfile(path) \
+                or os.path.islink(path):
+            return
+        terlihat.add(path)
+        hasil.append((path, path.lstrip("/")))
+
+    dirs = os.environ.get("RZ_PANEL_KEYPAIR_DIRS", "")
+    daftar_dir = [d for d in dirs.split(":") if d] or [
+        "/root/slowdns-1ftunnel", "/root/slowdns",
+        "/root/slowdns-surya"]
+    for d in daftar_dir:
+        for nama in ("server.key", "server.pub",
+                     "max.key", "max.pub"):
+            tambah(os.path.join(d, nama))
+    unit = os.environ.get(
+        "RZ_SLOWDNS_1FT_SERVICE",
+        "/etc/systemd/system/slowdns-1ftunnel.service")
+    try:
+        teks = open(unit, encoding="utf-8",
+                    errors="replace").read()
+    except OSError:
+        teks = ""
+    m = re.search(r"(?m)^ExecStart=.*(?:\\\r?\n.*)*", teks)
+    toks = m.group(0).replace("\\\n", " ").split() if m else []
+    for i, tok in enumerate(toks):
+        nilai = ""
+        if tok == "-max-privkey-file" and i + 1 < len(toks):
+            nilai = toks[i + 1].strip("\"'")
+        elif tok.startswith("-max-privkey-file="):
+            nilai = tok.split("=", 1)[1].strip("\"'")
+        if nilai.startswith("/"):
+            tambah(nilai)
+            tambah(nilai[:-4] + ".pub" if nilai.endswith(".key")
+                   else nilai + ".pub")
+    return hasil
+
+
 def backup_bytes(sertakan_kunci=True):
-    """tar.gz state akun format panel: etc/xray/... — format yang
-    sama persis dengan yang dibaca restore panel (dulu arcname
-    xray-state, restore mengekstrak ke / sehingga tidak nyambung).
-    Token Telegram tidak ikut terkirim."""
+    """tar.gz state akun format panel: etc/xray/... + keypair
+    SlowDNS root/slowdns*/... — format yang sama persis dengan
+    yang dibaca restore panel. Token Telegram tidak ikut;
+    sertakan_kunci=False (backup keluar server/Telegram) tidak
+    membawa private key apa pun."""
     buf = io.BytesIO()
     total = [0]
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
@@ -3897,8 +4202,21 @@ def backup_bytes(sertakan_kunci=True):
                         raise StateError(
                             "Total state akun melebihi 256 MB, "
                             "backup dibatalkan.")
+                if ti.isfile() and ti.name.endswith(".key"):
+                    ti.mode = 0o600
                 return ti
             tf.add(STATE.dir, arcname="etc/xray", filter=_filter)
+        for path, arcname in _file_keypair_slowdns():
+            if not sertakan_kunci and path.endswith(".key"):
+                continue
+            ti = tf.gettarinfo(path, arcname)
+            if not ti.isfile() or ti.size > 1024 * 1024:
+                continue
+            ti.mode = 0o600 if path.endswith(".key") else 0o644
+            ti.uid = ti.gid = 0
+            ti.uname = ti.gname = "root"
+            with open(path, "rb") as fh:
+                tf.addfile(ti, fh)
     return buf.getvalue()
 
 
@@ -4037,9 +4355,10 @@ def restore_backup_file(path, root="/", routing=True, sync_fn=None,
              % (len(terpasang), os.path.basename(path)),
              "Cakupan backup: state akun etc/xray (backup panel) "
              "ditambah file sistem yang memang ada di backup "
-             "terminal; aplikasi panel, panel.env/password, dan "
-             "binary loopback HC/Surya dan keypair MaxDNS tidak "
-             "ikut ter-restore."]
+             "terminal + keypair SlowDNS (HC/Surya/1FTunnel/"
+             "MaxDNS) yang ada di backup; aplikasi panel, "
+             "panel.env/password, dan binary loopback HC/Surya "
+             "tidak ikut ter-restore."]
     # File state basi yang tidak ada di backup dibersihkan:
     # domain2/Surya/HC sisa server lama tidak boleh tampil
     # sebagai output sesudah restore backup yang tidak
@@ -4065,6 +4384,39 @@ def restore_backup_file(path, root="/", routing=True, sync_fn=None,
                 hasil.append("File state basi %s gagal dibersihkan: "
                              "%s" % (basi, e))
     masalah = []
+    # Keypair di backup wajib berpasangan: .key tanpa .pub (atau
+    # sebaliknya) = pubkey klien tidak bisa dipastikan, jangan
+    # klaim restore lengkap.
+    nama_set = set(nama)
+    for n in sorted(nama_set):
+        if n.startswith("root/slowdns") and n.endswith(".key"):
+            if n[:-4] + ".pub" not in nama_set:
+                masalah.append("keypair %s tidak berpasangan "
+                               "(.pub tidak ada di backup)" % n)
+        if n.startswith("root/slowdns") and n.endswith(".pub"):
+            if n[:-4] + ".key" not in nama_set:
+                masalah.append("keypair %s tidak berpasangan "
+                               "(.key tidak ada di backup)" % n)
+    # DB akun yang tidak ada di backup dibersihkan: restore
+    # merge lama membiarkan DB sisa server ini, akun yang sudah
+    # dihapus hidup lagi sesudah sinkron.
+    db_rel = ["limitip.db", "quota.db", "ssh/.lock.db"]
+    for proto in ("vless", "vmess", "trojan", "ss", "ssh",
+                  "hysteria2"):
+        db_rel.append("%s/.trial.db" % proto)
+        db_rel.append("hysteria2/.hysteria.db"
+                      if proto == "hysteria2"
+                      else "%s/.%s.db" % (proto, proto))
+    for rel in db_rel:
+        target_db = os.path.join(state_dest, rel)
+        if rel not in di_backup and os.path.isfile(target_db):
+            try:
+                os.remove(target_db)
+                hasil.append("DB sisa dibersihkan: %s (tidak ada "
+                             "di backup)." % rel)
+            except OSError as e:
+                masalah.append("DB sisa %s gagal dibersihkan: %s"
+                               % (rel, e))
     # Backup format terminal bisa ikut membawa menu terminal +
     # auto-menu: panel fokus panel, hapus lagi + verifikasi
     # (sekelas update script menghidupkan menu).
@@ -5070,7 +5422,8 @@ dipasang dari panel — tidak perlu install lewat terminal semua.</p>
 </section>"""
         upd = update_state()
         upd_card = ""
-        if upd.get("latest") and upd["latest"] != VERSION:
+        if _versi_tuple(upd.get("latest")) and \
+                _versi_tuple(upd["latest"]) > _versi_tuple(VERSION):
             upd_card = ('<section class="card"><b>Update panel v%s '
                         'tersedia</b><p class="mut" style="margin:8px 0">'
                         'Sekarang v%s. Update lewat Features → Update '
@@ -5771,6 +6124,15 @@ port 7100-7600. Output akun SSH menampilkan UDPGW.</p>
         if not m or m.group(1) != versi_baru:
             raise StateError("Versi panel baru tidak konsisten "
                              "(VERSION vs panel.py), update dibatalkan.")
+        if not _versi_tuple(versi_baru):
+            raise StateError("Versi panel baru tidak valid "
+                             "formatnya: %s, update dibatalkan."
+                             % versi_baru)
+        if _versi_tuple(versi_baru) < _versi_tuple(VERSION):
+            raise StateError(
+                "Downgrade panel ditolak: terpasang v%s, kandidat "
+                "v%s lebih lama. Update dibatalkan, panel lama "
+                "tidak disentuh." % (VERSION, versi_baru))
         for fn in ("panel.py", "rzstate.py", "apply-panel-routing.py"):
             r = run_pg(["python3", "-m", "py_compile",
                         os.path.join(src, fn)], timeout=60)
@@ -5796,7 +6158,15 @@ port 7100-7600. Output akun SSH menampilkan UDPGW.</p>
         backup = os.path.join(
             DATA_DIR, "backup-panel-" + time.strftime("%Y%m%d-%H%M%S"))
         os.makedirs(backup, exist_ok=True)
-        staging = os.path.join(BASE_DIR, ".staging-update")
+        # Staging saudara BASE_DIR (filesystem sama) supaya swap
+        # satu set bisa tukar direktori atomik; BASE_DIR symlink
+        # = fallback staging di dalam + swap per file.
+        _parent = os.path.dirname(os.path.abspath(BASE_DIR))
+        _atomik = not os.path.islink(BASE_DIR)
+        staging = os.path.join(
+            _parent, ".roodyzain-panel-staging-%d-%s"
+            % (os.getpid(), secrets.token_hex(3))) if _atomik \
+            else os.path.join(BASE_DIR, ".staging-update")
         shutil.rmtree(staging, ignore_errors=True)
         os.makedirs(staging)
         bind = os.environ.get("RZ_PANEL_BIND", "127.0.0.1")
@@ -5819,11 +6189,24 @@ port 7100-7600. Output akun SSH menampilkan UDPGW.</p>
                 cur = os.path.join(BASE_DIR, fn)
                 if os.path.isfile(cur):
                     shutil.copy2(cur, os.path.join(backup, fn))
+            if _atomik:
+                for nama in os.listdir(BASE_DIR):
+                    if nama in files or nama == "__pycache__" \
+                            or nama.startswith(".staging"):
+                        continue
+                    asal = os.path.join(BASE_DIR, nama)
+                    tujuan = os.path.join(staging, nama)
+                    if os.path.islink(asal):
+                        os.symlink(os.readlink(asal), tujuan)
+                    elif os.path.isdir(asal):
+                        shutil.copytree(asal, tujuan)
+                    elif os.path.isfile(asal):
+                        shutil.copy2(asal, tujuan)
             unit_lama_ada = os.path.isfile(unit_dest)
             if unit_lama_ada:
                 shutil.copy2(unit_dest,
                              os.path.join(backup, "unit-lama.service"))
-            with open(os.path.join(staging, "unit-baru.service"),
+            with open(os.path.join(backup, "unit-baru.service"),
                       "w", encoding="utf-8") as f:
                 f.write(unit_baru)
             # Watchdog rollback siap sebelum swap: healthz versi
@@ -5948,7 +6331,36 @@ port 7100-7600. Output akun SSH menampilkan UDPGW.</p>
             hapus_watchdog_pending("update-panel", token_update)
             raise
 
+        _sudah_tukar = [False]
+
+        def _tukar_dir(a, b):
+            """Tukar dua direktori atomik (renameat2 EXCHANGE),
+            fallback mv berurutan dengan pulih bila gagal."""
+            try:
+                import ctypes
+                libc = ctypes.CDLL(None, use_errno=True)
+                r = libc.syscall(316, -100, os.fsencode(a),
+                                 -100, os.fsencode(b), 2)
+                if r == 0:
+                    return
+            except Exception:
+                pass
+            tmp = a + ".tukar-%d" % os.getpid()
+            os.rename(a, tmp)
+            try:
+                os.rename(b, a)
+            except BaseException:
+                os.rename(tmp, a)
+                raise
+            os.rename(tmp, b)
+
         def _rollback_swap():
+            if _sudah_tukar[0] and os.path.isdir(staging):
+                try:
+                    _tukar_dir(BASE_DIR, staging)
+                    _sudah_tukar[0] = False
+                except OSError:
+                    pass
             for fn in files:
                 lama = os.path.join(backup, fn)
                 if os.path.isfile(lama):
@@ -5967,14 +6379,15 @@ port 7100-7600. Output akun SSH menampilkan UDPGW.</p>
                 pass
 
         # Swap: unit dulu + daemon-reload; gagal = rollback unit
-        # + file (belum ada file yang ditukar). Lalu file satu
-        # per satu via os.replace dari staging (atomik per file);
-        # gagal di tengah = rollback penuh dari backup.
+        # + file (belum ada file yang ditukar). Lalu SATU SET
+        # ditukar atomik sebagai direktori (crash di tengah
+        # tidak meninggalkan campuran versi); fallback per file
+        # hanya bila BASE_DIR symlink.
         try:
             os.makedirs(os.path.dirname(unit_dest) or ".",
                         exist_ok=True)
             tmp_unit = unit_dest + ".tmp-panel"
-            shutil.copy2(os.path.join(staging, "unit-baru.service"),
+            shutil.copy2(os.path.join(backup, "unit-baru.service"),
                          tmp_unit)
             os.replace(tmp_unit, unit_dest)
             r = run_pg(["systemctl", "daemon-reload"], timeout=60)
@@ -5982,9 +6395,13 @@ port 7100-7600. Output akun SSH menampilkan UDPGW.</p>
                 raise StateError(
                     "daemon-reload unit panel baru gagal (rc=%d), "
                     "update di-rollback penuh." % r.returncode)
-            for fn in files:
-                os.replace(os.path.join(staging, fn),
-                           os.path.join(BASE_DIR, fn))
+            if _atomik:
+                _tukar_dir(BASE_DIR, staging)
+                _sudah_tukar[0] = True
+            else:
+                for fn in files:
+                    os.replace(os.path.join(staging, fn),
+                               os.path.join(BASE_DIR, fn))
         except BaseException as e:
             _rollback_swap()
             shutil.rmtree(staging, ignore_errors=True)
@@ -6156,10 +6573,14 @@ di Dashboard; update tetap manual lewat Features.</p></section>
                 url, headers={"User-Agent": "rz-panel"})
             with urllib.request.urlopen(req, timeout=10) as r:
                 latest = r.read().decode().strip()
-            msg = ("Panel sudah versi terbaru (v%s)." % VERSION
-                   if latest == VERSION else
-                   "Ada versi baru v%s (sekarang v%s). Update lewat "
-                   "install-panel.sh ulang." % (latest, VERSION))
+            if not _versi_tuple(latest):
+                msg = "Versi di repo tidak valid formatnya."
+            elif _versi_tuple(latest) > _versi_tuple(VERSION):
+                msg = ("Ada versi baru v%s (sekarang v%s). Update "
+                       "lewat install-panel.sh ulang."
+                       % (latest, VERSION))
+            else:
+                msg = "Panel sudah versi terbaru (v%s)." % VERSION
         except Exception:
             pass
         self.redirect("/panel/pengaturan?msg=" + urllib.parse.quote(msg))

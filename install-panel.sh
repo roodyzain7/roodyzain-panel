@@ -51,7 +51,7 @@ LOG_APT=""
 ANAK_PANJANG_PID=""
 # Versi script ini sendiri (sama VERSION repo saat dirilis):
 # tarball unduhan yang lebih tua dari script ditolak (cache basi).
-VERSI_SCRIPT="1.3.31"
+VERSI_SCRIPT="1.3.32"
 ADA_APP_LAMA=0
 ADA_ENV_LAMA=0
 ADA_UNIT_LAMA=0

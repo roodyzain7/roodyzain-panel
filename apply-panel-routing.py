@@ -900,10 +900,36 @@ def _main_routing(argv=None):
                                      bind_lama)
                and bind_lama != "127.0.0.1" else "0.0.0.0",
                ENV_FILE))
-        subprocess.Popen(["bash", "-c", skrip],
-                         start_new_session=True,
-                         stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL)
+        # Spawn watchdog WAJIB dicek: dulu Popen tanpa cek —
+        # spawn gagal/exited dini = bind env sudah tertutup tapi
+        # proses panel lama tetap 0.0.0.0 selamanya dan rc tetap
+        # 0 (sukses palsu). Gagal = bind lama dipulihkan, rc 1.
+        try:
+            proc = subprocess.Popen(
+                ["bash", "-c", skrip], start_new_session=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL)
+        except OSError as e:
+            print("Watchdog restart panel gagal dijalankan (%s) "
+                  "— bind bootstrap dipulihkan, panel tidak "
+                  "direstart." % e)
+            try:
+                set_env_bind(ENV_FILE, bind_lama)
+            except OSError:
+                pass
+            return 1
+        batas = time.time() + 0.6
+        while time.time() < batas and proc.poll() is None:
+            time.sleep(0.05)
+        if proc.poll() is not None:
+            print("Watchdog restart panel exited dini (rc=%s) "
+                  "— bind bootstrap dipulihkan, panel tidak "
+                  "direstart." % proc.returncode)
+            try:
+                set_env_bind(ENV_FILE, bind_lama)
+            except OSError:
+                pass
+            return 1
     return 0
 
 

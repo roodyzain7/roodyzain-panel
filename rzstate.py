@@ -372,6 +372,19 @@ class RzState:
             self._atomic_write(path, "".join(
                 "### %s %s %s\n" % (a["user"], a["exp"], a["id"])
                 for a in rows))
+            self._buang_trial(proto, user)
+
+    def _buang_trial(self, proto, user):
+        """Buang epoch trial user (akun jadi reguler)."""
+        trial_path = os.path.join(self.dir, proto, ".trial.db")
+        try:
+            baris = open(trial_path).read().splitlines(True)
+        except OSError:
+            return
+        sisa = [ln for ln in baris
+                if not (ln.split()[:2] == ["###", user])]
+        if len(sisa) != len(baris):
+            self._atomic_write(trial_path, "".join(sisa))
 
     def _db_del(self, proto, user):
         with self._db_locked():
@@ -394,6 +407,8 @@ class RzState:
             self._atomic_write(self.db_file(proto), "".join(
                 "### %s %s %s\n" % (a["user"], a["exp"], a["id"])
                 for a in rows))
+            # Renew = akun reguler: epoch trial lama wajib dibuang.
+            self._buang_trial(proto, user)
 
     # ---------- limit IP ----------
     def limit_ip_default(self):
@@ -1541,6 +1556,8 @@ class RzState:
             base = max(date.fromisoformat(acc["exp"]), date.today())
         except ValueError:
             base = date.today()
+        if acc.get("trial_epoch"):
+            base = max(base, date.fromtimestamp(acc["trial_epoch"]))
         exp = (base + timedelta(days=int(days))).isoformat()
         self._db_set_exp(proto, user, exp)
         if proto == "ssh" and not self.mock:
@@ -2019,8 +2036,17 @@ class RzState:
         surya_unit = self._unit_text(surya_path)
 
         def flag_domain(flag):
-            m = re.search(re.escape(flag) + r"[\s=]+(\S+)", svc)
-            return m.group(1).strip("\"'") if m else ""
+            # Hanya token ExecStart: flag di komentar/Description
+            # unit bukan flag yang dijalankan binary (dulu regex
+            # seluruh file membuat jalur mati terlihat ready).
+            toks = self._exec_tokens(svc)
+            for i, tok in enumerate(toks):
+                tok = tok.strip("\"'")
+                if tok == flag and i + 1 < len(toks):
+                    return toks[i + 1].strip("\"'")
+                if tok.startswith(flag + "="):
+                    return tok[len(flag) + 1:].strip("\"'")
+            return ""
 
         x1ft_flag = flag_domain("-xray-domain")
         hc_flag = flag_domain("-hc-domain")
@@ -2100,9 +2126,8 @@ class RzState:
             max_pub = baca_pub("RZ_SLOWDNS_MAX_PUBKEY_FILE",
                                "/root/slowdns-1ftunnel/max.pub",
                                "slowdns-max.pub")
-        hc_forward = bool(re.search(
-            r"-hc-(?:forward|upstream)\b[^\n]*127\.0\.0\.1:5301\b",
-            svc))
+        hc_forward = flag_domain("-hc-forward") == "127.0.0.1:5301" \
+            or flag_domain("-hc-upstream") == "127.0.0.1:5301"
         front_ok = bool(svc) and self._unit_binary_ok(svc)
         hc_loopback = bool(
             hc_forward and self._loopback_unit_ok(hc_path)

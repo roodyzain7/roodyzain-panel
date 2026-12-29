@@ -2180,11 +2180,11 @@ def test_audit_silang():
     import panel as panel_mod
     src = open(os.path.join(ROOT, "panel.py")).read()
     sh = open(os.path.join(ROOT, "install-panel.sh")).read()
-    check("versi panel 1.3.31 konsisten",
-          panel_mod.VERSION == "1.3.31"
+    check("versi panel 1.3.32 konsisten",
+          panel_mod.VERSION == "1.3.32"
           and open(os.path.join(ROOT, "VERSION")).read().strip()
-          == "1.3.31"
-          and 'VERSI_SCRIPT="1.3.31"' in sh)
+          == "1.3.32"
+          and 'VERSI_SCRIPT="1.3.32"' in sh)
 
     # 1. Update script menghidupkan menu -> dihapus lagi+verifikasi.
     root = tempfile.mkdtemp()
@@ -3359,6 +3359,115 @@ def test_audit_128():
           and "reconcile_marker_berjalan," in src)
 
 
+def test_audit_132():
+    """Regresi v1.3.32: race marker/bootstrap, watchdog spawn,
+    banner revalidasi, restore keypair, flag komentar, renew
+    trial, downgrade update."""
+    import io as _io
+    import tarfile as _tf
+    os.environ["RZ_PANEL_MOCK"] = "1"
+    import panel as panel_mod
+    src = open(os.path.join(ROOT, "panel.py")).read()
+    routing_src = open(os.path.join(
+        ROOT, "apply-panel-routing.py")).read()
+    check("heal marker routing+restart, spawn gagal belum_lengkap",
+          "_routing_no_restart()" in src
+          and "heal marker: spawn watchdog restart gagal" in src
+          and "gagal dijalankan — panel " in src
+          and "Watchdog restart panel exited dini" in routing_src)
+    check("spawn watchdog exited dini = False, jalan = True",
+          panel_mod._spawn_watchdog(
+              ["bash", "-c", "exit 1"], "uji") is False
+          and panel_mod._spawn_watchdog(
+              ["bash", "-c", "sleep 1"], "uji") is True)
+    baris = ["BELUM AKTIF — pasang belakangan:",
+             "  ✗ Routing panel (/panel/)",
+             "      cara", "  ✗ Record NS SlowDNS/DNSTT",
+             "  ✗ SlowDNS HC (loopback 127.0.0.1:5301)",
+             "  ✗ WARP belum aktif lagi",
+             "  Port yang dipakai:"]
+    nama = panel_mod._nama_belum_setup(baris)
+    sisa = panel_mod._revalidasi_belum_setup(
+        nama, {"hc_ready": True}, routing_ok=True)
+    check("banner setup direvalidasi, yang tidak terbukti tetap",
+          nama == ["Routing panel (/panel/)",
+                   "Record NS SlowDNS/DNSTT",
+                   "SlowDNS HC (loopback 127.0.0.1:5301)",
+                   "WARP belum aktif lagi"]
+          and sisa == ["WARP belum aktif lagi"])
+    check("versi tuple format + downgrade ditolak di update",
+          panel_mod._versi_tuple("1.3.32") == (1, 3, 32)
+          and panel_mod._versi_tuple("v1.3") is None
+          and "Downgrade panel ditolak" in src
+          and "_tukar_dir(BASE_DIR, staging)" in src)
+    # Flag hanya ExecStart, komentar tidak dihitung.
+    tmp = tempfile.mkdtemp(prefix="rz-132-")
+    st = make_state(tmp)
+    unit = os.path.join(tmp, "systemd", "slowdns-1ftunnel.service")
+    isi = open(unit).read()
+    open(unit, "w").write(
+        "# -xray-domain jahat.contoh.web.id -hc-forward 127.0.0.1:9999\n"
+        + isi.replace("-hc-forward 127.0.0.1:5301", ""))
+    sd = st.slowdns_info()
+    check("flag komentar unit tidak membuat ready",
+          sd["x1ft_domain"] == "x1ft-id.contoh.web.id"
+          and not sd["hc_ready"] and sd["ns1ft_ready"])
+    # Renew trial: epoch lama dibuang.
+    st.create_account("vless", "trialrenew", 1, 0)
+    os.makedirs(os.path.join(tmp, "vless"), exist_ok=True)
+    open(os.path.join(tmp, "vless", ".trial.db"), "w").write(
+        "### trialrenew 1000000000 x\n")
+    st.renew_account("vless", "trialrenew", 30)
+    check("renew trial buang epoch lama",
+          "trialrenew" not in open(
+              os.path.join(tmp, "vless", ".trial.db")).read())
+    # Backup keypair + telegram tanpa private key.
+    kdir = tempfile.mkdtemp(prefix="rz-keypair-")
+    for nama_f in ("server.key", "server.pub", "max.key", "max.pub"):
+        open(os.path.join(kdir, nama_f), "w").write("dummy-" + nama_f)
+    os.environ["RZ_PANEL_KEYPAIR_DIRS"] = kdir
+    try:
+        data = panel_mod.backup_bytes()
+        data_tg = panel_mod.backup_bytes(sertakan_kunci=False)
+    finally:
+        os.environ.pop("RZ_PANEL_KEYPAIR_DIRS", None)
+    with _tf.open(fileobj=_io.BytesIO(data)) as tf:
+        anggota = {m.name: m for m in tf.getmembers()}
+    with _tf.open(fileobj=_io.BytesIO(data_tg)) as tf:
+        anggota_tg = [m.name for m in tf.getmembers()]
+    arc = kdir.lstrip("/") + "/server.key"
+    check("backup ikut keypair 600, telegram tanpa .key",
+          arc in anggota and anggota[arc].mode == 0o600
+          and not any(n.endswith(".key") for n in anggota_tg))
+    # Restore keypair 600 + DB sisa merge dibersihkan.
+    root = tempfile.mkdtemp(prefix="rz-restore132-")
+    os.makedirs(os.path.join(root, "etc/xray/vless"))
+    open(os.path.join(root, "etc/xray/vless/.vless.db"),
+         "w").write("### terhapus 2099-01-01 x\n")
+    tar_path = os.path.join(root, "backup.tar.gz")
+    with _tf.open(tar_path, "w:gz") as tf:
+        for nama_f, isi_f in (
+                ("etc/xray/domain", "id.contoh.web.id\n"),
+                ("root/slowdns-1ftunnel/server.key", "dummy-key"),
+                ("root/slowdns-1ftunnel/server.pub", "a" * 64)):
+            ti = _tf.TarInfo(nama_f)
+            b = isi_f.encode()
+            ti.size = len(b)
+            ti.mode = 0o644
+            tf.addfile(ti, _io.BytesIO(b))
+    out = panel_mod.restore_backup_file(
+        tar_path, root=root, routing=False,
+        sync_fn=lambda: {"complete": True, "xray_active": True})
+    key_path = os.path.join(
+        root, "root/slowdns-1ftunnel/server.key")
+    check("restore keypair 600 + DB terhapus tidak hidup lagi",
+          os.path.isfile(key_path)
+          and (os.stat(key_path).st_mode & 0o777) == 0o600
+          and not os.path.exists(
+              os.path.join(root, "etc/xray/vless/.vless.db"))
+          and "keypair SlowDNS" in out)
+
+
 if __name__ == "__main__":
     state_dir = test_state()
     test_http(state_dir)
@@ -3373,5 +3482,6 @@ if __name__ == "__main__":
     test_audit_silang()
     test_integrasi_audit()
     test_audit_128()
+    test_audit_132()
     print("\n%d gagal" % len(FAILS))
     sys.exit(1 if FAILS else 0)
