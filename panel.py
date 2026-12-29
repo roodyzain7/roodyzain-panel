@@ -36,7 +36,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from rzstate import RzState, StateError, DOMAIN_RE, PROTOS, valid_domain
 
-VERSION = "1.3.30"
+VERSION = "1.3.31"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("RZ_PANEL_DATA", "/var/lib/roodyzain-panel")
 STATE = RzState()
@@ -2452,8 +2452,12 @@ def preflight_bahan(repo):
         sisa = b""
         try:
             for cand in parts:
-                data = sisa + open(cand, "rb").read()
-                # base64 rakitan utuh: potong kelipatan 4.
+                # Whitespace dibuang dulu: newline ikut terhitung
+                # potong kelipatan 4 membuat decode per part gagal
+                # padding bila batas part jatuh di tengah quantum
+                # base64 (bundel core 15 part, 30 Des 2026).
+                data = sisa + b"".join(
+                    open(cand, "rb").read().split())
                 potong = len(data) // 4 * 4
                 h.update(_b64.b64decode(data[:potong],
                                          validate=False))
@@ -4034,7 +4038,8 @@ def restore_backup_file(path, root="/", routing=True, sync_fn=None,
              "Cakupan backup: state akun etc/xray (backup panel) "
              "ditambah file sistem yang memang ada di backup "
              "terminal; aplikasi panel, panel.env/password, dan "
-             "binary loopback HC/Surya tidak ikut ter-restore."]
+             "binary loopback HC/Surya dan keypair MaxDNS tidak "
+             "ikut ter-restore."]
     # File state basi yang tidak ada di backup dibersihkan:
     # domain2/Surya/HC sisa server lama tidak boleh tampil
     # sebagai output sesudah restore backup yang tidak
@@ -4048,7 +4053,8 @@ def restore_backup_file(path, root="/", routing=True, sync_fn=None,
     for basi in ("domain2", "slowdns-surya-domain",
                  "slowdns-surya.pub", "slowdns-domain",
                  "slowdns-hc.pub", "slowdns-x1ft-domain",
-                 "slowdns-ns1ft-domain", "dnstt-domain"):
+                 "slowdns-ns1ft-domain", "dnstt-domain",
+                 "slowdns-max-domain", "slowdns-max.pub"):
         target_basi = os.path.join(state_dest, basi)
         if basi not in di_backup and os.path.isfile(target_basi):
             try:

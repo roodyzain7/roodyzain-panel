@@ -2180,11 +2180,11 @@ def test_audit_silang():
     import panel as panel_mod
     src = open(os.path.join(ROOT, "panel.py")).read()
     sh = open(os.path.join(ROOT, "install-panel.sh")).read()
-    check("versi panel 1.3.30 konsisten",
-          panel_mod.VERSION == "1.3.30"
+    check("versi panel 1.3.31 konsisten",
+          panel_mod.VERSION == "1.3.31"
           and open(os.path.join(ROOT, "VERSION")).read().strip()
-          == "1.3.30"
-          and 'VERSI_SCRIPT="1.3.30"' in sh)
+          == "1.3.31"
+          and 'VERSI_SCRIPT="1.3.31"' in sh)
 
     # 1. Update script menghidupkan menu -> dihapus lagi+verifikasi.
     root = tempfile.mkdtemp()
