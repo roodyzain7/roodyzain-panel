@@ -2225,7 +2225,7 @@ class RzState:
         if proto == "vless":
             secs.append(("◇ VLESS WS TLS",
                          "vless://%s@%s:443?encryption=none&security=tls"
-                         "&sni=%s&type=ws&host=%s&path=%%2Fvless#%s"
+                         "&sni=%s&alpn=http/1.1&type=ws&host=%s&path=%%2Fvless#%s"
                          % (cid, dom, dom, dom, user)))
             secs.append(("◇ VLESS WS non-TLS",
                          "vless://%s@%s:80?encryption=none&security=none"
@@ -2233,12 +2233,12 @@ class RzState:
                          % (cid, dom, dom, user)))
             secs.append(("◇ VLESS gRPC",
                          "vless://%s@%s:443?encryption=none&security=tls"
-                         "&sni=%s&type=grpc&serviceName=vless-grpc&mode=gun#%s"
+                         "&sni=%s&alpn=h2&type=grpc&serviceName=vless-grpc&mode=gun#%s"
                          % (cid, dom, dom, user)))
             # HTTPUpgrade + XHTTP, sama rz_link_vless terminal.
             secs.append(("◇ VLESS HTTPUpgrade TLS",
                          "vless://%s@%s:443?encryption=none&security=tls"
-                         "&sni=%s&type=httpupgrade"
+                         "&sni=%s&alpn=http/1.1&type=httpupgrade"
                          "&path=%%2Fvless-httpupgrade#VLESS-HTTPUpgrade-%s"
                          % (cid, dom, dom, user)))
             secs.append(("◇ VLESS HTTPUpgrade non-TLS",
@@ -2247,7 +2247,7 @@ class RzState:
                          "#VLESS-HTTPUpgrade-%s" % (cid, dom, user)))
             secs.append(("◇ VLESS XHTTP TLS",
                          "vless://%s@%s:443?encryption=none&security=tls"
-                         "&sni=%s&type=xhttp&host=%s&mode=auto&path=%%2Fvless-xhttp"
+                         "&sni=%s&alpn=h2,http/1.1&type=xhttp&host=%s&mode=auto&path=%%2Fvless-xhttp"
                          "#VLESS-XHTTP-%s" % (cid, dom, dom, dom, user)))
             secs.append(("◇ VLESS XHTTP non-TLS",
                          "vless://%s@%s:80?encryption=none&security=none"
@@ -2265,26 +2265,30 @@ class RzState:
                      "/vmess-httpupgrade", ""),
                     ("XHTTP TLS", "443", "xhttp", "/vmess-xhttp", "tls"),
                     ("XHTTP non-TLS", "80", "xhttp", "/vmess-xhttp", "")):
+                alpn = {"ws": "http/1.1", "httpupgrade": "http/1.1",
+                        "grpc": "h2", "xhttp": "h2,http/1.1"}.get(net, "")
                 j = json.dumps(
                     {"v": "2", "ps": user, "add": dom, "port": port,
                      "id": cid, "aid": "0", "net": net, "path": path,
-                     "type": "none", "host": dom, "tls": tls},
+                     "type": "none", "host": dom, "tls": tls,
+                     "sni": dom if tls else "",
+                     "alpn": alpn if tls else ""},
                     separators=(",", ":"))
                 secs.append(("◇ VMess " + label, "vmess://" +
                              base64.b64encode(j.encode()).decode()))
         elif proto == "trojan":
             secs.append(("◇ Trojan WS TLS",
-                         "trojan://%s@%s:443?sni=%s&type=ws&host=%s"
+                         "trojan://%s@%s:443?sni=%s&alpn=http/1.1&type=ws&host=%s"
                          "&path=%%2Ftrojan#%s" % (cid, dom, dom, dom, user)))
             secs.append(("◇ Trojan WS non-TLS",
                          "trojan://%s@%s:80?security=none&type=ws&host=%s"
                          "&path=%%2Ftrojan#%s" % (cid, dom, dom, user)))
             secs.append(("◇ Trojan gRPC",
-                         "trojan://%s@%s:443?security=tls&sni=%s&type=grpc"
+                         "trojan://%s@%s:443?security=tls&sni=%s&alpn=h2&type=grpc"
                          "&serviceName=trojan-grpc&mode=gun#%s"
                          % (cid, dom, dom, user)))
             secs.append(("◇ Trojan HTTPUpgrade TLS",
-                         "trojan://%s@%s:443?security=tls&sni=%s"
+                         "trojan://%s@%s:443?security=tls&sni=%s&alpn=http/1.1"
                          "&type=httpupgrade&path=%%2Ftrojan-httpupgrade"
                          "#Trojan-HTTPUpgrade-%s" % (cid, dom, dom, user)))
             secs.append(("◇ Trojan HTTPUpgrade non-TLS",
@@ -2292,7 +2296,7 @@ class RzState:
                          "&path=%%2Ftrojan-httpupgrade"
                          "#Trojan-HTTPUpgrade-%s" % (cid, dom, user)))
             secs.append(("◇ Trojan XHTTP TLS",
-                         "trojan://%s@%s:443?security=tls&sni=%s&type=xhttp&host=%s"
+                         "trojan://%s@%s:443?security=tls&sni=%s&alpn=h2,http/1.1&type=xhttp&host=%s"
                          "&mode=auto&path=%%2Ftrojan-xhttp#Trojan-XHTTP-%s"
                          % (cid, dom, dom, dom, user)))
             secs.append(("◇ Trojan XHTTP non-TLS",
@@ -2330,17 +2334,18 @@ class RzState:
                 "vless", "vmess", "trojan", "shadowsocks"):
             if proto == "vless":
                 link2 = ("vless://%s@%s:443?encryption=none&security=tls"
-                         "&sni=%s&type=ws&host=%s&path=%%2Fvless#%s-domain2"
+                         "&sni=%s&alpn=http/1.1&type=ws&host=%s&path=%%2Fvless#%s-domain2"
                          % (cid, dom2, dom2, dom2, user))
             elif proto == "vmess":
                 j = json.dumps(
                     {"v": "2", "ps": user + "-domain2", "add": dom2,
                      "port": "443", "id": cid, "aid": "0", "net": "ws",
                      "path": "/vmess", "type": "none", "host": dom2,
-                     "tls": "tls"}, separators=(",", ":"))
+                     "tls": "tls", "sni": dom2, "alpn": "http/1.1"},
+                    separators=(",", ":"))
                 link2 = "vmess://" + base64.b64encode(j.encode()).decode()
             elif proto == "trojan":
-                link2 = ("trojan://%s@%s:443?sni=%s&type=ws&host=%s"
+                link2 = ("trojan://%s@%s:443?sni=%s&alpn=http/1.1&type=ws&host=%s"
                          "&path=%%2Ftrojan#%s-domain2"
                          % (cid, dom2, dom2, dom2, user))
             else:
