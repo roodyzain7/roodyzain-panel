@@ -8,7 +8,7 @@
 # tombol Start Installation — tidak perlu install lewat terminal semua.
 # Password panel: SELALU ditanyakan saat install, walau panel lama
 # sudah ada. Tulis sendiri = mengganti; kosong = password lama
-# dipertahankan (fresh: dibuatkan zain+16hex). Argumen pertama juga
+# dipertahankan (fresh: dibuatkan zain+24hex). Argumen pertama juga
 # mengganti, untuk install otomatis. Ketikan password
 # DITAMPILKAN di terminal (permintaan pemilik: di HP harus
 # kelihatan apa yang diketik, bukan disamarkan) dan tidak
@@ -51,7 +51,7 @@ LOG_APT=""
 ANAK_PANJANG_PID=""
 # Versi script ini sendiri (sama VERSION repo saat dirilis):
 # tarball unduhan yang lebih tua dari script ditolak (cache basi).
-VERSI_SCRIPT="1.3.33"
+VERSI_SCRIPT="1.3.34"
 ADA_APP_LAMA=0
 ADA_ENV_LAMA=0
 ADA_UNIT_LAMA=0
@@ -969,10 +969,11 @@ if [ -z "$PASSWORD_BARU" ] && [ "$ADA_LAMA" = "1" ]; then
     info "Password panel lama dipertahankan."
 else
     if [ -z "$PASSWORD_BARU" ]; then
-        # 16 hex (64 bit) — dulu 6 hex terlalu pendek ditebak.
-        PASSWORD_BARU="zain$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+        # 24 hex (96 bit): bootstrap 0.0.0.0:3000 publik sebelum
+        # bahan terinstall, password generate tidak boleh lemah.
+        PASSWORD_BARU="zain$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')"
         PASSWORD_DIGENERATE=1
-        [ "${#PASSWORD_BARU}" -eq 20 ] \
+        [ "${#PASSWORD_BARU}" -eq 28 ] \
             || gagal "Gagal membuat password otomatis. Ulangi install."
     fi
     HASH_BARU="$(RZ_PW="$PASSWORD_BARU" python3 -c '
@@ -1185,6 +1186,12 @@ VERSI_PANEL="$(sed -n 's/^VERSION = "\([^"]*\)".*/\1/p' "${STAGE}/panel.py" | he
 
 versi_valid "$VERSI_BARU" \
     || gagal "Versi panel baru tidak valid: ${VERSI_BARU}. Panel lama tidak disentuh."
+# install-panel.sh staging wajib seversi VERSION/panel.py:
+# campuran snapshot (script installer basi + panel baru) membuat
+# reinstall berikutnya memakai logika installer versi lain.
+VERSI_SCRIPT_STAGING="$(sed -n 's/^VERSI_SCRIPT="\([^"]*\)".*/\1/p' "${STAGE}/install-panel.sh" | head -1)"
+[ "$VERSI_SCRIPT_STAGING" = "$VERSI_BARU" ] \
+    || gagal "Versi panel baru tidak konsisten (VERSION=${VERSI_BARU} install-panel.sh VERSI_SCRIPT=${VERSI_SCRIPT_STAGING}). Panel lama tidak disentuh."
 # Downgrade otoritatif sesudah staging (jalur unduh baru tahu
 # versi di sini), tetap sebelum swap/mutasi live apa pun.
 cek_downgrade "$VERSI_BARU"

@@ -35,7 +35,7 @@ SS_METHOD = "aes-128-gcm"
 # Semua inbound protokol (sinkron client ke semuanya yang ada di config).
 PROTO_INBOUNDS = {
     "vless": ["vless-ws", "vless-grpc", "vless-slowdns", "vless-ws-slowdns", "vless-dnstt",
-              "vless-httpupgrade", "vless-xhttp"],
+              "vless-dnstt-alias", "vless-httpupgrade", "vless-xhttp"],
     "vmess": ["vmess-ws", "vmess-grpc", "vmess-slowdns", "vmess-ws-slowdns",
               "vmess-httpupgrade", "vmess-xhttp"],
     "trojan": ["trojan-ws", "trojan-grpc", "trojan-slowdns", "trojan-ws-slowdns",
@@ -574,16 +574,39 @@ class RzState:
                         tags.append(mirror)
         return tags
 
-    @staticmethod
-    def expected_tags(proto):
+    def _extra_dnstt_tags(self, text):
+        """Inbound DNSTT varian lain yang SUDAH ada di config
+        dan punya marker clients: akun VLESS wajib ikut sinkron
+        ke sana. Alias standar vless-dnstt-alias :5354 sudah di
+        PROTO_INBOUNDS (keputusan pemilik 30 Des 2026: domain
+        kedua dnstt.<domain> di samping dnstt-<domain>)."""
+        out = []
+        for tag in self._all_config_tags(text or ""):
+            if re.fullmatch(r"vless-dnstt[-_].+", tag) and \
+                    tag not in out and self._clients_span(text, tag):
+                out.append(tag)
+        return out
+
+    def expected_tags(self, proto, text=None):
         """Semua inbound yang SEHARUSNYA memuat client protokol ini:
         PROTO_INBOUNDS + mirror WS, urutan stabil tanpa dobel.
         Beda dengan proto_tags() yang hanya mengembalikan yang ada
         di config — fan-out yang hilang sebagian tidak boleh
-        dihitung lengkap hanya karena tag-nya absen dari config."""
+        dihitung lengkap hanya karena tag-nya absen dari config.
+        Inbound alias DNSTT yang sudah ada di config (bermarker)
+        ikut untuk VLESS."""
         tags = []
         for t in PROTO_INBOUNDS[proto]:
             for tag in (t,) + WS_MIRROR.get(t, ()):
+                if tag not in tags:
+                    tags.append(tag)
+        if proto == "vless":
+            if text is None:
+                try:
+                    text = self._config_text()
+                except Exception:
+                    text = ""
+            for tag in self._extra_dnstt_tags(text):
                 if tag not in tags:
                     tags.append(tag)
         return tags
@@ -811,6 +834,50 @@ class RzState:
             text = text[:lb + 1] + seg + text[rb:]
             berubah = True
         return text, berubah
+
+    def _purge_orphan_text(self, text, aktif_per_proto):
+        """Hapus client YATIM dari inbound yang dikenal panel:
+        client yang (email, kredensial)-nya tidak cocok akun
+        AKTIF mana pun di DB protokol inbound itu. Restore
+        backup parsial tanpa config.json meninggalkan client
+        akun terhapus di config lama — sinkron lama hanya
+        membersihkan expired/terkunci yang masih ada di DB,
+        yatim tetap bisa connect. Inbound tak dikenal panel
+        (api/dokodemo/dll) tidak disentuh. Return
+        (text_baru, jumlah_terhapus, problems)."""
+        tag_proto = {}
+        for proto in XRAY_PROTOS:
+            for tag in self.expected_tags(proto, text):
+                tag_proto.setdefault(tag, proto)
+        removed, problems = 0, []
+        for tag, proto in tag_proto.items():
+            clients, masalah = self._clients_in_inbound(text, tag)
+            if masalah:
+                continue  # fan-out struktural melaporkannya
+            cred = "id" if proto in ("vless", "vmess") else "password"
+            sah = aktif_per_proto.get(proto, set())
+            simpan = [c for c in clients
+                      if (str(c.get("email", "")),
+                          str(c.get(cred, ""))) in sah]
+            if len(simpan) == len(clients):
+                continue
+            span = self._clients_span(text, tag)
+            if not span:
+                problems.append({"proto": proto, "user": "",
+                                 "inbound": tag,
+                                 "masalah": "client yatim tidak "
+                                            "bisa dihapus (marker "
+                                            "tidak ada)"})
+                continue
+            removed += len(clients) - len(simpan)
+            isi = ",\n  ".join(
+                json.dumps(c, separators=(",", ":"),
+                           ensure_ascii=False) for c in simpan)
+            seg = ("\n  " + isi + "\n  " + MARKER + "\n") if isi \
+                else ("\n  " + MARKER + "\n")
+            lb, _mi, rb = span
+            text = text[:lb + 1] + seg + text[rb:]
+        return text, removed, problems
 
     def xray_add_account(self, proto, user, cid, only_tags=None):
         """Sisip client ke SEMUA inbound protokol yang seharusnya
@@ -1087,7 +1154,8 @@ class RzState:
         sukses. failed/incomplete tidak memuat kredensial."""
         report = {"synced": 0, "ok": 0, "skipped_expired": 0,
                   "skipped_locked": 0, "removed_expired": 0,
-                  "removed_locked": 0, "failed": [], "incomplete": [],
+                  "removed_locked": 0, "removed_orphan": 0,
+                  "failed": [], "incomplete": [],
                   "xray_active": False, "complete": False}
 
         def gagal(proto, user, pesan, problems=None):
@@ -1269,6 +1337,50 @@ class RzState:
                         kunci_hitung
             except Exception as e:
                 gagal(a["proto"], a["user"], str(e))
+        # Client yatim dibersihkan sebelum verifikasi akhir:
+        # hanya bila DB terbaca bersih semua (baris DB rusak =
+        # akunnya tidak dikenal, client-nya jangan ikut terhapus
+        # diam-diam; incomplete DB sudah dilaporkan).
+        try:
+            _akun_yatim, _masalah_yatim = \
+                self._semua_akun_sinkron()
+            if not _masalah_yatim:
+                _locked_y = self.locked_users()
+                _today_y = date.today()
+                aktif_per_proto = {p: set() for p in XRAY_PROTOS}
+                for _a in _akun_yatim:
+                    if _a["proto"] not in XRAY_PROTOS:
+                        continue
+                    try:
+                        _exp_y = date.fromisoformat(_a["exp"])
+                    except ValueError:
+                        continue
+                    _aktif_y = (
+                        _a["trial_epoch"] > time.time()
+                        if _a.get("trial_epoch")
+                        else _exp_y >= _today_y) and \
+                        _a["user"] not in _locked_y
+                    if _aktif_y:
+                        aktif_per_proto[_a["proto"]].add(
+                            (_a["user"], _a["id"]))
+                _hasil_yatim = {}
+
+                def _fn_yatim(text, _h=_hasil_yatim,
+                              _aktif=aktif_per_proto):
+                    baru, terhapus, sisa = \
+                        self._purge_orphan_text(text, _aktif)
+                    _h["terhapus"] = terhapus
+                    _h["sisa"] = sisa
+                    return baru
+
+                self._locked_config_edit(_fn_yatim)
+                report["removed_orphan"] = \
+                    _hasil_yatim.get("terhapus", 0)
+                for _p in _hasil_yatim.get("sisa") or []:
+                    gagal(_p["proto"], _p["user"], _p["masalah"],
+                          [_p])
+        except Exception as e:
+            gagal("config", "", "bersihkan client yatim: %s" % e)
         # Verifikasi akhir: DB + trial + locked DIBACA ULANG dulu
         # (akun/kunci bisa berubah selama sinkron; purge/repair
         # akun lain juga tidak boleh membuat akun yang tadi ok
@@ -1946,10 +2058,39 @@ class RzState:
             return None
         _dom, awal, akhir = target
         lama = text[awal:akhir]
-        if len(lama) >= 2 and lama[0] in "\"'" and \
+        if len(lama) >= 2 and lama[0] in "'\"" and \
                 lama[-1] == lama[0]:
             return text[:awal + 1] + baru + text[akhir - 1:]
         return text[:awal] + baru + text[akhir:]
+
+    @classmethod
+    def _seg_exec(cls, text):
+        m = re.search(r"(?m)^ExecStart=.*(?:\\\r?\n.*)*",
+                      text or "")
+        return m.group(0) if m else ""
+
+    @classmethod
+    def _ganti_flag_exec(cls, text, flag, baru):
+        """Ganti nilai flag `flag` HANYA di ExecStart (bentuk
+        spasi maupun =). Flag sama di komentar/Description unit
+        tidak disentuh dan tidak dihitung ada. Return text baru
+        atau None bila flag tidak ada di ExecStart."""
+        toks, _m = cls._exec_token_spans(text)
+        nilai = [t[0] for t in toks]
+        for i, tok in enumerate(nilai):
+            if tok == flag and i + 1 < len(toks):
+                _v, awal, akhir = toks[i + 1]
+                lama = text[awal:akhir]
+                if len(lama) >= 2 and lama[0] in "'\"" and \
+                        lama[-1] == lama[0]:
+                    return text[:awal + 1] + baru + text[akhir - 1:]
+                return text[:awal] + baru + text[akhir:]
+            if tok.startswith(flag + "="):
+                _v, awal, akhir = toks[i]
+                lama = text[awal:akhir]
+                pos = lama.find("=")
+                return text[:awal + pos + 1] + baru + text[akhir:]
+        return None
 
     @classmethod
     def _ganti_pasangan_forward(cls, text, port, baru):
@@ -2069,25 +2210,38 @@ class RzState:
                            if fw.endswith(":5302")), "")
         dnstt_pair = next((dm for dm, fw in pasangan
                            if fw.endswith(":5353")), "")
+        alias_pair = next((dm for dm, fw in pasangan
+                           if fw.endswith(":5354")), "")
         surya = surya_pair or self._read("slowdns-surya-domain")
         dnstt_actual = dnstt_pair or self._read("dnstt-domain")
+        alias_actual = alias_pair or self._read("dnstt-alias-domain")
         # DNSTT DeemXray: dnstt_domain HANYA pasangan forward
         # :5353 + inbound vless-dnstt (gerbang lama dipertahankan).
         dnstt = ""
         inbound_domain = ""
-        if dnstt_pair:
-            try:
-                cfg = self._config_text()
-                if self.has_tag(cfg, "vless-dnstt"):
-                    dnstt = dnstt_pair
-                    b = self._inbound_bounds(cfg, "vless-dnstt")
-                    if b:
-                        dm = re.search(
-                            r'"domain"\s*:\s*"([^"]*)"',
-                            cfg[b[0]:b[1]])
-                        inbound_domain = dm.group(1) if dm else ""
-            except (StateError, OSError):
-                dnstt = ""
+        alias_domain = ""
+        alias_inbound_domain = ""
+        try:
+            cfg = self._config_text()
+        except (StateError, OSError):
+            cfg = ""
+        if dnstt_pair and cfg and self.has_tag(cfg, "vless-dnstt"):
+            dnstt = dnstt_pair
+            b = self._inbound_bounds(cfg, "vless-dnstt")
+            if b:
+                dm = re.search(r'"domain"\s*:\s*"([^"]*)"',
+                               cfg[b[0]:b[1]])
+                inbound_domain = dm.group(1) if dm else ""
+        # Alias standar: pasangan :5354 + inbound
+        # vless-dnstt-alias, gerbang sama pola :5353.
+        if alias_pair and cfg and \
+                self.has_tag(cfg, "vless-dnstt-alias"):
+            alias_domain = alias_pair
+            b = self._inbound_bounds(cfg, "vless-dnstt-alias")
+            if b:
+                dm = re.search(r'"domain"\s*:\s*"([^"]*)"',
+                               cfg[b[0]:b[1]])
+                alias_inbound_domain = dm.group(1) if dm else ""
 
         def baca_pub(env_name, bawaan, state_name):
             for pth in (os.environ.get(env_name, bawaan),
@@ -2186,6 +2340,18 @@ class RzState:
                 and self._port_listen(5353)),
             "dnstt_pair": dnstt_pair,
             "dnstt_inbound_domain": inbound_domain,
+            "dnstt_alias_domain": alias_domain,
+            "dnstt_alias_domain_actual": alias_actual,
+            "dnstt_alias_pair": alias_pair,
+            "dnstt_alias_inbound_domain": alias_inbound_domain,
+            "dnstt_alias_ready": bool(
+                front_live and alias_domain
+                and alias_pair == alias_domain
+                and alias_inbound_domain.strip().lower().rstrip(".")
+                == alias_domain.strip().lower().rstrip(".")
+                and self._service_active("xray")
+                and self._port_listen(5354)),
+            "port_5354_listen": self._port_listen(5354),
             "max_domain": max_flag,
             "max_domain_actual": max_actual,
             "max_pubkey": max_pub,
@@ -2443,15 +2609,33 @@ class RzState:
                          "&type=ws&host=%s&path=%%2Ftrojan#%s-1ftunnel"
                          % (cid, dom, dom, user))
             secs.append(("◇ SlowDNS 1FTunnel", body))
-        # DNSTT DeemXray hanya VLESS, type CAA.
-        if proto == "vless" and sd["dnstt_domain"] and \
-                sd.get("dnstt_ready"):
+        # DNSTT DeemXray hanya VLESS, type CAA. Dua domain
+        # standar ditampilkan keduanya bila ready: utama
+        # dnstt-<domain> :5353 + alias dnstt.<domain> :5354.
+        if proto == "vless" and (
+                (sd["dnstt_domain"] and sd.get("dnstt_ready"))
+                or (sd.get("dnstt_alias_domain")
+                    and sd.get("dnstt_alias_ready"))):
+            baris_dnstt = []
+            if sd["dnstt_domain"] and sd.get("dnstt_ready"):
+                baris_dnstt.append(
+                    "dnstt://%s@%s:53?protocol=vless&domain=%s"
+                    "&dns=1.1.1.1%%3A53&qtype=CAA&transport=udp"
+                    "&utls=none#%s-DNSTT"
+                    % (cid, sd["ip"] or dom, sd["dnstt_domain"],
+                       user))
+            if sd.get("dnstt_alias_domain") and \
+                    sd.get("dnstt_alias_ready"):
+                baris_dnstt.append(
+                    "dnstt://%s@%s:53?protocol=vless&domain=%s"
+                    "&dns=1.1.1.1%%3A53&qtype=CAA&transport=udp"
+                    "&utls=none#%s-DNSTT-alias"
+                    % (cid, sd["ip"] or dom,
+                       sd["dnstt_alias_domain"], user))
             secs.append(("◇ DNSTT DeemXray",
-                         "dnstt://%s@%s:53?protocol=vless&domain=%s"
-                         "&dns=1.1.1.1%%3A53&qtype=CAA&transport=udp"
-                         "&utls=none#%s-DNSTT\nType DNS : CAA\n"
-                         "MTU      : 1200 (turunkan 1000/800 bila bengong)"
-                         % (cid, sd["ip"] or dom, sd["dnstt_domain"], user)))
+                         "\n".join(baris_dnstt)
+                         + "\nType DNS : CAA\n"
+                         "MTU      : 1200 (turunkan 1000/800 bila bengong)"))
         # MaxDNS Shadowsocks SlowDNS: hanya bila rantai lengkap
         # (max_ready: flag -max-domain di unit front + max.pub
         # 64 hex terbaca/cocok + upstream loopback 443 + front
@@ -2713,6 +2897,20 @@ class RzState:
             raise StateError(
                 "Nameserver tidak boleh sama dengan domain utama "
                 "(%s)." % self.domain())
+        # Alias DNSTT standar (:5354) tidak ikut diganti Edit
+        # Nameserver dan tidak boleh ditimpa nilai field lain.
+        alias_actual = (sd.get("dnstt_alias_domain_actual")
+                        or "").strip().lower()
+        if alias_actual and alias_actual in vals.values() and \
+                vals["dnstt"] != alias_actual:
+            raise StateError(
+                "Nameserver tidak boleh sama dengan alias DNSTT "
+                "(%s) — alias standar tidak diganti dari sini."
+                % alias_actual)
+        if alias_actual and vals["dnstt"] == alias_actual:
+            raise StateError(
+                "Nameserver DNSTT utama tidak boleh sama dengan "
+                "alias DNSTT (%s)." % alias_actual)
         domain2 = self._read("domain2").strip().lower().rstrip(".")
         if domain2 and domain2 in vals.values():
             raise StateError(
@@ -2762,13 +2960,14 @@ class RzState:
                 # lengkap di unit: domain saja tanpa privkey/
                 # upstream 443 = link maxdns jalur mati, tolak
                 # sebelum mutasi (bahan lama belum ada MaxDNS).
+                _exec_teks = self._seg_exec(text)
                 if kunci == "max" and berubah["max"] and not (
                         re.search(r"-max-privkey-file[\s=]+\S+",
-                                  text)
+                                  _exec_teks)
                         and re.search(
                             r"-max-upstream[\s=]+"
                             r"(?:127\.0\.0\.1|localhost):443\b",
-                            text)):
+                            _exec_teks)):
                     raise StateError(
                         "Flag -max-privkey-file/-max-upstream "
                         "127.0.0.1:443 tidak ditemukan di unit "
@@ -2777,18 +2976,21 @@ class RzState:
                         "panel, belum ada yang diubah.")
                 if not vals[kunci]:
                     continue
-                pat = re.compile(r"(%s[\s=]+)(\S+)" % re.escape(flag))
-                pilihan = pat.search(text)
-                if pilihan is None:
+                # Hanya ExecStart: flag sama di komentar/
+                # Description tidak boleh ikut terganti sementara
+                # argumen binary tetap lama (edit nyangkut/
+                # sukses palsu).
+                diganti = self._ganti_flag_exec(
+                    text, flag, vals[kunci])
+                if diganti is None:
                     if vals[kunci] != sekarang:
                         raise StateError(
-                            "Flag %s tidak ditemukan di unit "
-                            "slowdns-1ftunnel — nameserver %s tidak "
-                            "bisa diganti dari panel, belum ada yang "
-                            "diubah." % (flag, kunci))
+                            "Flag %s tidak ditemukan di ExecStart "
+                            "unit slowdns-1ftunnel — nameserver %s "
+                            "tidak bisa diganti dari panel, belum "
+                            "ada yang diubah." % (flag, kunci))
                     continue
-                text = (text[:pilihan.start(2)] + vals[kunci]
-                        + text[pilihan.end(2):])
+                text = diganti
             if vals["dnstt"]:
                 # DNSTT: HANYA domain pasangan forward :5353 di
                 # ExecStart yang diganti — pasangan Surya :5302,
@@ -2851,7 +3053,7 @@ class RzState:
                     "belum ada yang diubah." % e)
             if berubah["hc"] and not re.search(
                     r"-hc-(?:forward|upstream)\b[^\n]*"
-                    r"127\.0\.0\.1:5301\b", orig):
+                    r"127\.0\.0\.1:5301\b", self._seg_exec(orig)):
                 raise StateError(
                     "Forward HC (-hc-forward 127.0.0.1:5301) "
                     "tidak ditemukan di unit slowdns-1ftunnel — "
@@ -2865,15 +3067,22 @@ class RzState:
                     "yang diubah.")
             pat_hc = re.compile(
                 r"(server\.key\s+)\S+(\s+127\.0\.0\.1:2222)")
-            if not pat_hc.search(text):
+            m_exec_hc = re.search(
+                r"(?m)^ExecStart=.*(?:\\\r?\n.*)*", text)
+            seg_hc = m_exec_hc.group(0) if m_exec_hc else ""
+            if not pat_hc.search(seg_hc):
                 if berubah["hc"]:
                     raise StateError(
                         "Pola domain HC (server.key <domain> "
-                        "127.0.0.1:2222) tidak ditemukan di unit "
-                        "slowdns-hc-loopback — belum ada yang diubah.")
+                        "127.0.0.1:2222) tidak ditemukan di "
+                        "ExecStart unit slowdns-hc-loopback — "
+                        "belum ada yang diubah.")
             else:
-                new = pat_hc.sub(r"\g<1>" + vals["hc"] + r"\g<2>",
-                                 text, count=1)
+                seg_baru = pat_hc.sub(
+                    r"\g<1>" + vals["hc"] + r"\g<2>", seg_hc,
+                    count=1)
+                new = (text[:m_exec_hc.start()] + seg_baru
+                       + text[m_exec_hc.end():])
                 if new != text:
                     hc_unit_baru = (text, new)
         if vals["surya"] and os.path.isfile(surya_unit):

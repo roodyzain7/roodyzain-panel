@@ -36,7 +36,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from rzstate import RzState, StateError, DOMAIN_RE, PROTOS, valid_domain
 
-VERSION = "1.3.33"
+VERSION = "1.3.34"
+# Core Xray wajib: xray.bin DeemXray 26.11.9 (keputusan pemilik
+# 30 Des 2026; core custom 26.12.22 merusak custom payload
+# DeemXray). Preflight bahan + verifikasi sesudah Start
+# Installation mem-pin SHA-256 ini persis — konstanta 64-hex
+# lain di bahan tidak lagi membuktikan bundel core benar.
+SHA_CORE_XRAY = ("d88491a13c49aa8a9c661c7232bc90de01777568"
+                 "4d0f32ef56822a9a5c02c778")
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("RZ_PANEL_DATA", "/var/lib/roodyzain-panel")
 STATE = RzState()
@@ -1079,7 +1086,8 @@ def _bahan_lengkap_live_cek():
     # state basi tanpa rantai live tidak boleh memulihkan badge.
     if not (sd.get("front_ok") and sd.get("x1ft_ready")
             and sd.get("ns1ft_ready")
-            and sd.get("dnstt_ready")):
+            and sd.get("dnstt_ready")
+            and sd.get("dnstt_alias_ready")):
         return False
     # MaxDNS berflag tapi rantai putus = belum lengkap; flag
     # absen total (bahan lama) tidak retroaktif (lihat bawah).
@@ -1096,6 +1104,10 @@ def _bahan_lengkap_live_cek():
     # verifikasi installer (max_ready) + cek_ns_aktual bila
     # flag MaxDNS ada tapi rantainya putus.
     if _sertifikat_kedaluwarsa():
+        return False
+    # Core salah (mis. 26.12.22 tertinggal) = belum lengkap,
+    # badge tidak boleh pulih hijau. Mock/dry-run dilewati.
+    if not DRY_RUN and not STATE.mock and _masalah_core_terpasang():
         return False
     return _https_panel_menjawab(domain)
 
@@ -1714,6 +1726,7 @@ def cek_port_loopback_bentrok():
 
 def cek_siap_install(domain, log, ip_publik=None, record=None,
                      bebas_disk=None, domain_dnstt=None,
+                     domain_dnstt_alias=None,
                      ns_record=None, sd=None, deadline_detik=120):
     """Cek awal sebelum instalasi panjang. Return daftar CATATAN
     (NS SlowDNS/DNSTT belum terbaca dll.) — catatan bukan kegagalan,
@@ -1738,7 +1751,7 @@ def cek_siap_install(domain, log, ip_publik=None, record=None,
     deadline = time.time() + deadline_detik
     if not DRY_RUN and not STATE.mock:
         for port, pemilik in cek_port_loopback_bentrok():
-            if port in (5301, 5302, 5353):
+            if port in (5301, 5302, 5353, 5354):
                 raise StateError(
                     "Port loopback %d sudah dipakai proses lain "
                     "(service %s tidak active) — SlowDNS/DNSTT "
@@ -1823,6 +1836,10 @@ def cek_siap_install(domain, log, ip_publik=None, record=None,
     ns_names = []
     for nama in (domain_dnstt or aktual.get("dnstt_domain_actual")
                  or aktual.get("dnstt_domain")
+                 or ("dnstt-" + domain),
+                 domain_dnstt_alias
+                 or aktual.get("dnstt_alias_domain_actual")
+                 or aktual.get("dnstt_alias_domain")
                  or ("dnstt." + domain),
                  aktual.get("hc_domain_actual")
                  or aktual.get("hc_domain") or ("slow." + domain),
@@ -1900,6 +1917,7 @@ def cek_ns_aktual(domain, log, sd=None, ns_record=None,
         while time.time() < _tunggu and not (
                 sd.get("hc_ready") and sd.get("surya_ready")
                 and sd.get("dnstt_ready")
+                and sd.get("dnstt_alias_ready")
                 and sd.get("x1ft_ready")
                 and (not sd.get("max_domain")
                      or sd.get("max_ready"))):
@@ -1918,6 +1936,8 @@ def cek_ns_aktual(domain, log, sd=None, ns_record=None,
                  or sd.get("ns1ft_domain"),
                  sd.get("dnstt_domain_actual")
                  or sd.get("dnstt_domain"),
+                 sd.get("dnstt_alias_domain_actual")
+                 or sd.get("dnstt_alias_domain"),
                  sd.get("surya_domain_actual")
                  or sd.get("surya_domain"),
                  # MaxDNS hanya yang benar-benar berflag di unit
@@ -1999,6 +2019,17 @@ def cek_ns_aktual(domain, log, sd=None, ns_record=None,
                sd.get("dnstt_inbound_domain") or "-",
                sd.get("xray_active"), sd.get("port_5353_listen"),
                sd.get("front_ok")))
+    if (sd.get("dnstt_alias_domain_actual")
+            or sd.get("dnstt_alias_domain")) \
+            and not sd.get("dnstt_alias_ready"):
+        belum.append("Alias DNSTT belum ready (forward "
+                     ":5354/inbound vless-dnstt-alias/port belum "
+                     "lengkap), output alias tidak ditampilkan")
+        log("[BELUM LENGKAP] Alias DNSTT belum ready "
+            "(pair=%s inbound_domain=%s port5354=%s)."
+            % (sd.get("dnstt_alias_pair") or "-",
+               sd.get("dnstt_alias_inbound_domain") or "-",
+               sd.get("port_5354_listen")))
     if (sd.get("x1ft_domain_actual") or sd.get("x1ft_domain")) \
             and not sd.get("x1ft_ready"):
         belum.append("SlowDNS 1FTunnel belum ready (unit "
@@ -2274,7 +2305,8 @@ def _unduh_dan_ekstrak(url, work, log, nama="bahan"):
 CORE_INBOUND_TAGS = ("vless-ws", "vmess-ws", "trojan-ws", "ss-ws")
 KNOWN_INBOUND_TAGS = (
     "vless-ws", "vless-ws-proxy", "vless-ws-slowdns", "vless-grpc",
-    "vless-slowdns", "vless-dnstt", "vless-httpupgrade", "vless-xhttp",
+    "vless-slowdns", "vless-dnstt", "vless-dnstt-alias",
+    "vless-httpupgrade", "vless-xhttp",
     "vmess-ws", "vmess-ws-proxy", "vmess-ws-slowdns", "vmess-grpc",
     "vmess-slowdns", "vmess-httpupgrade", "vmess-xhttp",
     "trojan-ws", "trojan-ws-proxy", "trojan-ws-slowdns", "trojan-grpc",
@@ -2302,6 +2334,8 @@ PENANDA_BAHAN = (
     ("RZ_SURYA_DOMAIN", "env bahan RZ_SURYA_DOMAIN"),
     ("-dnstt-forward 127.0.0.1:5353",
      "forward DNSTT persis -dnstt-forward 127.0.0.1:5353"),
+    ("-dnstt-forward 127.0.0.1:5354",
+     "forward alias DNSTT persis -dnstt-forward 127.0.0.1:5354"),
     ("127.0.0.1:5302", "forward Surya ke 127.0.0.1:5302"),
     ("-hc-domain", "flag unit SlowDNS -hc-domain"),
     ("-xray-domain", "flag unit SlowDNS -xray-domain"),
@@ -2315,6 +2349,7 @@ PENANDA_BAHAN = (
     ("badvpn-udpgw", "binary UDPGW badvpn-udpgw"),
     ("RZ_INSTALL_BADVPN", "env bahan RZ_INSTALL_BADVPN"),
     ("RZ_DOMAIN_DNSTT", "env bahan RZ_DOMAIN_DNSTT"),
+    ("RZ_DOMAIN_DNSTT_ALIAS", "env bahan RZ_DOMAIN_DNSTT_ALIAS"),
     ("--background-run", "argumen setup --background-run"),
 )
 
@@ -2558,23 +2593,95 @@ def preflight_bahan(repo):
                 h.update(_b64.b64decode(sisa, validate=False))
         except Exception:
             rusak = True
-        if rusak or h.hexdigest() not in sha_dikenal:
+        if rel == "fodder/xray/xray-dnstt.b64.part":
+            # Core di-pin persis SHA_CORE_XRAY (xray.bin 26.11.9):
+            # SHA 64-hex apa pun yang kebetulan tertulis di bahan
+            # (termasuk SHA core custom 26.12.22 yang merusak
+            # custom payload) tidak membuktikan core benar.
+            if rusak or h.hexdigest() != SHA_CORE_XRAY:
+                masalah.append(
+                    "bundel core Xray SHA rakitan bukan xray.bin "
+                    "26.11.9 wajib (%s...): bahan membawa core "
+                    "lain/rusak, Start Installation ditolak "
+                    "sebelum setup jalan" % SHA_CORE_XRAY[:8])
+        elif rusak or h.hexdigest() not in sha_dikenal:
             masalah.append(
                 "bundel %s SHA rakitan tidak cocok konstanta "
                 "bahan (bundel rusak/basi)" % label)
-    # Template vless-dnstt wajib port 5353 + placeholder domain.
+    # Template DNSTT standar dua domain: vless-dnstt :5353
+    # (dnstt-<domain>) + vless-dnstt-alias :5354
+    # (dnstt.<domain>), keduanya dnsttSettings. vmess-dnstt
+    # generik ditolak DeemXray — bahan yang masih membawanya
+    # ditolak, gantinya alias VLESS di atas.
     for path, teks in file_marker:
-        m = re.search(r'"tag"\s*:\s*"vless-dnstt"', teks)
-        if m:
-            seg = teks[m.start():m.start() + 1200]
-            if not re.search(r'"port"\s*:\s*5353\b', seg):
-                masalah.append("inbound vless-dnstt template "
-                               "bukan port 5353")
-            if "dnstt.invalid" not in seg and \
-                    "dnsttSettings" not in seg:
-                masalah.append("inbound vless-dnstt template "
-                               "tanpa dnsttSettings")
+        if re.search(r'"tag"\s*:\s*"vmess-dnstt"', teks):
+            masalah.append("inbound vmess-dnstt generik masih ada "
+                           "di template bahan (ditolak DeemXray; "
+                           "ganti vless-dnstt-alias :5354)")
+        for tag, port in (("vless-dnstt", 5353),
+                          ("vless-dnstt-alias", 5354)):
+            m = re.search(r'"tag"\s*:\s*"%s"' % tag, teks)
+            if m:
+                seg = teks[m.start():m.start() + 1200]
+                if not re.search(r'"port"\s*:\s*%d\b' % port, seg):
+                    masalah.append("inbound %s template bukan "
+                                   "port %d" % (tag, port))
+                if "dnstt.invalid" not in seg and \
+                        "dnsttSettings" not in seg:
+                    masalah.append("inbound %s template tanpa "
+                                   "dnsttSettings" % tag)
     return masalah
+
+
+def _masalah_core_terpasang(unit_dirs=None, sha_wajib=None):
+    """Verifikasi core Xray TERPASANG sesudah Start Installation:
+    binary ExecStart unit xray.service di-hash dan wajib persis
+    SHA_CORE_XRAY (xray.bin 26.11.9). Preflight bundel saja tidak
+    membuktikan setup benar-benar memasang bundel itu (setup bisa
+    mengambil core lain / binary lama tertinggal). Return ""
+    bila terbukti benar, pesan masalah bila tidak terbukti.
+    Pemanggil mock/dry-run melewati cek ini."""
+    sha_wajib = sha_wajib or SHA_CORE_XRAY
+    kandidat = []
+    if os.environ.get("RZ_XRAY_UNIT"):
+        kandidat.append(os.environ["RZ_XRAY_UNIT"])
+    for d in (unit_dirs if unit_dirs is not None else UNIT_DIRS):
+        kandidat.append(os.path.join(d, "xray.service"))
+    teks = ""
+    for path in kandidat:
+        try:
+            teks = open(path, encoding="utf-8",
+                        errors="replace").read()
+            break
+        except OSError:
+            continue
+    if not teks:
+        return ("unit xray.service tidak ditemukan, core "
+                "terpasang tidak bisa diverifikasi")
+    m = re.search(r"(?m)^ExecStart=\s*(\S+)", teks)
+    if not m:
+        return ("ExecStart unit xray.service tidak ditemukan, "
+                "core terpasang tidak bisa diverifikasi")
+    binary = m.group(1).strip("\"'").lstrip("-+!@:")
+    if not binary.startswith("/"):
+        binary = shutil.which(binary) or ""
+    if not binary or not os.path.isfile(binary):
+        return ("binary core Xray di ExecStart (%s) tidak "
+                "ditemukan, core terpasang tidak bisa "
+                "diverifikasi" % (m.group(1)[:80]))
+    h = hashlib.sha256()
+    try:
+        with open(binary, "rb") as f:
+            for chunk in iter(lambda: f.read(1048576), b""):
+                h.update(chunk)
+    except OSError as e:
+        return "binary core Xray tidak terbaca: %s" % e
+    if h.hexdigest() != sha_wajib:
+        return ("core Xray terpasang bukan xray.bin 26.11.9 "
+                "wajib (SHA %s..., wajib %s...) — custom payload "
+                "DeemXray bisa rusak"
+                % (h.hexdigest()[:8], sha_wajib[:8]))
+    return ""
 
 
 def _os_didukung(teks_os_release):
@@ -2590,22 +2697,43 @@ def _os_didukung(teks_os_release):
 
 
 def domain_dnstt_instalasi(domain, domain_lama="", dnstt_lama=""):
-    """Nameserver DNSTT untuk Start Installation: form instalasi
-    cukup domain utama, nameserver diatur sesudah instalasi di
-    menu SlowDNS > Edit Nameserver. Fresh = turunan
-    dnstt.<domain>; reinstall mempertahankan nameserver DNSTT
-    custom yang sudah diedit (bukan turunan domain lama yang
-    ditinggalkan), selama tidak bentrok nameserver lain."""
+    """Nameserver DNSTT UTAMA (:5353) untuk Start Installation.
+    Standar dua domain (keputusan pemilik 30 Des 2026): utama
+    dnstt-<domain>, alias dnstt.<domain> (:5354, lihat
+    domain_dnstt_alias_instalasi). Reinstall mempertahankan
+    nameserver utama custom; gaya lama dnstt.<domain> menjadi
+    alias (klien lama tetap connect lewat :5354), bukan utama.
+    Turunan domain lama yang ditinggalkan tidak dipertahankan."""
     domain = (domain or "").strip().lower()
     domain_lama = (domain_lama or "").strip().lower()
     dnstt_lama = (dnstt_lama or "").strip().lower()
     bentrok = {domain, "slow." + domain, "surya." + domain,
                "x1ft-" + domain, "ns1ft-" + domain,
-               "ns-max." + domain}
+               "ns-max." + domain, "dnstt." + domain}
     if valid_domain(dnstt_lama) and dnstt_lama not in bentrok and \
             not (domain_lama and domain_lama != domain and
-                 dnstt_lama == "dnstt." + domain_lama):
+                 dnstt_lama in ("dnstt." + domain_lama,
+                                "dnstt-" + domain_lama)):
         return dnstt_lama
+    return "dnstt-" + domain
+
+
+def domain_dnstt_alias_instalasi(domain, domain_lama="",
+                                 alias_lama="", dnstt_utama=""):
+    """Nameserver alias DNSTT standar (:5354): fresh
+    dnstt.<domain>; alias custom yang sudah ada dipertahankan;
+    tidak boleh sama domain utama/nameserver lain/DNSTT utama."""
+    domain = (domain or "").strip().lower()
+    domain_lama = (domain_lama or "").strip().lower()
+    alias_lama = (alias_lama or "").strip().lower()
+    bentrok = {domain, "slow." + domain, "surya." + domain,
+               "x1ft-" + domain, "ns1ft-" + domain,
+               "ns-max." + domain, (dnstt_utama or "").lower()}
+    if valid_domain(alias_lama) and alias_lama not in bentrok and \
+            not (domain_lama and domain_lama != domain and
+                 alias_lama in ("dnstt." + domain_lama,
+                                "dnstt-" + domain_lama)):
+        return alias_lama
     return "dnstt." + domain
 
 
@@ -2679,7 +2807,8 @@ def _revalidasi_belum_setup(nama_list, sd, ok_udpgw=False,
         elif "hc" in n and "udp custom" not in n:
             beres = bool(sd.get("hc_ready"))
         elif "dnstt" in n:
-            beres = bool(sd.get("dnstt_ready"))
+            beres = bool(sd.get("dnstt_ready")
+                         and sd.get("dnstt_alias_ready"))
         elif "nameserver 1ftunnel" in n or "slowdns 1ftunnel" in n:
             beres = bool(sd.get("x1ft_ready")
                          and sd.get("ns1ft_ready"))
@@ -2698,7 +2827,10 @@ def _revalidasi_belum_setup(nama_list, sd, ok_udpgw=False,
             beres = sinkron_ok
         elif "domain kedua" in n:
             d2 = STATE._read("domain2").strip().lower()
-            beres = bool(d2) and _cert_cocok(d2)
+            # domain2 sudah tidak ada = catatan setup basi,
+            # bukan belum lengkap permanen; domain2 ada tapi
+            # sertifikat tidak memuatnya tetap belum beres.
+            beres = not d2 or _cert_cocok(d2)
         elif "buffer udp" in n or n.startswith("sysctl"):
             beres = _sysctl_nilai(
                 "/proc/sys/net/core/rmem_max") == "212992"
@@ -3056,34 +3188,48 @@ class Installer:
         # diturunkan/dijaga custom lama di sini, ganti nameserver
         # sesudah instalasi lewat Edit Nameserver.
         try:
-            dnstt_lama = (STATE.slowdns_info().get(
-                "dnstt_domain_actual")
-                or STATE._read("dnstt-domain"))
+            _sd_lama = STATE.slowdns_info()
+            dnstt_lama = (_sd_lama.get("dnstt_domain_actual")
+                          or STATE._read("dnstt-domain"))
+            alias_lama = (_sd_lama.get(
+                "dnstt_alias_domain_actual")
+                or STATE._read("dnstt-alias-domain"))
         except Exception:
             dnstt_lama = STATE._read("dnstt-domain")
+            alias_lama = STATE._read("dnstt-alias-domain")
         domain_dnstt = domain_dnstt_instalasi(
             domain, STATE._read("domain"), dnstt_lama)
-        if not valid_domain(domain_dnstt):
+        domain_dnstt_alias = domain_dnstt_alias_instalasi(
+            domain, STATE._read("domain"), alias_lama,
+            domain_dnstt)
+        if not valid_domain(domain_dnstt) or \
+                not valid_domain(domain_dnstt_alias):
             raise StateError("Format domain DNSTT tidak valid "
                              "(IP literal tidak boleh).")
         bentrok = {domain, "slow." + domain, "surya." + domain,
                    "x1ft-" + domain, "ns1ft-" + domain,
                    "ns-max." + domain}
-        if domain_dnstt in bentrok:
+        if domain_dnstt in bentrok or \
+                domain_dnstt_alias in bentrok or \
+                domain_dnstt == domain_dnstt_alias:
             raise StateError(
-                "Domain DNSTT tidak boleh sama dengan domain utama "
-                "atau nameserver lain (slow./surya./x1ft-/ns1ft-%s) "
-                "— delegasi NS akan bentrok." % domain)
+                "Domain DNSTT/alias tidak boleh sama dengan "
+                "domain utama atau nameserver lain "
+                "(slow./surya./x1ft-/ns1ft-%s) — delegasi NS "
+                "akan bentrok." % domain)
         self.log("Domain utama : %s" % domain)
         self.log("Domain DNSTT : %s (record NS harus menunjuk ke VPS ini)"
                  % domain_dnstt)
+        self.log("Domain alias DNSTT : %s (record NS harus "
+                 "menunjuk ke VPS ini)" % domain_dnstt_alias)
         if DRY_RUN:
             self.log("[DRY-RUN] Unduh repo roodyzain-vpn — dilewati.")
             self.log("[DRY-RUN] Verifikasi password instalasi — dilewati.")
             self.log("[DRY-RUN] bash setup.sh --background-run "
                      "RZ_MODE_PANEL=1 RZ_PANEL_ROUTING_AKHIR=panel "
-                     "RZ_INSTALL_BADVPN=1 RZ_DOMAIN=%s RZ_DOMAIN_DNSTT=%s"
-                     % (domain, domain_dnstt))
+                     "RZ_INSTALL_BADVPN=1 RZ_DOMAIN=%s "
+                     "RZ_DOMAIN_DNSTT=%s RZ_DOMAIN_DNSTT_ALIAS=%s"
+                     % (domain, domain_dnstt, domain_dnstt_alias))
             self.log("[DRY-RUN] Pasang routing HAProxy /panel/ — dilewati.")
             self._penutup("✅ INSTALASI SELESAI (dry-run)")
             return "sukses", False
@@ -3130,8 +3276,9 @@ class Installer:
                 "ROODYZAIN. Ubah RZ_PANEL_PORT di panel.env ke "
                 "port bebas (mis. 3000), restart panel, lalu "
                 "ulangi. Belum ada yang diubah." % port_panel)
-        catatan_ns = cek_siap_install(domain, self.log,
-                                      domain_dnstt=domain_dnstt)
+        catatan_ns = cek_siap_install(
+            domain, self.log, domain_dnstt=domain_dnstt,
+            domain_dnstt_alias=domain_dnstt_alias)
         # Folder kerja unik per instalasi (bukan path tetap di /tmp
         # yang bisa ditanami symlink/file basi user SSH lain),
         # dibersihkan _run sesudah selesai/gagal.
@@ -3209,7 +3356,9 @@ class Installer:
             "RZ_MODE_PANEL": "1",
             "RZ_PANEL_ROUTING_AKHIR": "panel",
             "RZ_INSTALL_BADVPN": "1", "RZ_DOMAIN": domain,
-            "RZ_DOMAIN_DNSTT": domain_dnstt, "RZ_REPO_DIR": repo,
+            "RZ_DOMAIN_DNSTT": domain_dnstt,
+            "RZ_DOMAIN_DNSTT_ALIAS": domain_dnstt_alias,
+            "RZ_REPO_DIR": repo,
             "HOME": "/root", "USER": "root", "LOGNAME": "root",
             "TERM": "dumb", "NO_COLOR": "1",
             "DEBIAN_FRONTEND": "noninteractive"})
@@ -3414,6 +3563,17 @@ class Installer:
         for masalah_svc in cek_service_unit_ada():
             catatan_belum.append(masalah_svc)
             self.log("[BELUM LENGKAP] %s" % masalah_svc)
+        # Core terpasang wajib xray.bin 26.11.9 persis SHA pin:
+        # preflight bundel tidak membuktikan setup memasangnya.
+        if not DRY_RUN and not STATE.mock:
+            masalah_core = _masalah_core_terpasang()
+            if masalah_core:
+                catatan_belum.append(masalah_core)
+                self.log("[BELUM LENGKAP] %s" % masalah_core)
+            else:
+                self.log("Core Xray terpasang terverifikasi "
+                         "xray.bin 26.11.9 (SHA %s...)."
+                         % SHA_CORE_XRAY[:8])
         # Domain state sesudah setup harus domain yang diminta:
         # reinstall ganti domain yang diam-diam mempertahankan
         # domain lama membuat banner/routing menunjuk domain lain.
@@ -3440,6 +3600,21 @@ class Installer:
                 % (dnstt_aktual, domain_dnstt))
             self.log("[BELUM LENGKAP] Domain DNSTT state %s != "
                      "diminta %s." % (dnstt_aktual, domain_dnstt))
+        alias_aktual = (sd_state.get("dnstt_alias_domain_actual")
+                        or sd_state.get("dnstt_alias_domain", ""))
+        if not alias_aktual:
+            catatan_belum.append(
+                "domain alias DNSTT %s tidak terpasang di state "
+                "bahan" % domain_dnstt_alias)
+            self.log("[BELUM LENGKAP] Domain alias DNSTT state "
+                     "kosong, diminta %s." % domain_dnstt_alias)
+        elif alias_aktual.lower() != domain_dnstt_alias:
+            catatan_belum.append(
+                "domain alias DNSTT terpasang %s, bukan %s yang "
+                "diminta" % (alias_aktual, domain_dnstt_alias))
+            self.log("[BELUM LENGKAP] Domain alias DNSTT state "
+                     "%s != diminta %s."
+                     % (alias_aktual, domain_dnstt_alias))
         # State SlowDNS inti kosong = output 1FTunnel/HC hilang
         # walau service active, jangan dinyatakan sukses penuh.
         if not sd_state.get("x1ft_ready"):
@@ -3475,6 +3650,13 @@ class Installer:
                 "output DNSTT tidak ditampilkan")
             self.log("[BELUM LENGKAP] DNSTT belum ready "
                      "(dnstt_ready=False).")
+        if not sd_state.get("dnstt_alias_ready"):
+            catatan_belum.append(
+                "Alias DNSTT belum ready (forward :5354/"
+                "inbound vless-dnstt-alias/port belum lengkap), "
+                "output alias tidak ditampilkan")
+            self.log("[BELUM LENGKAP] Alias DNSTT belum ready "
+                     "(dnstt_alias_ready=False).")
         # MaxDNS wajib di instalasi yang BARU jalan ini (bahan
         # lolos preflight penanda -max-*): flag/max.pub/upstream
         # absen sesudah setup = belum lengkap, bukan sukses
@@ -3511,6 +3693,7 @@ class Installer:
                        ("hc_domain_actual", "x1ft_domain_actual",
                         "ns1ft_domain_actual",
                         "dnstt_domain_actual",
+                        "dnstt_alias_domain_actual",
                         "surya_domain_actual",
                         "max_domain_actual")]
         catatan_ns = saring_catatan_ns_awal(catatan_ns, nama_aktual)
@@ -3678,6 +3861,10 @@ def _baris_laporan_sinkron(laporan):
     yang dibuang dari config tidak boleh hilang diam-diam dari
     log installer/restore."""
     baris = []
+    if laporan.get("removed_orphan"):
+        baris.append("Client yatim (tidak ada di DB akun) "
+                     "dihapus dari config: %d client."
+                     % laporan["removed_orphan"])
     if laporan.get("synced"):
         baris.append("Akun disinkron ke config: %d."
                      % laporan["synced"])
@@ -4182,10 +4369,14 @@ def backup_bytes(sertakan_kunci=True):
                 if os.path.basename(ti.name) == "telegram.conf":
                     return None
                 if not sertakan_kunci and (
-                        ti.name.endswith(".key")
+                        ti.name.endswith((".key", ".pub"))
                         or "private" in os.path.basename(ti.name)):
                     # Backup yang keluar server (Telegram) tidak
-                    # membawa private key.
+                    # membawa private key; .pub pasangannya ikut
+                    # dibuang supaya restore-nya tidak selalu
+                    # BELUM LENGKAP keypair tak berpasangan dan
+                    # pubkey lama tidak tampil menempel private
+                    # key server tujuan yang berbeda.
                     return None
                 if ti.name.endswith(".log"):
                     return None
@@ -4207,7 +4398,7 @@ def backup_bytes(sertakan_kunci=True):
                 return ti
             tf.add(STATE.dir, arcname="etc/xray", filter=_filter)
         for path, arcname in _file_keypair_slowdns():
-            if not sertakan_kunci and path.endswith(".key"):
+            if not sertakan_kunci and path.endswith((".key", ".pub")):
                 continue
             ti = tf.gettarinfo(path, arcname)
             if not ti.isfile() or ti.size > 1024 * 1024:
@@ -4372,7 +4563,9 @@ def restore_backup_file(path, root="/", routing=True, sync_fn=None,
     for basi in ("domain2", "slowdns-surya-domain",
                  "slowdns-surya.pub", "slowdns-domain",
                  "slowdns-hc.pub", "slowdns-x1ft-domain",
+                 "slowdns-1ftunnel.pub",
                  "slowdns-ns1ft-domain", "dnstt-domain",
+                 "dnstt-alias-domain",
                  "slowdns-max-domain", "slowdns-max.pub"):
         target_basi = os.path.join(state_dest, basi)
         if basi not in di_backup and os.path.isfile(target_basi):
@@ -4384,6 +4577,15 @@ def restore_backup_file(path, root="/", routing=True, sync_fn=None,
                 hasil.append("File state basi %s gagal dibersihkan: "
                              "%s" % (basi, e))
     masalah = []
+    if not any(n.startswith("root/slowdns") and n.endswith(".key")
+               for n in nama):
+        # Backup Telegram memang tanpa keypair: bukan BELUM
+        # LENGKAP, tapi pubkey klien bisa berubah sesudah setup
+        # ulang membuat keypair baru — katakan apa adanya.
+        hasil.append("Catatan: backup tidak membawa keypair "
+                     "SlowDNS (mis. backup Telegram tanpa private "
+                     "key); pubkey bisa berubah bila setup ulang "
+                     "membuat keypair baru.")
     # Keypair di backup wajib berpasangan: .key tanpa .pub (atau
     # sebaliknya) = pubkey klien tidak bisa dipastikan, jangan
     # klaim restore lengkap.
@@ -4773,7 +4975,8 @@ def saring_output_live(sections):
                 sd.get("x1ft_ready") or sd.get("ns1ft_ready"))
         elif "dnstt" in j:
             ok = aktif("slowdns-1ftunnel") and bool(
-                sd.get("dnstt_ready"))
+                sd.get("dnstt_ready")
+                or sd.get("dnstt_alias_ready"))
         elif "maxdns" in j:
             # MaxDNS: front SlowDNS + upstream 443 (xray ss-ws)
             # dua-duanya active + rantai max_ready rzstate.
@@ -5702,6 +5905,17 @@ document.querySelectorAll('[data-copy]').forEach(function(b){
                         '<span class="bad">● forward :5353 / inbound '
                         'vless-dnstt belum lengkap, output DNSTT '
                         'tidak ditampilkan</span></div>')
+        alias_ns = (sd.get("dnstt_alias_domain_actual")
+                    or sd.get("dnstt_alias_domain", ""))
+        if sd.get("dnstt_alias_ready") and alias_ns:
+            rows.append('<div class="row"><span>DNSTT alias</span>'
+                        '<span class="mut">%s • type CAA</span></div>'
+                        % esc(alias_ns))
+        else:
+            rows.append('<div class="row"><span>DNSTT alias</span>'
+                        '<span class="bad">● forward :5354 / '
+                        'inbound vless-dnstt-alias belum lengkap, '
+                        'output alias tidak ditampilkan</span></div>')
         # MaxDNS Shadowsocks: nameserver + pubkey tampil bila
         # flag -max-domain ada di unit; absen (bahan lama) =
         # dijelaskan belum terpasang, bukan domain tebakan
@@ -6128,6 +6342,15 @@ port 7100-7600. Output akun SSH menampilkan UDPGW.</p>
             raise StateError("Versi panel baru tidak valid "
                              "formatnya: %s, update dibatalkan."
                              % versi_baru)
+        m_script = re.search(
+            r'^VERSI_SCRIPT="([^"]+)"',
+            open(os.path.join(src, "install-panel.sh"),
+                 encoding="utf-8", errors="replace").read(), re.M)
+        if not m_script or m_script.group(1) != versi_baru:
+            raise StateError(
+                "Versi panel baru tidak konsisten (VERSION vs "
+                "install-panel.sh VERSI_SCRIPT), update "
+                "dibatalkan.")
         if _versi_tuple(versi_baru) < _versi_tuple(VERSION):
             raise StateError(
                 "Downgrade panel ditolak: terpasang v%s, kandidat "
@@ -6158,11 +6381,14 @@ port 7100-7600. Output akun SSH menampilkan UDPGW.</p>
         backup = os.path.join(
             DATA_DIR, "backup-panel-" + time.strftime("%Y%m%d-%H%M%S"))
         os.makedirs(backup, exist_ok=True)
-        # Staging saudara BASE_DIR (filesystem sama) supaya swap
-        # satu set bisa tukar direktori atomik; BASE_DIR symlink
-        # = fallback staging di dalam + swap per file.
-        _parent = os.path.dirname(os.path.abspath(BASE_DIR))
-        _atomik = not os.path.islink(BASE_DIR)
+        # Staging saudara direktori NYATA BASE_DIR (filesystem
+        # sama) supaya swap satu set bisa tukar direktori
+        # atomik. BASE_DIR symlink ditukar di target nyatanya
+        # (symlink tetap menunjuk path yang sama) — bukan swap
+        # per file campuran versi bila crash di tengah.
+        _real_dir = os.path.realpath(BASE_DIR)
+        _parent = os.path.dirname(_real_dir)
+        _atomik = os.path.isdir(_real_dir) and _parent != _real_dir
         staging = os.path.join(
             _parent, ".roodyzain-panel-staging-%d-%s"
             % (os.getpid(), secrets.token_hex(3))) if _atomik \
@@ -6357,7 +6583,7 @@ port 7100-7600. Output akun SSH menampilkan UDPGW.</p>
         def _rollback_swap():
             if _sudah_tukar[0] and os.path.isdir(staging):
                 try:
-                    _tukar_dir(BASE_DIR, staging)
+                    _tukar_dir(_real_dir, staging)
                     _sudah_tukar[0] = False
                 except OSError:
                     pass
@@ -6380,9 +6606,10 @@ port 7100-7600. Output akun SSH menampilkan UDPGW.</p>
 
         # Swap: unit dulu + daemon-reload; gagal = rollback unit
         # + file (belum ada file yang ditukar). Lalu SATU SET
-        # ditukar atomik sebagai direktori (crash di tengah
+        # ditukar atomik sebagai direktori nyata (BASE_DIR
+        # symlink ikut atomik lewat targetnya; crash di tengah
         # tidak meninggalkan campuran versi); fallback per file
-        # hanya bila BASE_DIR symlink.
+        # hanya bila direktori nyata tidak bisa ditentukan.
         try:
             os.makedirs(os.path.dirname(unit_dest) or ".",
                         exist_ok=True)
@@ -6396,7 +6623,7 @@ port 7100-7600. Output akun SSH menampilkan UDPGW.</p>
                     "daemon-reload unit panel baru gagal (rc=%d), "
                     "update di-rollback penuh." % r.returncode)
             if _atomik:
-                _tukar_dir(BASE_DIR, staging)
+                _tukar_dir(_real_dir, staging)
                 _sudah_tukar[0] = True
             else:
                 for fn in files:

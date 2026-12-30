@@ -32,7 +32,8 @@ def make_state(tmp):
     inbounds = []
     for proto in ("vless", "vmess", "trojan", "ss"):
         for suffix in (("ws", "ws-proxy", "ws-slowdns", "grpc", "slowdns", "dnstt",
-                        "httpupgrade", "xhttp") if proto == "vless" else
+                        "dnstt-alias", "httpupgrade", "xhttp")
+                       if proto == "vless" else
                        ("ws", "ws-proxy", "grpc") if proto == "ss" else
                        ("ws", "ws-proxy", "ws-slowdns", "grpc", "slowdns",
                         "httpupgrade", "xhttp")):
@@ -42,12 +43,17 @@ def make_state(tmp):
                 % (proto, suffix,
                    "shadowsocks" if proto == "ss" else proto,
                    '"domain":"dnstt.id.contoh.web.id",'
-                   if (proto, suffix) == ("vless", "dnstt") else ""))
+                   if (proto, suffix) == ("vless", "dnstt") else
+                   '"domain":"dnstt-alias.id.contoh.web.id",'
+                   if (proto, suffix) == ("vless", "dnstt-alias")
+                   else ""))
     with open(os.path.join(tmp, "config.json"), "w") as f:
         f.write('{"inbounds":[\n' + ",\n".join(inbounds) + "\n]}\n")
     open(os.path.join(tmp, "domain"), "w").write("id.contoh.web.id\n")
     open(os.path.join(tmp, "dnstt-domain"), "w").write(
         "dnstt.id.contoh.web.id\n")
+    open(os.path.join(tmp, "dnstt-alias-domain"), "w").write(
+        "dnstt-alias.id.contoh.web.id\n")
     open(os.path.join(tmp, "slowdns-x1ft-domain"), "w").write(
         "x1ft-id.contoh.web.id\n")
     open(os.path.join(tmp, "slowdns-1ftunnel.pub"), "w").write("a" * 64 + "\n")
@@ -68,6 +74,8 @@ def make_state(tmp):
         "-hc-forward 127.0.0.1:5301 -xray-domain x1ft-id.contoh.web.id "
         "-dnstt-domain dnstt.id.contoh.web.id "
         "-dnstt-forward 127.0.0.1:5353 "
+        "-dnstt-domain dnstt-alias.id.contoh.web.id "
+        "-dnstt-forward 127.0.0.1:5354 "
         "-dnstt-forward x ns1ft-id.contoh.web.id 127.0.0.1:2222 "
         "-dnstt-domain surya.id.contoh.web.id "
         "-dnstt-forward 127.0.0.1:5302 "
@@ -91,11 +99,18 @@ def tulis_bahan_bagus(repo, panel_mod, tags=None):
     (preflight v1.3.22): semua tag inbound satu template +
     routing/SlowDNS/UDPGW/env. Mutasi sesudahnya untuk tes tolak."""
     tags = panel_mod.KNOWN_INBOUND_TAGS if tags is None else tags
+    # Bundel core dummy: pin SHA panel diarahkan ke dummy khusus
+    # tes mock (produksi pin d88491a1...; tes audit 1.3.34
+    # memulihkan pin asli dan membuktikan penolakan).
+    panel_mod.SHA_CORE_XRAY = _hl.sha256(
+        b"dummy-xray-dnstt").hexdigest()
     inb = []
     for tag in tags:
-        ekstra = (',"port":5353,"streamSettings":{"network":"dnstt",'
+        ekstra = (',"port":%d,"streamSettings":{"network":"dnstt",'
                   '"dnsttSettings":{"domain":"dnstt.invalid"}}'
-                  if tag == "vless-dnstt" else "")
+                  % (5353 if tag == "vless-dnstt" else 5354)
+                  if tag in ("vless-dnstt", "vless-dnstt-alias")
+                  else "")
         inb.append('{"tag":"%s"%s,"settings":{"clients":[\n'
                    '  // __RZ_CLIENTS__\n]}}' % (tag, ekstra))
     open(os.path.join(repo, "config.json"), "w").write(
@@ -116,12 +131,14 @@ def tulis_bahan_bagus(repo, panel_mod, tags=None):
         "-max-privkey-file /root/slowdns-1ftunnel/max.key "
         "-max-upstream 127.0.0.1:443 "
         "-dnstt-forward 127.0.0.1:5353 "
+        "-dnstt-forward 127.0.0.1:5354 "
         "-dnstt-forward x ns1ft-contoh 127.0.0.1:2222\n"
         "forward 127.0.0.1:5302\n"
         "slowdns-hc-loopback slowdns-surya-loopback "
         "slowdns-surya.b64.part \"$RZ_SURYA_DOMAIN\"\n"
         "badvpn-udpgw badvpn-$port.service \"$RZ_INSTALL_BADVPN\" "
-        "\"$RZ_DOMAIN\" \"$RZ_DOMAIN_DNSTT\" --background-run\n"
+        "\"$RZ_DOMAIN\" \"$RZ_DOMAIN_DNSTT\" "
+        "\"$RZ_DOMAIN_DNSTT_ALIAS\" --background-run\n"
         "if [ \"${RZ_MODE_PANEL:-}\" = \"1\" ]; then\n"
         "  python3 apply-panel-routing.py --keep-bootstrap\n"
         "fi\n"
@@ -149,9 +166,9 @@ def test_state():
     st = make_state(tmp)
     acc = st.create_account("vless", "pembeli01", 30, 2)
     cfg = open(os.path.join(tmp, "config.json")).read()
-    check("vless sinkron semua inbound+mirror (8x)",
-          cfg.count(acc["id"]) == 8)
-    check("marker config tetap ada", cfg.count("// __RZ_CLIENTS__") == 25)
+    check("vless sinkron semua inbound+mirror+alias (9x)",
+          cfg.count(acc["id"]) == 9)
+    check("marker config tetap ada", cfg.count("// __RZ_CLIENTS__") == 26)
     # Config tertimpa template (Start Installation ulang): akun DB
     # hilang dari config, sync harus menyisipkan ulang.
     cfg_path = os.path.join(tmp, "config.json")
@@ -160,7 +177,7 @@ def test_state():
     check("sync akun hilang dari config (laporan lengkap)",
           _rep["synced"] == 1 and _rep["complete"]
           and _rep["xray_active"]
-          and open(cfg_path).read().count(acc["id"]) == 8
+          and open(cfg_path).read().count(acc["id"]) == 9
           and st.sync_accounts_to_config()["synced"] == 0)
     check("limitip.db tertulis", st.limit_ip_get("pembeli01") == 2)
     secs = dict(st.output_sections(acc))
@@ -777,7 +794,7 @@ def test_audit_panel():
     rep = st.sync_accounts_to_config()
     check("sync cek per inbound, bukan substring global",
           rep["synced"] == 1 and rep["complete"]
-          and open(cfgp).read().count(a["id"]) == 8)
+          and open(cfgp).read().count(a["id"]) == 9)
     # Satu akun gagal tidak menghentikan sisanya: marker vless-ws
     # dihapus, kedua id dihapus dari config.
     cfg = open(cfgp).read().replace(a["id"], "0" * 36) \
@@ -1131,12 +1148,12 @@ def test_audit_panel():
           and 'ok v${VERSI_BARU}' in sh
           and sh.index("\ncek_port\n")
           < sh.index('mktemp -d "${APP_PARENT}'))
-    check("install-panel enable gagal=gagal, password 16 hex, disk 2GB",
+    check("install-panel enable gagal=gagal, password 24 hex, disk 2GB",
           "systemctl_mutasi enable roodyzain-panel" in sh
           and '|| rollback "systemctl enable roodyzain-panel gagal"' in sh
           and '>"$LOG_APT" 2>&1' in sh
           and "Menyiapkan paket panel" in sh
-          and "head -c 8 /dev/urandom" in sh
+          and "head -c 12 /dev/urandom" in sh
           and "2097152" in sh and "installer-state.json" in sh)
     # Ketikan password panel di terminal DITAMPILKAN, tidak
     # disamarkan (permintaan pemilik 28 Des 2026): echo dipaksa
@@ -1493,20 +1510,27 @@ def test_audit_fresh3():
     # Instalasi cukup domain: DNSTT fresh turunan domain,
     # custom hasil Edit Nameserver dipertahankan saat reinstall,
     # turunan domain lama yang ditinggalkan tidak dipertahankan.
-    check("domain DNSTT instalasi: fresh turunan, custom dijaga",
+    check("domain DNSTT instalasi: utama dnstt-, alias dnstt., custom dijaga",
           panel_mod.domain_dnstt_instalasi("id.contoh.web.id")
-          == "dnstt.id.contoh.web.id"
+          == "dnstt-id.contoh.web.id"
+          and panel_mod.domain_dnstt_alias_instalasi(
+              "id.contoh.web.id") == "dnstt.id.contoh.web.id"
           and panel_mod.domain_dnstt_instalasi(
               "id.contoh.web.id", "id.contoh.web.id",
               "dnstt9.contoh.web.id") == "dnstt9.contoh.web.id"
           and panel_mod.domain_dnstt_instalasi(
               "baru.contoh.web.id", "id.contoh.web.id",
               "dnstt.id.contoh.web.id")
-          == "dnstt.baru.contoh.web.id"
+          == "dnstt-baru.contoh.web.id"
           and panel_mod.domain_dnstt_instalasi(
               "id.contoh.web.id", "id.contoh.web.id",
               "surya.id.contoh.web.id")
-          == "dnstt.id.contoh.web.id")
+          == "dnstt-id.contoh.web.id"
+          # Gaya lama dnstt.<domain> jadi alias, bukan utama.
+          and panel_mod.domain_dnstt_instalasi(
+              "id.contoh.web.id", "id.contoh.web.id",
+              "dnstt.id.contoh.web.id")
+          == "dnstt-id.contoh.web.id")
 
     # NS aktual: salah target/belum ada = catatan; loopback
     # HC/Surya absen = belum lengkap (dibundel, fresh wajib ada).
@@ -1768,7 +1792,7 @@ def test_audit_fresh3():
     unit_isi = open(unit_file).read() if os.path.isfile(unit_file) else ""
     check("install-panel sandbox fresh/reinstall hash rusak diganti",
           r1.returncode == 0
-          and re.search(r"Password panel: zain[0-9a-f]{16}",
+          and re.search(r"Password panel: zain[0-9a-f]{24}",
                         r1.stdout)
           and re.fullmatch(
               r"pbkdf2\$200000\$[0-9a-f]{32}\$[0-9a-f]{64}", hash_baru)
@@ -2180,11 +2204,11 @@ def test_audit_silang():
     import panel as panel_mod
     src = open(os.path.join(ROOT, "panel.py")).read()
     sh = open(os.path.join(ROOT, "install-panel.sh")).read()
-    check("versi panel 1.3.33 konsisten",
-          panel_mod.VERSION == "1.3.33"
+    check("versi panel 1.3.34 konsisten",
+          panel_mod.VERSION == "1.3.34"
           and open(os.path.join(ROOT, "VERSION")).read().strip()
-          == "1.3.33"
-          and 'VERSI_SCRIPT="1.3.33"' in sh)
+          == "1.3.34"
+          and 'VERSI_SCRIPT="1.3.34"' in sh)
 
     # 1. Update script menghidupkan menu -> dihapus lagi+verifikasi.
     root = tempfile.mkdtemp()
@@ -2853,7 +2877,7 @@ def test_integrasi_audit():
           and rep["skipped_expired"] == 1
           and rep["removed_expired"] == 1 and rep["complete"]
           and kunci["id"] not in cfg and exp["id"] not in cfg
-          and cfg.count(aktif["id"]) == 8
+          and cfg.count(aktif["id"]) == 9
           and "terkunci" in baris and "expired" in baris)
     open(os.path.join(st.dir, "config.json"), "w").write(
         cfg.replace('"tag":"vless-grpc"', '"tag":"vless-grpc-x"'))
@@ -3399,7 +3423,7 @@ def test_audit_132():
           panel_mod._versi_tuple("1.3.32") == (1, 3, 32)
           and panel_mod._versi_tuple("v1.3") is None
           and "Downgrade panel ditolak" in src
-          and "_tukar_dir(BASE_DIR, staging)" in src)
+          and "_tukar_dir(_real_dir, staging)" in src)
     # Flag hanya ExecStart, komentar tidak dihitung.
     tmp = tempfile.mkdtemp(prefix="rz-132-")
     st = make_state(tmp)
@@ -3468,6 +3492,149 @@ def test_audit_132():
           and "keypair SlowDNS" in out)
 
 
+def test_audit_134():
+    """Audit instalasi ulang v1.3.34: pin SHA core, client yatim
+    restore parsial, banner domain2 basi, alias DNSTT standar,
+    Edit Nameserver ExecStart saja + alias tidak ditimpa,
+    backup Telegram restore tidak BELUM LENGKAP."""
+    import io as _io
+    import tarfile as _tf
+    os.environ["RZ_PANEL_MOCK"] = "1"
+    import panel as panel_mod
+    src = open(os.path.join(ROOT, "panel.py")).read()
+    sh = open(os.path.join(ROOT, "install-panel.sh")).read()
+
+    # Pin core asli + preflight menolak bundel core dummy walau
+    # SHA 64-hex-nya tertulis di bahan.
+    pin_asli = ("d88491a13c49aa8a9c661c7232bc90de01777568"
+                "4d0f32ef56822a9a5c02c778")
+    repo = tempfile.mkdtemp(prefix="rz-bahan134-")
+    tulis_bahan_bagus(repo, panel_mod)
+    check("preflight bahan bagus lolos (pin dummy tes)",
+          panel_mod.preflight_bahan(repo) == [])
+    panel_mod.SHA_CORE_XRAY = pin_asli
+    masalah = panel_mod.preflight_bahan(repo)
+    check("preflight pin core d88491a1 menolak core lain",
+          any("core Xray" in m and "d88491a1" in m
+              for m in masalah))
+    # vmess-dnstt generik ditolak, gantinya alias VLESS.
+    panel_mod.SHA_CORE_XRAY = _hl.sha256(
+        b"dummy-xray-dnstt").hexdigest()
+    cfg_bahan = open(os.path.join(repo, "config.json")).read()
+    open(os.path.join(repo, "config.json"), "w").write(
+        cfg_bahan.replace(
+            '"inbounds":[',
+            '"inbounds":[{"tag":"vmess-dnstt","settings":'
+            '{"clients":[\n  // __RZ_CLIENTS__\n]}},', 1))
+    masalah = panel_mod.preflight_bahan(repo)
+    check("preflight tolak vmess-dnstt generik",
+          any("vmess-dnstt" in m for m in masalah))
+    panel_mod.SHA_CORE_XRAY = pin_asli
+
+    # Verifikasi core terpasang dari unit xray.service.
+    tmp = tempfile.mkdtemp(prefix="rz-core134-")
+    binary = os.path.join(tmp, "xray.bin")
+    open(binary, "wb").write(b"core-dummy")
+    open(os.path.join(tmp, "xray.service"), "w").write(
+        "[Service]\nExecStart=%s run -c /etc/xray/config.json\n"
+        % binary)
+    sha_dummy = _hl.sha256(b"core-dummy").hexdigest()
+    check("core terpasang terverifikasi SHA ExecStart",
+          panel_mod._masalah_core_terpasang(
+              unit_dirs=(tmp,), sha_wajib=sha_dummy) == ""
+          and "bukan xray.bin" in panel_mod._masalah_core_terpasang(
+              unit_dirs=(tmp,))
+          and "tidak ditemukan" in panel_mod._masalah_core_terpasang(
+              unit_dirs=(os.path.join(tmp, "kosong"),)))
+
+    # Client yatim (restore parsial tanpa config.json): akun
+    # terhapus tidak ada di DB, client-nya wajib dibuang sinkron.
+    tmp2 = tempfile.mkdtemp(prefix="rz-yatim134-")
+    st = make_state(tmp2)
+    acc = st.create_account("vless", "aktif01", 30, 2)
+    cfg_path = os.path.join(tmp2, "config.json")
+    cfg = open(cfg_path).read()
+    yatim = "11111111-2222-3333-4444-555555555555"
+    cfg = cfg.replace(
+        '"tag":"vless-ws","port":10000,"protocol":"vless",'
+        '"settings":{"clients":[',
+        '"tag":"vless-ws","port":10000,"protocol":"vless",'
+        '"settings":{"clients":[{"id":"%s","email":"terhapus"},'
+        % yatim, 1)
+    open(cfg_path, "w").write(cfg)
+    rep = st.sync_accounts_to_config()
+    cfg2 = open(cfg_path).read()
+    check("sinkron buang client yatim, akun aktif utuh+alias",
+          rep["complete"] and rep["removed_orphan"] >= 1
+          and yatim not in cfg2
+          and cfg2.count(acc["id"]) == 9)
+    sd = st.slowdns_info()
+    secs = dict(st.output_sections(acc))
+    check("alias DNSTT ready + output dua domain",
+          sd.get("dnstt_alias_ready")
+          and "domain=dnstt.id.contoh.web.id" in secs.get(
+              "◇ DNSTT DeemXray", "")
+          and "domain=dnstt-alias.id.contoh.web.id" in secs.get(
+              "◇ DNSTT DeemXray", ""))
+
+    # Edit Nameserver: flag di komentar tidak terganti, alias
+    # :5354 tidak ditimpa.
+    unit_front = os.path.join(
+        os.environ["RZ_SYSTEMD_DIR"], "slowdns-1ftunnel.service")
+    isi_unit = open(unit_front).read()
+    open(unit_front, "w").write(
+        "# contoh -hc-domain komentar.contoh.web.id\n" + isi_unit)
+    st.set_nameservers("slow9.id.contoh.web.id", "", "", "")
+    isi_baru = open(unit_front).read()
+    check("edit nameserver ExecStart saja, alias utuh",
+          "-hc-domain komentar.contoh.web.id" in isi_baru
+          and "-hc-domain slow9.id.contoh.web.id" in isi_baru
+          and "dnstt-alias.id.contoh.web.id" in isi_baru
+          and "127.0.0.1:5354" in isi_baru)
+
+    # Banner domain2 basi: domain2 tidak ada = bukan belum
+    # lengkap; domain2 ada tanpa sertifikat cocok = tetap.
+    state_lama = panel_mod.STATE
+    try:
+        panel_mod.STATE = RzState(tmp2, mock=True)
+        sisa_kosong = panel_mod._revalidasi_belum_setup(
+            ["domain kedua belum aktif"], {})
+        open(os.path.join(tmp2, "domain2"), "w").write(
+            "id2.contoh.web.id\n")
+        sisa_ada = panel_mod._revalidasi_belum_setup(
+            ["domain kedua belum aktif"], {})
+    finally:
+        panel_mod.STATE = state_lama
+    check("banner domain2 basi disaring, domain2 nyata tetap",
+          sisa_kosong == [] and sisa_ada == [
+              "domain kedua belum aktif"])
+
+    # Backup Telegram tanpa .key/.pub; restore-nya tidak selalu
+    # BELUM LENGKAP keypair tak berpasangan.
+    data_tg = panel_mod.backup_bytes(sertakan_kunci=False)
+    with _tf.open(fileobj=_io.BytesIO(data_tg)) as tf:
+        nama_tg = [m.name for m in tf.getmembers()]
+    root = tempfile.mkdtemp(prefix="rz-restore134-")
+    tar_path = os.path.join(root, "telegram.tar.gz")
+    with _tf.open(tar_path, "w:gz") as tf:
+        ti = _tf.TarInfo("etc/xray/domain")
+        b = b"id.contoh.web.id\n"
+        ti.size = len(b)
+        tf.addfile(ti, _io.BytesIO(b))
+    out = panel_mod.restore_backup_file(
+        tar_path, root=root, routing=False,
+        sync_fn=lambda: {"complete": True, "xray_active": True})
+    check("backup telegram tanpa keypair, restore catatan jujur",
+          not any(n.endswith((".key", ".pub")) for n in nama_tg)
+          and "tidak membawa keypair" in out)
+
+    check("update/install cek VERSI_SCRIPT + swap symlink atomik",
+          "VERSI_SCRIPT" in src and "VERSI_SCRIPT_STAGING" in sh
+          and "os.path.realpath(BASE_DIR)" in src
+          and "head -c 12 /dev/urandom" in sh)
+
+
+
 if __name__ == "__main__":
     state_dir = test_state()
     test_http(state_dir)
@@ -3483,5 +3650,6 @@ if __name__ == "__main__":
     test_integrasi_audit()
     test_audit_128()
     test_audit_132()
+    test_audit_134()
     print("\n%d gagal" % len(FAILS))
     sys.exit(1 if FAILS else 0)
