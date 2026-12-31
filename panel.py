@@ -36,10 +36,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from rzstate import RzState, StateError, DOMAIN_RE, PROTOS, valid_domain
 
-VERSION = "1.3.34"
-# Core Xray wajib: xray.bin DeemXray 26.11.9 (keputusan pemilik
-# 30 Des 2026; core custom 26.12.22 merusak custom payload
-# DeemXray). Preflight bahan + verifikasi sesudah Start
+VERSION = "1.3.35"
+# Core Xray wajib: core sendiri 26.12.22 SHA d88491a1 (custom
+# payload VLESS/VMess connect HP noob 31 Des 2026; xray.bin
+# 26.11.9 DeemXray + core gagal ee0450de jangan dibundel lagi).
+# Preflight bahan + verifikasi sesudah Start
 # Installation mem-pin SHA-256 ini persis — konstanta 64-hex
 # lain di bahan tidak lagi membuktikan bundel core benar.
 SHA_CORE_XRAY = ("d88491a13c49aa8a9c661c7232bc90de01777568"
@@ -2594,14 +2595,14 @@ def preflight_bahan(repo):
         except Exception:
             rusak = True
         if rel == "fodder/xray/xray-dnstt.b64.part":
-            # Core di-pin persis SHA_CORE_XRAY (xray.bin 26.11.9):
+            # Core di-pin persis SHA_CORE_XRAY (core sendiri 26.12.22):
             # SHA 64-hex apa pun yang kebetulan tertulis di bahan
             # (termasuk SHA core custom 26.12.22 yang merusak
             # custom payload) tidak membuktikan core benar.
             if rusak or h.hexdigest() != SHA_CORE_XRAY:
                 masalah.append(
-                    "bundel core Xray SHA rakitan bukan xray.bin "
-                    "26.11.9 wajib (%s...): bahan membawa core "
+                    "bundel core Xray SHA rakitan bukan core sendiri "
+                    "26.12.22 wajib (%s...): bahan membawa core "
                     "lain/rusak, Start Installation ditolak "
                     "sebelum setup jalan" % SHA_CORE_XRAY[:8])
         elif rusak or h.hexdigest() not in sha_dikenal:
@@ -2636,7 +2637,7 @@ def preflight_bahan(repo):
 def _masalah_core_terpasang(unit_dirs=None, sha_wajib=None):
     """Verifikasi core Xray TERPASANG sesudah Start Installation:
     binary ExecStart unit xray.service di-hash dan wajib persis
-    SHA_CORE_XRAY (xray.bin 26.11.9). Preflight bundel saja tidak
+    SHA_CORE_XRAY (core sendiri 26.12.22). Preflight bundel saja tidak
     membuktikan setup benar-benar memasang bundel itu (setup bisa
     mengambil core lain / binary lama tertinggal). Return ""
     bila terbukti benar, pesan masalah bila tidak terbukti.
@@ -2677,7 +2678,7 @@ def _masalah_core_terpasang(unit_dirs=None, sha_wajib=None):
     except OSError as e:
         return "binary core Xray tidak terbaca: %s" % e
     if h.hexdigest() != sha_wajib:
-        return ("core Xray terpasang bukan xray.bin 26.11.9 "
+        return ("core Xray terpasang bukan core sendiri 26.12.22 "
                 "wajib (SHA %s..., wajib %s...) — custom payload "
                 "DeemXray bisa rusak"
                 % (h.hexdigest()[:8], sha_wajib[:8]))
@@ -3563,7 +3564,7 @@ class Installer:
         for masalah_svc in cek_service_unit_ada():
             catatan_belum.append(masalah_svc)
             self.log("[BELUM LENGKAP] %s" % masalah_svc)
-        # Core terpasang wajib xray.bin 26.11.9 persis SHA pin:
+        # Core terpasang wajib core sendiri 26.12.22 persis SHA pin:
         # preflight bundel tidak membuktikan setup memasangnya.
         if not DRY_RUN and not STATE.mock:
             masalah_core = _masalah_core_terpasang()
@@ -3572,7 +3573,7 @@ class Installer:
                 self.log("[BELUM LENGKAP] %s" % masalah_core)
             else:
                 self.log("Core Xray terpasang terverifikasi "
-                         "xray.bin 26.11.9 (SHA %s...)."
+                         "core sendiri 26.12.22 (SHA %s...)."
                          % SHA_CORE_XRAY[:8])
         # Domain state sesudah setup harus domain yang diminta:
         # reinstall ganti domain yang diam-diam mempertahankan
@@ -4603,8 +4604,10 @@ def restore_backup_file(path, root="/", routing=True, sync_fn=None,
     # merge lama membiarkan DB sisa server ini, akun yang sudah
     # dihapus hidup lagi sesudah sinkron.
     db_rel = ["limitip.db", "quota.db", "ssh/.lock.db"]
-    for proto in ("vless", "vmess", "trojan", "ss", "ssh",
-                  "hysteria2"):
+    # Nama DB persis rzstate PROTOS: shadowsocks/.shadowsocks.db
+    # (bukan ss/.ss.db — DB SS sisa tidak boleh hidup lagi).
+    for proto in ("vless", "vmess", "trojan", "shadowsocks",
+                  "ssh", "hysteria2"):
         db_rel.append("%s/.trial.db" % proto)
         db_rel.append("hysteria2/.hysteria.db"
                       if proto == "hysteria2"

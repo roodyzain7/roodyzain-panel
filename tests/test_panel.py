@@ -2204,11 +2204,11 @@ def test_audit_silang():
     import panel as panel_mod
     src = open(os.path.join(ROOT, "panel.py")).read()
     sh = open(os.path.join(ROOT, "install-panel.sh")).read()
-    check("versi panel 1.3.34 konsisten",
-          panel_mod.VERSION == "1.3.34"
+    check("versi panel 1.3.35 konsisten",
+          panel_mod.VERSION == "1.3.35"
           and open(os.path.join(ROOT, "VERSION")).read().strip()
-          == "1.3.34"
-          and 'VERSI_SCRIPT="1.3.34"' in sh)
+          == "1.3.35"
+          and 'VERSI_SCRIPT="1.3.35"' in sh)
 
     # 1. Update script menghidupkan menu -> dihapus lagi+verifikasi.
     root = tempfile.mkdtemp()
@@ -3542,7 +3542,7 @@ def test_audit_134():
     check("core terpasang terverifikasi SHA ExecStart",
           panel_mod._masalah_core_terpasang(
               unit_dirs=(tmp,), sha_wajib=sha_dummy) == ""
-          and "bukan xray.bin" in panel_mod._masalah_core_terpasang(
+          and "bukan core sendiri 26.12.22" in panel_mod._masalah_core_terpasang(
               unit_dirs=(tmp,))
           and "tidak ditemukan" in panel_mod._masalah_core_terpasang(
               unit_dirs=(os.path.join(tmp, "kosong"),)))
@@ -3627,6 +3627,46 @@ def test_audit_134():
     check("backup telegram tanpa keypair, restore catatan jujur",
           not any(n.endswith((".key", ".pub")) for n in nama_tg)
           and "tidak membawa keypair" in out)
+
+    # Restore: DB shadowsocks sisa (shadowsocks/.shadowsocks.db +
+    # .trial.db, nama persis rzstate) dibersihkan bila tidak ada
+    # di backup; yang ada di backup dipertahankan. Dulu proto
+    # "ss" membersihkan ss/.ss.db yang tidak pernah ada.
+    root_ss = tempfile.mkdtemp(prefix="rz-restore-ss-")
+    os.makedirs(os.path.join(root_ss, "etc/xray/shadowsocks"))
+    for _db in (".shadowsocks.db", ".trial.db"):
+        open(os.path.join(root_ss, "etc/xray/shadowsocks", _db),
+             "w").write("### terhapus 2099-01-01 x\n")
+    tar_ss = os.path.join(root_ss, "backup.tar.gz")
+    with _tf.open(tar_ss, "w:gz") as tf:
+        ti = _tf.TarInfo("etc/xray/domain")
+        b = b"id.contoh.web.id\n"
+        ti.size = len(b)
+        tf.addfile(ti, _io.BytesIO(b))
+    panel_mod.restore_backup_file(
+        tar_ss, root=root_ss, routing=False,
+        sync_fn=lambda: {"complete": True, "xray_active": True})
+    ss_basi_hilang = not any(
+        os.path.exists(os.path.join(
+            root_ss, "etc/xray/shadowsocks", _db))
+        for _db in (".shadowsocks.db", ".trial.db"))
+    tar_ss2 = os.path.join(root_ss, "backup2.tar.gz")
+    with _tf.open(tar_ss2, "w:gz") as tf:
+        for _nama, _isi in (
+                ("etc/xray/domain", "id.contoh.web.id\n"),
+                ("etc/xray/shadowsocks/.shadowsocks.db",
+                 "### aktif01 2099-01-01 x\n")):
+            ti = _tf.TarInfo(_nama)
+            b = _isi.encode()
+            ti.size = len(b)
+            tf.addfile(ti, _io.BytesIO(b))
+    panel_mod.restore_backup_file(
+        tar_ss2, root=root_ss, routing=False,
+        sync_fn=lambda: {"complete": True, "xray_active": True})
+    check("restore DB shadowsocks sisa dibersihkan, backup utuh",
+          ss_basi_hilang
+          and "aktif01" in open(os.path.join(
+              root_ss, "etc/xray/shadowsocks/.shadowsocks.db")).read())
 
     check("update/install cek VERSI_SCRIPT + swap symlink atomik",
           "VERSI_SCRIPT" in src and "VERSI_SCRIPT_STAGING" in sh
